@@ -106,8 +106,11 @@ def test_tui_approved_run_is_observed_by_api_and_cancelled_by_cli(
             )
             assert cli_process.returncode == 0, cli_process.stderr
             cli_state = json.loads(cli_process.stdout)
-            assert cli_state["id"] == run_id
-            assert cli_state["status"] == "cancelled"
+            assert cli_state["run_request_id"] == run_id
+            assert cli_state["cancellation_requested"] is True
+            assert cli_state["external_effects_stopped"] is False
+            assert cli_state["request"]["id"] == run_id
+            assert cli_state["request"]["status"] == "cancelled"
 
             # API and TUI reconnect/observe the terminal state without a worker effect.
             cancelled = client.get(
