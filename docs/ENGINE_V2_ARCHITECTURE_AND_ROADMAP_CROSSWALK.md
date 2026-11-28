@@ -743,3 +743,52 @@ For **every Engine V2 phase E0–E9**, engineering completion, phase merge and f
 **Deferred to the final full Engine V2 deployment gate, not waived:** authorized real-scanner controlled-target laboratory runs, externally protected audit-anchor/witness and retention validation, production-like service and multi-worker operation, host/network crash and recovery, backup/restore, complete cross-client end-to-end validation, and deployment/operator sign-off. These remain explicitly **NOT PASSED** until evidenced. No frozen phase, green CI or mock test implies production readiness or closes the overall release gates. Security authorization, fail-closed behavior, uncertain-effect reconciliation and audit integrity remain mandatory implementation requirements. Reopen a frozen phase only for evidenced correctness/security defects or necessary cross-phase integration repairs with regression coverage.
 
 This operator decision supersedes earlier requirements to finish deployment-level tests *before phase engineering freeze*, but does not supersede final release safety and acceptance gates.
+
+
+## P0 URGENT — 100x Engineer verification and completion discipline
+
+**Priority: P0 / URGENT. Status: planned; not implemented or verified.** Begin evaluation and integration immediately alongside existing critical work; do not bypass current release gates or change established scope.
+
+Reference: https://github.com/deadinternetstudios/100x-engineer-skill — audit source, license and dependencies before adapting; benchmark claims independently. Prefer native, minimal implementations over mandatory external agent/runtime dependencies.
+
+- [ ] Audit upstream architecture, threat model, license and reproducibility; record adoption/rejection decisions.
+- [ ] Translate requirements into executable contracts, invariants and acceptance criteria; use bounded model checking where appropriate and report its limits.
+- [ ] Implement mutation and adversarial tests, cross-component integration verification and independent review with explicit findings and remediation.
+- [ ] Maintain an authenticated evidence ledger bound to source/dependency/configuration hashes and CI run artifacts; invalidate stale results and distinguish unchecked, failed, stale and verified evidence.
+- [ ] Enforce non-bypassable CI completion gates for required evidence; sandbox verification commands, protect against fabricated results, and record exceptions explicitly without silently marking work complete.
+- [ ] Use isolated parallel workstreams, incremental verification/caching, resource-aware local reviewers where suitable, and reproducible release reports. Evaluate SMT/TLA+ only where justified.
+- [ ] Project-specific scope: Map verification to G01–G10, especially authorization, independent verification, recovery and evidence integrity. Fail closed on stale or missing evidence; verify security invariants and adversarial regressions. Existing HOLD remains until existing deployment gates pass.
+- [ ] Acceptance: demonstrate that intentional defects and stale/missing evidence block completion, independent findings are resolved, and all existing project acceptance gates pass. Record exact commit, environment, test results and limitations; no unsupported readiness claims.
+
+
+## P0 — PentAGI architectural reference and evaluation
+
+**Priority: P0 / URGENT. Status: planned research; not implemented or validated.**
+
+Reference: https://github.com/vxcontrol/pentagi
+
+- [ ] Review upstream source, architecture, licensing (including NOTICE and separately licensed components), dependency footprint and security claims; document reproducible findings and adoption/rejection decisions.
+- [ ] Project-specific scope: Evaluate defensive investigation supervision, human authorization and approval boundaries, tenant isolation, evidence provenance, tamper-evident records, privacy-preserving investigation memory, structured forensic reporting and observability. Map findings to G01–G10; retain Engine V2 HOLD until existing gates pass. Do not import autonomous offensive execution capabilities.
+- [ ] Evaluate least-privilege access, explicit approval, isolation, data retention and redaction, and auditable failure handling wherever applicable. Use synthetic or authorized test data only.
+- [ ] Compare lightweight native alternatives against upstream design; measure resource cost and reliability before adoption. Do not blindly fork the stack.
+- [ ] Apply the existing 100x Engineer evidence discipline: source-bound test evidence, independent review, negative tests, stale-evidence invalidation and existing release gates. No unsupported readiness claims.
+
+
+## External architecture research — consolidated references (2026-11-28)
+
+- [ ] **P1 — https://github.com/google/skills:** Evaluate curated defensive incident-triage and evidence-analysis procedures as versioned untrusted inputs; validate against existing authorization and independent verification gates. No skill may confer permissions.
+- [ ] **P1 — https://github.com/firecrawl/firecrawl:** Evaluate authorized public-source evidence ingestion for defensive investigations, retaining original snapshots, hashes, timestamps, extraction lineage and scope controls. Treat extracted content as untrusted and distinguish source assertions from verified findings.
+- [ ] **P0 / URGENT — https://github.com/mksglu/context-mode:** Evaluate bounded processing of large forensic logs and artifacts with deterministic indexing, exact evidence retrieval and citation offsets. Preserve immutable original evidence; verify retrieval completeness and omission risks against known ground truth. Map to G01–G10 without weakening HOLD.
+
+All items are research/evaluation targets, not implemented capabilities. Audit current upstream source, licenses and dependencies before adoption; record exact revisions, independently reproduce any claimed benchmarks, compare simpler permissively licensed alternatives, and record explicit adoption/rejection decisions. Google Skills is not a permission system; Firecrawl licensing (including AGPL and component-specific terms) and Context Mode licensing (including Elastic 2.0 restrictions) require review before copying or distribution. Treat external content and skill scripts as untrusted; enforce explicit permissions, isolated execution, privacy and consent, URL validation/SSRF protections where applicable, and source-linked verification. Prefer local-first minimal native components, no mandatory external APIs or unnecessary services. Preserve all existing acceptance criteria and scope. Apply 100x Engineer evidence discipline, including failure and stale-evidence tests, to each adopted component.
+
+Previously recorded 100x Engineer and PentAGI entries remain authoritative where present; no duplication or scope expansion is intended.
+
+
+## External architecture research — Claude-Red, RAGFlow, XERJ, LocalCode and NectarLink (2026-11-28)
+
+- [ ] **P1 — https://github.com/SnailSploit/Claude-Red:** Review defensive vulnerability taxonomy, coverage mapping and remediation guidance only; exclude offensive execution procedures. Validate knowledge against authoritative references and existing authorization and evidence gates.
+- [ ] **P1 — https://github.com/infiniflow/ragflow:** Evaluate forensic document extraction, layout/OCR/table fidelity and source-linked citations on synthetic or authorized artifacts. Preserve originals, extraction offsets and hashes; distinguish extracted claims from verified findings.
+- [ ] **P1 — https://github.com/xerj-org/xerj:** Evaluate lightweight evidence indexing, exact/full-text and hybrid retrieval, deterministic fact correlation and explicit unknown/conflict outcomes. Benchmark recall, provenance, isolation, latency and memory; preserve original evidence.
+
+Research candidates only, not implemented features or mandatory dependencies. Audit upstream source, revision, component licenses and dependencies before adoption; independently reproduce claimed performance and compare existing/native alternatives. Record adoption/rejection decisions, resource costs, negative tests and source-bound evidence under existing 100x Engineer gates. Treat external inputs as untrusted; preserve explicit authorization, privacy, provenance and existing acceptance gates. For NectarLink verify GPL/MPL/protocol-specific licensing and interoperability boundaries. Do not weaken project scope or existing deployment gates.
