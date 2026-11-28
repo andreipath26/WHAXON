@@ -1747,6 +1747,7 @@ def test_approved_followup_reauthorizes_ancestor_at_scheduler_dispatch(tmp_path)
 
 def test_catalog_provider_dispatch_passes_sanitized_environment(monkeypatch):
     import asyncio
+
     import whaxon.adapters
 
     monkeypatch.setattr(whaxon.adapters, "get_adapter", lambda tool_id: object())
