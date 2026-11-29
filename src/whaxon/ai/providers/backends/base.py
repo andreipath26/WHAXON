@@ -54,6 +54,7 @@ def validate_provider_endpoint(host: str, *, allow_loopback_http: bool = False) 
 
 def provider_urlopen(
     request, *, timeout: float = 60.0, allow_loopback_http: bool = False,
+    authorization_context=None,
 ):
     """Open a provider request without ambient proxies or cross-origin redirects.
 
@@ -63,11 +64,25 @@ def provider_urlopen(
     except for explicit loopback Ollama endpoints.
     """
     from urllib.parse import urlsplit
-    from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
     parsed = urlsplit(request.full_url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
     validate_provider_endpoint(origin, allow_loopback_http=allow_loopback_http)
+    if parsed.scheme == "https":
+        # External provider sockets belong to the authorization-aware broker.
+        # Missing context fails before opening either local or external sockets.
+        from whaxon.core.provider_authorization import ProviderAuthorizationContext
+        if not isinstance(authorization_context, ProviderAuthorizationContext):
+            raise BackendError("external provider request requires broker authorization")
+        from whaxon.core.provider_egress_broker import ProviderBrokerClient
+        return ProviderBrokerClient(authorization_context.socket_path, timeout=timeout).open(
+            request, capability=authorization_context.capability,
+        )
+
+    # Explicit loopback-only HTTP (Ollama) remains direct. The endpoint validator
+    # rejects non-loopback hosts before this point; systemd units must still
+    # constrain this path at the OS boundary.
+    from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
     class _NoRedirect(HTTPRedirectHandler):
         def redirect_request(self, request, fp, code, msg, headers, newurl):
