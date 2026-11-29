@@ -36,6 +36,9 @@ def test_parallel_workers_cannot_dispatch_after_concurrent_approval_revocation(
     task_count = 24
     core = Core(tmp_path)
     core.create_mission("mission", "G02 concurrent dispatch revocation fence")
+    core.configure_mission_execution_limits(
+        "mission", max_total_attempts=task_count, max_concurrency=task_count,
+    )
     manifest = CapabilityManifest(
         capability_id="fixture.concurrent_network",
         provider_id="fixture.concurrent_authorization",
