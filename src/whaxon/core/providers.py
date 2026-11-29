@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import multiprocessing
 import os
 import re
 import shutil
@@ -13,6 +14,60 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
+
+
+
+def _finding_verification_process(connection, payload_dir, finding_data, target_url, revalidate):
+    """Run urllib validation in a killable child process.
+
+    Request authorization stays in the parent over the pipe. Killing this worker
+    closes a blocked socket and prevents it from outliving the scheduler fence.
+    """
+    try:
+        from .findings import Finding
+        from .validator import Validator
+
+        finding = Finding(
+            kind=finding_data["kind"], severity=finding_data["severity"],
+            source=finding_data["source"], data=finding_data["data"],
+            raw_line=finding_data["raw_line"],
+            remediation=finding_data.get("remediation", ""),
+            impact=finding_data.get("impact", ""), cvss=finding_data.get("cvss"),
+            cwe=finding_data.get("cwe", ""),
+            references=tuple(finding_data.get("references") or ()),
+            lookup_hint=finding_data.get("lookup_hint", ""),
+            request_context=finding_data.get("request_context", {}),
+        )
+
+        def authorize(url):
+            connection.send(("authorize", url))
+            return connection.recv() == ("authorized", True)
+
+        validator = Validator(Path(payload_dir), authorize_request=authorize)
+        if revalidate:
+            status, reason = validator.revalidate(finding, target_url=target_url)
+        else:
+            status, reason = validator.validate(finding, target_url=target_url)
+        connection.send(("result", status, str(reason)[:2000]))
+    except BaseException as exc:
+        try:
+            connection.send(("error", type(exc).__name__, str(exc)[:1000]))
+        except (BrokenPipeError, EOFError, OSError):
+            pass
+    finally:
+        connection.close()
+
+
+async def _stop_validation_process(process):
+    """Terminate, then force-kill, a verifier process that did not exit promptly."""
+    if process.is_alive():
+        process.terminate()
+        await asyncio.shield(asyncio.to_thread(process.join, 0.5))
+    if process.is_alive():
+        process.kill()
+        await asyncio.shield(asyncio.to_thread(process.join, 1.0))
+    else:
+        await asyncio.shield(asyncio.to_thread(process.join, 0.5))
 
 from .capabilities import (
     CapabilityManifest,
@@ -637,6 +692,7 @@ class FindingVerificationProvider:
         if not callable(authorize_task):
             raise TypeError("authorize_task must be callable")
         self.authorize_task = authorize_task
+        self._validation_processes: dict[str, Any] = {}
         self._manifests = {}
         schema = {
             "type": "object",
@@ -855,12 +911,61 @@ class FindingVerificationProvider:
                 return validator.validate(finding, target_url=task.target)
             return validator.revalidate(finding, target_url=task.target)
 
-        validation_task = asyncio.create_task(asyncio.to_thread(run_validation))
+        context = multiprocessing.get_context("spawn")
+        parent_connection, child_connection = context.Pipe(duplex=True)
+        validation_process = context.Process(
+            target=_finding_verification_process,
+            args=(
+                child_connection,
+                str(Path(__file__).resolve().parents[1] / "data" / "payloads"),
+                {
+                    "kind": finding.kind, "severity": finding.severity,
+                    "source": finding.source, "data": finding.data,
+                    "raw_line": finding.raw_line,
+                    "remediation": finding.remediation, "impact": finding.impact,
+                    "cvss": finding.cvss, "cwe": finding.cwe,
+                    "references": tuple(finding.references),
+                    "lookup_hint": finding.lookup_hint,
+                    "request_context": finding.request_context,
+                },
+                task.target,
+                task.capability_id not in self._VERIFY_ONLY,
+            ),
+            daemon=True,
+            name=f"whaxon-verifier-{evidence_job_id}",
+        )
         try:
-            # urllib calls are synchronous and bounded by the validator's
-            # per-request timeout. Keep them off the scheduler loop so its
-            # deadline, heartbeat, and cancellation handling remain live.
-            status, reason = await asyncio.shield(validation_task)
+            validation_process.start()
+        finally:
+            child_connection.close()
+        self._validation_processes[evidence_job_id] = validation_process
+        try:
+            # The validator blocks in urllib inside its own process. All
+            # authorization decisions still run here, where live scope and
+            # approval state are available to the scheduler.
+            while True:
+                if parent_connection.poll():
+                    message = parent_connection.recv()
+                    if message[0] == "authorize":
+                        try:
+                            allowed = authorize_probe(message[1]) is True
+                        except Exception:
+                            allowed = False
+                        parent_connection.send(("authorized", allowed))
+                    elif message[0] == "result":
+                        status, reason = message[1], message[2]
+                        break
+                    elif message[0] == "error":
+                        raise RuntimeError(
+                            f"verification worker failed: {message[1]}: {message[2]}"
+                        )
+                    else:
+                        raise RuntimeError("verification worker returned an invalid message")
+                elif not validation_process.is_alive():
+                    if parent_connection.poll():
+                        continue
+                    raise RuntimeError("verification worker exited without a result")
+                await asyncio.sleep(0.01)
             reason = str(reason)[:2000]
             finding_data = finding.data if isinstance(finding.data, dict) else {}
             observation_details = (
@@ -903,39 +1008,30 @@ class FindingVerificationProvider:
             if not self.store.seal_engine_v2_provider_result(evidence_job_id):
                 raise RuntimeError("could not seal complete verification output")
         except asyncio.CancelledError:
-            # Cancellation cannot abort an in-flight urllib request. Stop any
-            # follow-up probes, then drain the current bounded request before
-            # returning control to the scheduler. Its attempt remains uncertain
-            # because an external request may already have reached the target.
+            # A blocked urllib request cannot be interrupted by cancelling a
+            # thread. The isolated verifier process is terminated immediately;
+            # the process group/socket boundary prevents later probes.
             validation_cancelled.set()
-            while not validation_task.done():
-                try:
-                    await asyncio.shield(validation_task)
-                except asyncio.CancelledError:
-                    validation_cancelled.set()
-                except Exception:
-                    break
-            try:
-                if validation_task.done():
-                    validation_task.result()
-            except Exception:
-                pass
+            await _stop_validation_process(validation_process)
             try:
                 self.store.set_failed(
                     evidence_job_id,
                     "verification provider cancelled before sealing evidence",
                 )
             except Exception:
-                # Preserve scheduler cancellation; it records the dispatch as
-                # uncertain even if evidence persistence itself is unavailable.
+                # Preserve scheduler cancellation if persistence is unavailable.
                 pass
             raise
         except Exception as exc:
+            await _stop_validation_process(validation_process)
             self.store.set_failed(
                 evidence_job_id,
                 f"verification provider stopped before sealing evidence: {type(exc).__name__}",
             )
             raise
+        finally:
+            parent_connection.close()
+            self._validation_processes.pop(evidence_job_id, None)
         return {
             "job_id": evidence_job_id,
             "tool_id": task.capability_id.removeprefix("tool."),
