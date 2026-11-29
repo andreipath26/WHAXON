@@ -773,6 +773,22 @@ class ToolRunner:
                 ))
         return job_id
 
+    @staticmethod
+    def _sanitize_tool_environment(env: dict[str, str] | None) -> dict[str, str]:
+        """Allow basic runtime settings while stripping proxy/token credentials."""
+        permitted = {
+            "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR",
+            "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+            "TERM", "COLORTERM", "NO_COLOR", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        }
+        source = os.environ if env is None else env
+        clean = {
+            key: value for key, value in source.items()
+            if key in permitted and isinstance(value, str) and "\0" not in value
+        }
+        clean.setdefault("PATH", os.defpath)
+        return clean
+
     def _sandbox_tool_argv(self, argv: Sequence[str], target: str) -> list[str]:
         """Launch a scanner under an exact one-task IP allowlist."""
         import ipaddress
@@ -833,6 +849,7 @@ class ToolRunner:
 
         try:
             argv = self._sandbox_tool_argv(argv, target)
+            env = self._sanitize_tool_environment(env)
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
