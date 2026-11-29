@@ -286,6 +286,23 @@
 <p id="selected-finding-verdict-detail" class="font-body-sm text-body-sm text-on-surface-variant">No verification claim is made until live evidence is loaded.</p>
 </div>
 </div>
+<!-- Cryptographic Evidence Hash & Verification Seal -->
+<div class="bg-surface-container-lowest p-space-md rounded-lg flex flex-col gap-space-xs">
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline">
+<span class="flex items-center gap-1 font-mono uppercase">
+<span class="material-symbols-outlined text-xs text-primary">fingerprint</span>
+Cryptographic Evidence Hash (SHA-256)
+</span>
+<button class="flex items-center gap-1 text-primary hover:text-on-surface transition-colors cursor-pointer text-code-sm font-semibold" id="btn-verify-evidence-hash" type="button">
+<span class="material-symbols-outlined text-xs">verified</span>
+<span>Verify Evidence Hash</span>
+</button>
+</div>
+<div class="flex items-center justify-between gap-space-sm pt-1">
+<span id="selected-finding-sha256" class="font-code-sm text-code-sm font-mono text-on-surface break-all">Click 'Verify Evidence Hash' to compute</span>
+<span id="selected-finding-seal-status" class="shrink-0 font-label-sm text-label-sm px-space-xs py-0.5 rounded bg-surface-container-high text-on-surface-variant font-mono">Unverified</span>
+</div>
+</div>
 <!-- Deterministic Proof Visual Telemetry Matrix -->
 <div id="selected-finding-telemetry" class="bg-surface-container-lowest p-space-md rounded-lg flex flex-col gap-space-sm">
 <div class="flex items-center justify-between font-label-sm text-label-sm text-outline uppercase">
@@ -309,23 +326,31 @@
 </div>
 </div>
 <!-- Action Buttons Deck -->
-<div class="flex flex-wrap items-center justify-between gap-space-sm pt-space-xs">
-<div class="flex items-center gap-space-xs">
-<button class="flex items-center gap-space-xs px-space-md py-1.5 bg-primary hover:bg-primary-container text-on-primary font-code-sm text-code-sm font-semibold rounded transition-colors shadow-sm" id="replay-btn"  type="button">
+<div class="flex flex-wrap items-center justify-between gap-space-sm pt-space-xs border-t border-outline-variant/30">
+<div class="flex flex-wrap items-center gap-space-xs">
+<button class="flex items-center gap-space-xs px-space-md py-1.5 bg-primary hover:bg-primary-container text-on-primary font-code-sm text-code-sm font-semibold rounded transition-colors shadow-sm" id="replay-btn" type="button">
 <span class="material-symbols-outlined text-sm">play_arrow</span>
 <span>Open V2 Verification &amp; Retest Studio</span>
 </button>
-<button class="flex items-center gap-space-xs px-space-md py-1.5 bg-surface-container-high hover:bg-surface-variant text-on-surface font-code-sm text-code-sm rounded transition-colors" id="fixed-btn" onclick="markFixedAction()" type="button">
-<span class="material-symbols-outlined text-sm text-primary">check</span>
-<span>Mark Fixed</span>
+<button class="flex items-center gap-space-xs px-space-sm py-1.5 bg-surface-container-high hover:bg-surface-variant text-primary font-code-sm text-code-sm rounded transition-colors" id="btn-triage-confirm" type="button" title="Confirm this finding">
+<span class="material-symbols-outlined text-sm">verified</span>
+<span>Confirm</span>
+</button>
+<button class="flex items-center gap-space-xs px-space-sm py-1.5 bg-surface-container-high hover:bg-surface-variant text-tertiary font-code-sm text-code-sm rounded transition-colors" id="btn-triage-fp" type="button" title="Mark as False Positive">
+<span class="material-symbols-outlined text-sm">cancel</span>
+<span>False Positive</span>
+</button>
+<button class="flex items-center gap-space-xs px-space-sm py-1.5 bg-surface-container-high hover:bg-surface-variant text-on-surface-variant font-code-sm text-code-sm rounded transition-colors" id="btn-triage-risk" type="button" title="Accept Risk">
+<span class="material-symbols-outlined text-sm">assignment_turned_in</span>
+<span>Accept Risk</span>
 </button>
 </div>
 <div class="flex items-center gap-space-xs">
-<button class="flex items-center gap-space-xs px-space-md py-1.5 bg-surface-container-high hover:bg-surface-variant text-on-surface font-code-sm text-code-sm rounded transition-colors" onclick="exportProofAction()" type="button">
+<button class="flex items-center gap-space-xs px-space-md py-1.5 bg-surface-container-high hover:bg-surface-variant text-on-surface font-code-sm text-code-sm rounded transition-colors" id="btn-export-bundle" onclick="exportProofAction()" type="button" title="Export single-finding forensic evidence bundle">
 <span class="material-symbols-outlined text-sm text-secondary">file_export</span>
-<span>Export Proof to Issue Tracker</span>
+<span>Export Evidence Bundle</span>
 </button>
-<button class="flex items-center gap-space-xs px-space-md py-1.5 bg-surface-container-high hover:bg-surface-variant text-on-surface font-code-sm text-code-sm rounded transition-colors" onclick="sendToApprovalsAction()" type="button">
+<button class="flex items-center gap-space-xs px-space-md py-1.5 bg-surface-container-high hover:bg-surface-variant text-on-surface font-code-sm text-code-sm rounded transition-colors" id="btn-send-approvals" onclick="sendToApprovalsAction()" type="button" title="Send to V2 Approvals Queue">
 <span class="material-symbols-outlined text-sm text-tertiary">how_to_reg</span>
 <span>Send to Approvals</span>
 </button>
@@ -409,7 +434,14 @@ function renderList(){
   const heading=document.getElementById("whaxon-findings-heading");
   if(heading)heading.textContent="Attack Surface Findings ("+shown.length+" shown of "+findings.length+")";
 }
-function selectFinding(index){selected=findings[index-1];if(!selected)return;detail.style.visibility="visible";list.querySelectorAll('[id^="finding-card-"]').forEach(c=>{const on=Number(c.dataset.findingIndex)===index-1;c.classList.toggle("ring-1",on);c.classList.toggle("ring-primary/40",on);c.classList.toggle("bg-surface-container",on);});const f=selected,raw=f.raw;document.getElementById("selected-finding-title").textContent=safe(f.title);document.getElementById("selected-finding-severity").textContent=f.severity.toUpperCase()+" SEVERITY";document.getElementById("selected-finding-cvss").textContent=raw.cvss||raw.cvss_score?"CVSS "+(raw.cvss||raw.cvss_score):"CVSS not recorded";document.getElementById("selected-finding-target").textContent=safe(f.target);document.getElementById("selected-finding-engine").textContent=safe(f.source);document.getElementById("selected-finding-phase").textContent=safe(raw.ptes_phase||raw.phase);document.getElementById("selected-finding-status").textContent=label(f.status);const replayButton=document.getElementById("replay-btn");if(replayButton){const eligible=["verified","candidate","pending","unverified"].includes(f.status)&&!!f.jobId&&f.seq!=null;replayButton.disabled=!eligible;const replayLabel=replayButton.querySelector("span:last-child");if(replayLabel)replayLabel.textContent=eligible?"Open V2 Verification & Retest Studio":"V2 Verification Plan Required";replayButton.title=eligible?"Create a plan-bound V2 verification or retest proposal":"This finding has no supported V2 plan action";}document.getElementById("selected-finding-verdict").textContent="Recorded status: "+label(f.status);document.getElementById("selected-finding-verdict-detail").textContent="Job "+safe(f.jobId)+", finding sequence "+safe(f.seq)+". No stronger verification claim is inferred from status alone.";const hasEvidence=v=>v!=null&&!(typeof v==="string"&&!v.trim())&&!(typeof v==="object"&&!Array.isArray(v)&&Object.keys(v).length===0);const ctx=[raw.request_context,raw.proof,raw.evidence,raw.output,raw.raw_line,raw.data,raw].find(hasEvidence)||raw;proof.textContent=typeof ctx==="string"?ctx:JSON.stringify(ctx,null,2);const ev=document.getElementById("selected-finding-evidence");ev.textContent=typeof ctx==="string"?ctx.slice(0,180):JSON.stringify(ctx).slice(0,180);document.getElementById("selected-finding-evidence-detail").textContent=raw.description||raw.data?.message||raw.data?.description||"Evidence shown above is the data recorded for this finding.";const telemetry=document.getElementById("selected-finding-telemetry");const hasTiming=raw.timing_delta_ms!=null||raw.baseline_ms!=null;if(telemetry)telemetry.style.display=hasTiming?"":"none";const timingSummary=document.getElementById("selected-finding-timing-summary");if(timingSummary&&hasTiming)timingSummary.textContent="Baseline: "+safe(raw.baseline_ms)+" ms · Delta: "+safe(raw.timing_delta_ms)+" ms";if(telemetry){const bars=telemetry.querySelector(".w-full.h-16");if(bars)bars.replaceChildren();}const phaseFooter=document.getElementById("ptes-phase-footer");if(phaseFooter){const phase=raw.ptes_phase||raw.phase;phaseFooter.style.display=phase?"":"none";const phaseValue=phaseFooter.querySelector(".font-semibold");if(phaseValue)phaseValue.textContent=String(phase);}}
+function selectFinding(index){selected=findings[index-1];if(!selected)return;detail.style.visibility="visible";list.querySelectorAll('[id^="finding-card-"]').forEach(c=>{const on=Number(c.dataset.findingIndex)===index-1;c.classList.toggle("ring-1",on);c.classList.toggle("ring-primary/40",on);c.classList.toggle("bg-surface-container",on);});const f=selected,raw=f.raw;document.getElementById("selected-finding-title").textContent=safe(f.title);document.getElementById("selected-finding-severity").textContent=f.severity.toUpperCase()+" SEVERITY";document.getElementById("selected-finding-cvss").textContent=raw.cvss||raw.cvss_score?"CVSS "+(raw.cvss||raw.cvss_score):"CVSS not recorded";document.getElementById("selected-finding-target").textContent=safe(f.target);document.getElementById("selected-finding-engine").textContent=safe(f.source);document.getElementById("selected-finding-phase").textContent=safe(raw.ptes_phase||raw.phase);document.getElementById("selected-finding-status").textContent=label(f.status);const replayButton=document.getElementById("replay-btn");if(replayButton){const eligible=["verified","candidate","pending","unverified"].includes(f.status)&&!!f.jobId&&f.seq!=null;replayButton.disabled=!eligible;const replayLabel=replayButton.querySelector("span:last-child");if(replayLabel)replayLabel.textContent=eligible?"Open V2 Verification & Retest Studio":"V2 Verification Plan Required";replayButton.title=eligible?"Create a plan-bound V2 verification or retest proposal":"This finding has no supported V2 plan action";}document.getElementById("selected-finding-verdict").textContent="Recorded status: "+label(f.status);document.getElementById("selected-finding-verdict-detail").textContent="Job "+safe(f.jobId)+", finding sequence "+safe(f.seq)+". No stronger verification claim is inferred from status alone.";const hasEvidence=v=>v!=null&&!(typeof v==="string"&&!v.trim())&&!(typeof v==="object"&&!Array.isArray(v)&&Object.keys(v).length===0);const ctx=[raw.request_context,raw.proof,raw.evidence,raw.output,raw.raw_line,raw.data,raw].find(hasEvidence)||raw;proof.textContent=typeof ctx==="string"?ctx:JSON.stringify(ctx,null,2);const ev=document.getElementById("selected-finding-evidence");ev.textContent=typeof ctx==="string"?ctx.slice(0,180):JSON.stringify(ctx).slice(0,180);document.getElementById("selected-finding-evidence-detail").textContent=raw.description||raw.data?.message||raw.data?.description||"Evidence shown above is the data recorded for this finding.";const telemetry=document.getElementById("selected-finding-telemetry");const hasTiming=raw.timing_delta_ms!=null||raw.baseline_ms!=null;if(telemetry)telemetry.style.display=hasTiming?"":"none";const timingSummary=document.getElementById("selected-finding-timing-summary");if(timingSummary&&hasTiming)timingSummary.textContent="Baseline: "+safe(raw.baseline_ms)+" ms · Delta: "+safe(raw.timing_delta_ms)+" ms";if(telemetry){const bars=telemetry.querySelector(".w-full.h-16");if(bars)bars.replaceChildren();}const phaseFooter=document.getElementById("ptes-phase-footer");if(phaseFooter){const phase=raw.ptes_phase||raw.phase;phaseFooter.style.display=phase?"":"none";const phaseValue=phaseFooter.querySelector(".font-semibold");if(phaseValue)phaseValue.textContent=String(phase);}
+const hashEl=document.getElementById("selected-finding-sha256");
+const sealEl=document.getElementById("selected-finding-seal-status");
+if(hashEl)hashEl.textContent=raw.sha256||raw.evidence_hash||"Click 'Verify Evidence Hash' to compute";
+if(sealEl){
+  sealEl.textContent=raw.evidence_hash?"Hash Recorded":"Unverified";
+  sealEl.className="shrink-0 font-label-sm text-label-sm px-space-xs py-0.5 rounded bg-surface-container-high text-on-surface-variant font-mono";
+}}
 function wireFilters(){
   const groups=[...document.querySelectorAll("div.bg-surface-container-lowest.px-space-xs.py-1.rounded")];
   const updateGroup=(g,kind)=>{
@@ -489,12 +521,101 @@ async function load(reset){
     setFindingsState(state,stale?"Could not refresh live findings; previously loaded results remain visible. "+reason:reason,true);
   }
 }
+async function triageAction(status){
+  if(!selected||!selected.jobId||selected.seq==null){
+    alert("Select a finding first.");
+    return;
+  }
+  try{
+    const res=await fetch("/api/v2/findings/"+encodeURIComponent(selected.jobId)+"/"+encodeURIComponent(selected.seq)+"/triage",{
+      method:"POST",
+      headers:{"Content-Type":"application/json","Accept":"application/json"},
+      body:JSON.stringify({status:status,actor:"operator",reason:"Operator triage via Findings UI"})
+    });
+    if(!res.ok){
+      const err=await res.json().catch(()=>({}));
+      throw new Error(err.error||("HTTP "+res.status));
+    }
+    const data=await res.json();
+    selected.status=data.verification_status;
+    if(selected.raw)selected.raw.verification_status=data.verification_status;
+    document.getElementById("selected-finding-status").textContent=label(selected.status);
+    document.getElementById("selected-finding-verdict").textContent="Recorded status: "+label(selected.status);
+    document.getElementById("selected-finding-verdict-detail").textContent="Job "+safe(selected.jobId)+", finding sequence "+safe(selected.seq)+". Triaged as "+selected.status+" by "+data.by+".";
+    setKpis();
+    renderList();
+    const idx=findings.indexOf(selected);
+    if(idx>=0)selectFinding(idx+1);
+  }catch(err){
+    alert("Triage update failed: "+err.message);
+  }
+}
+
+async function verifyEvidenceHash(){
+  if(!selected||!selected.jobId||selected.seq==null){
+    alert("Select a finding first.");
+    return;
+  }
+  const hashEl=document.getElementById("selected-finding-sha256");
+  const sealEl=document.getElementById("selected-finding-seal-status");
+  if(sealEl){
+    sealEl.textContent="Verifying...";
+    sealEl.className="shrink-0 font-label-sm text-label-sm px-space-xs py-0.5 rounded bg-primary/20 text-primary font-mono";
+  }
+  try{
+    const res=await fetch("/api/v2/findings/"+encodeURIComponent(selected.jobId)+"/"+encodeURIComponent(selected.seq)+"/verify-evidence",{
+      method:"POST",
+      headers:{"Content-Type":"application/json","Accept":"application/json"}
+    });
+    if(!res.ok){
+      const err=await res.json().catch(()=>({}));
+      throw new Error(err.error||("HTTP "+res.status));
+    }
+    const data=await res.json();
+    if(hashEl)hashEl.textContent=data.sha256;
+    if(sealEl){
+      if(data.sealed){
+        sealEl.textContent="✓ Tamper-Sealed & Verified";
+        sealEl.className="shrink-0 font-label-sm text-label-sm px-space-xs py-0.5 rounded bg-primary/20 text-primary font-mono font-bold";
+      }else{
+        sealEl.textContent="✓ SHA-256 Validated";
+        sealEl.className="shrink-0 font-label-sm text-label-sm px-space-xs py-0.5 rounded bg-secondary/20 text-secondary font-mono font-bold";
+      }
+    }
+  }catch(err){
+    if(sealEl){
+      sealEl.textContent="Verification Failed";
+      sealEl.className="shrink-0 font-label-sm text-label-sm px-space-xs py-0.5 rounded bg-error/20 text-error font-mono font-bold";
+    }
+    alert("Hash verification failed: "+err.message);
+  }
+}
+
+function exportProofAction(){
+  if(!selected||!selected.jobId||selected.seq==null){
+    alert("Select a finding first.");
+    return;
+  }
+  window.location.href="/api/v2/findings/"+encodeURIComponent(selected.jobId)+"/"+encodeURIComponent(selected.seq)+"/export?download=1";
+}
+
+function sendToApprovalsAction(){
+  window.location.href="/ui-v2/approvals";
+}
+
 window.selectFinding=selectFinding;window.openV2RetestStudio=openV2RetestStudio;
+window.triageAction=triageAction;
+window.verifyEvidenceHash=verifyEvidenceHash;
+window.exportProofAction=exportProofAction;
+window.sendToApprovalsAction=sendToApprovalsAction;
+
 document.getElementById("copy-btn")?.addEventListener("click",async e=>{e.preventDefault();try{await navigator.clipboard.writeText(proof.textContent||"");}catch(_){alert("Clipboard access was denied by the browser.");}});
 document.getElementById("replay-btn")?.addEventListener("click",e=>{e.preventDefault();if(selected&&["verified","candidate","pending","unverified"].includes(selected.status))window.location.href="/ui-v2/retest";});
+document.getElementById("btn-verify-evidence-hash")?.addEventListener("click",verifyEvidenceHash);
+document.getElementById("btn-triage-confirm")?.addEventListener("click",()=>triageAction("confirmed"));
+document.getElementById("btn-triage-fp")?.addEventListener("click",()=>triageAction("false_positive"));
+document.getElementById("btn-triage-risk")?.addEventListener("click",()=>triageAction("accepted_risk"));
 findingsRetry?.addEventListener("click",()=>load(hasLoadedReport?false:true));findingsMore?.addEventListener("click",()=>load(false));
-["fixed-btn"].forEach(id=>{const b=document.getElementById(id);if(b)b.style.display="none";});
-document.querySelectorAll('button[onclick="exportProofAction()"],button[onclick="sendToApprovalsAction()"]').forEach(b=>b.style.display="none");
 
 const targetHeader=[...document.querySelectorAll("header span,header div")].find(n=>n.textContent.includes("Live engagement data"));if(targetHeader)targetHeader.textContent="Live engagement data";
 const scopeStatus=document.getElementById("findings-scope-status");

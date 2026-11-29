@@ -1296,7 +1296,8 @@ class JobStore:
 
                     # Pull findings for this job
                     f_rows = c.execute(
-                        "SELECT kind, severity, source, data_json, raw_line, enrichment_json "
+                        "SELECT kind, severity, source, data_json, raw_line, enrichment_json, "
+                        "verification_status, verified_by, verification_reason "
                         "FROM findings WHERE job_id=? ORDER BY seq",
                         (j["id"],),
                     ).fetchall()
@@ -1339,6 +1340,9 @@ class JobStore:
                             "impact": enrich.get("impact", ""),
                             "cvss": enrich.get("cvss"),
                             "cwe": enrich.get("cwe", ""),
+                            "verification_status": f["verification_status"] or "candidate",
+                            "verified_by": f["verified_by"] or "engine",
+                            "verification_reason": f["verification_reason"] or "",
                         })
                         seen[key] = len(t["findings"]) - 1
                         t["finding_count"] += 1

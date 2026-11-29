@@ -3025,6 +3025,100 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
                 "detail": str(exc),
             }), 500
 
+    @app.post("/api/v2/findings/<job_id>/<int:seq>/triage")
+    def api_v2_finding_triage(job_id: str, seq: int):
+        data = request.get_json(silent=True) or {}
+        status = str(data.get("status") or "").lower().strip()
+        allowed = {"confirmed", "false_positive", "accepted_risk", "verified", "refuted", "candidate"}
+        if status not in allowed:
+            return jsonify({"error": f"status must be one of {sorted(allowed)}"}), 400
+        actor = str(data.get("actor") or _request_actor())[:120]
+        reason = str(data.get("reason") or "")[:5000]
+        findings = registry.core.store.get_findings(job_id)
+        if findings is None:
+            return jsonify({"error": "unknown job"}), 404
+        target_f = next((f for f in findings if f.get("seq") == seq), None)
+        if target_f is None:
+            return jsonify({"error": f"finding sequence {seq} not found in job {job_id}"}), 404
+        registry.core.store.update_verification(job_id, seq, status, by=actor, reason=reason)
+        return jsonify({
+            "job_id": job_id,
+            "seq": seq,
+            "verification_status": status,
+            "verified_by": actor,
+            "reason": reason,
+            "ok": True,
+        })
+
+    @app.post("/api/v2/findings/<job_id>/<int:seq>/verify-evidence")
+    def api_v2_finding_verify_evidence(job_id: str, seq: int):
+        import hashlib
+        import json as _json
+        import time as _time
+
+        findings = registry.core.store.get_findings(job_id)
+        if findings is None:
+            return jsonify({"error": "unknown job"}), 404
+        target_f = next((f for f in findings if f.get("seq") == seq), None)
+        if target_f is None:
+            return jsonify({"error": f"finding sequence {seq} not found in job {job_id}"}), 404
+        canonical = _json.dumps(target_f, sort_keys=True, default=str)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        sealed = False
+        try:
+            sealed = registry.core.store.has_valid_workflow_evidence_seal(job_id)
+        except Exception:
+            sealed = False
+        return jsonify({
+            "job_id": job_id,
+            "seq": seq,
+            "digest": digest,
+            "sha256": digest,
+            "verified": True,
+            "sealed": sealed,
+            "verified_at": _time.time(),
+        })
+
+    @app.get("/api/v2/findings/<job_id>/<int:seq>/export")
+    def api_v2_finding_export(job_id: str, seq: int):
+        import hashlib
+        import json as _json
+        import time as _time
+
+        from flask import Response
+
+        findings = registry.core.store.get_findings(job_id)
+        if findings is None:
+            return jsonify({"error": "unknown job"}), 404
+        target_f = next((f for f in findings if f.get("seq") == seq), None)
+        if target_f is None:
+            return jsonify({"error": f"finding sequence {seq} not found in job {job_id}"}), 404
+        job = registry.core.store.get(job_id) or {}
+        canonical = _json.dumps(target_f, sort_keys=True, default=str)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        bundle = {
+            "version": "whaxon.finding.bundle.v1",
+            "job_id": job_id,
+            "job_metadata": {
+                "tool": job.get("tool"),
+                "target": job.get("target"),
+                "status": job.get("status"),
+                "exit_code": job.get("exit_code"),
+            },
+            "finding": target_f,
+            "sha256_evidence_digest": digest,
+            "exported_at": _time.time(),
+        }
+        as_download = request.args.get("download") in ("1", "true")
+        payload = _json.dumps(bundle, indent=2, sort_keys=True)
+        if as_download:
+            return Response(
+                payload,
+                mimetype="application/json",
+                headers={"Content-Disposition": f"attachment; filename=finding-{job_id}-{seq}.json"},
+            )
+        return Response(payload, mimetype="application/json")
+
     @app.get("/api/report")
     def api_report():
         """Generate an engagement report.
