@@ -1,15 +1,19 @@
 [Unit]
 Description=WHAXON Engine V2 durable workflow request worker
-After=network.target
+After=network.target whaxon-provider-egress.service
+Wants=whaxon-provider-egress.service
 RequiresMountsFor=/var/lib/whaxon
 
 [Service]
 Type=simple
 User=whaxon
-Group=whaxon
+Group=whaxon-egress
 WorkingDirectory=/opt/whaxon
 StateDirectory=whaxon
 StateDirectoryMode=0700
+RuntimeDirectory=whaxon-core
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
 EnvironmentFile=-/etc/whaxon.env
 Environment=WHAXON_DATA=/var/lib/whaxon/data
 ExecStart=/opt/whaxon/.venv/bin/whaxon workflow plan serve-requests --poll-interval 1 --max-runs-per-batch 20
