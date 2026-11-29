@@ -6,7 +6,7 @@ import os
 import urllib.error
 import urllib.request
 
-from .base import BackendError, LLMBackend
+from .base import BackendError, LLMBackend, validate_provider_endpoint
 
 DEFAULT_HOST = "https://api.anthropic.com"
 DEFAULT_VERSION = "2023-06-01"
@@ -17,7 +17,7 @@ class AnthropicBackend(LLMBackend):
 
     def __init__(self, model: str, host: str | None = None, api_key: str | None = None, **options) -> None:
         super().__init__(model, **options)
-        self.host = (host or os.environ.get("WHAXON_ANTHROPIC_HOST") or DEFAULT_HOST).rstrip("/")
+        self.host = validate_provider_endpoint((host or os.environ.get("WHAXON_ANTHROPIC_HOST") or DEFAULT_HOST))
         self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY") or ""
 
     def available(self):
