@@ -13,7 +13,7 @@ DEFAULT_HOST = "http://127.0.0.1:11434"
 
 class OllamaBackend(LLMBackend):
     name = "ollama"
-    requires_broker_authorization = False
+    requires_broker_authorization = True
 
     def __init__(self, model: str, host: str | None = None, **options) -> None:
         super().__init__(model, **options)
@@ -35,7 +35,9 @@ class OllamaBackend(LLMBackend):
         )
         try:
             with provider_urlopen(req, timeout=timeout, allow_loopback_http=True, authorization_context=authorization_context) as resp:
-                body = resp.read().decode("utf-8")
+                body = resp.read(1_048_577).decode("utf-8")
+            if len(body) > 1_048_576:
+                return False, "ollama health response exceeds size limit"
         except urllib.error.HTTPError as e:
             raise BackendError("ollama HTTP %s: %s" % (e.code, e.reason)) from e
         except urllib.error.URLError as e:
