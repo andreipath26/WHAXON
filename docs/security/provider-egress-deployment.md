@@ -66,10 +66,12 @@ task. The scope policy does not claim per-port enforcement. Do not use this depl
 when an engagement requires narrower destination-port control unless a port-aware
 firewall or network namespace policy is installed for each task.
 
-The standalone CLI, TUI, and GUI launchers apply deny-all IP filtering and do not
-allow direct loopback. Provider traffic uses the broker's Unix socket. Scanner tasks
-require the per-task scope above. Do not run these entry points on a host that lacks
-systemd IP filtering; they stop before executing tools.
+On Linux, standalone CLI, TUI, and GUI launchers apply deny-all IP filtering when
+a user systemd manager is available. Without that manager, sanitized local/read-only
+UI commands remain available, but no app-wide OS network boundary is applied.
+Provider requests still require the broker, and scanner process creation fails closed
+unless the per-task systemd IP allowlist is available. Keep the user manager enabled
+for app-wide cgroup filtering; do not treat fallback mode as arbitrary-socket isolation.
 
 ## Operational verification
 
