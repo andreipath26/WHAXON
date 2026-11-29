@@ -1681,6 +1681,123 @@ class Core:
         except (ValueError, TypeError, RuntimeError, KeyError):
             return False
 
+    def revalidate_provider_capability(self, claims) -> bool:
+        """Revalidate broker claims against persisted V2 state at request time.
+
+        Only persisted, exact plan tasks with an active dispatch marker and
+        current task approval can authorize a provider socket. Request identity
+        (origin, method/path/port/protocol and request digest) must also be
+        explicitly present in the immutable approved task inputs.
+        """
+        import hashlib
+        import json
+        import time
+        from urllib.parse import urlsplit
+        from .provider_authorization import ProviderCapabilityClaims
+        from .workflow import WorkflowPlan, WorkflowTask
+
+        try:
+            if not isinstance(claims, ProviderCapabilityClaims):
+                return False
+            row = self.store.get_workflow_plan(claims.plan_id)
+            if (
+                row is None or row.get("status") == "cancel_requested"
+                or row.get("digest") != claims.plan_digest
+            ):
+                return False
+            self.store.verify_workflow_plan_integrity(claims.plan_id)
+            plan = WorkflowPlan.from_dict(row["plan"])
+            if plan.digest != claims.plan_digest:
+                return False
+            tasks = [task for task in plan.tasks if task.id == claims.task_id]
+            if len(tasks) != 1:
+                return False
+            task = tasks[0]
+            if task.target != claims.target:
+                return False
+            if hashlib.sha256(task.target.encode("utf-8")).hexdigest() != claims.target_digest:
+                return False
+            if (
+                task.inputs.get("provider_origin") != claims.origin
+                or task.inputs.get("provider_method") != claims.method
+                or task.inputs.get("provider_path") != claims.path
+                or task.inputs.get("provider_request_digest") != claims.request_digest
+            ):
+                return False
+            parsed_origin = urlsplit(claims.origin)
+            expected_port = parsed_origin.port or (443 if parsed_origin.scheme == "https" else 80)
+            if (
+                parsed_origin.scheme != claims.protocol
+                or expected_port != claims.port
+                or task.inputs.get("provider_port", expected_port) != claims.port
+            ):
+                return False
+            provider_id = getattr(self.providers, "manifest_for", None)
+            if not callable(provider_id):
+                return False
+            manifest = provider_id(task.capability_id)
+            if (
+                getattr(manifest, "provider_id", None) != claims.provider_id
+                or getattr(manifest, "provider_version", None) != claims.provider_version
+                or getattr(manifest, "fingerprint", None) != claims.manifest_fingerprint
+            ):
+                return False
+            scope = self.scope.summary()
+            scope_payload = {
+                "enabled": scope["enabled"],
+                "engagement": scope["engagement"],
+                "in_scope": scope["in_scope"],
+                "out_of_scope": scope["out_of_scope"],
+            }
+            scope_digest = hashlib.sha256(json.dumps(
+                scope_payload, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False, allow_nan=False,
+            ).encode("utf-8")).hexdigest()
+            if scope_digest != claims.scope_digest:
+                return False
+            if not self.scope.check_for_execution(task.target).allowed:
+                return False
+            if (
+                self.store.workflow_attempt_owned(claims.attempt_id) is not True
+                or self.store.get_workflow_attempt_status(claims.attempt_id) != "running"
+            ):
+                return False
+            events = []
+            cursor = 0
+            while True:
+                page = self.store.list_workflow_events(
+                    claims.plan_id, after_id=cursor, limit=1000,
+                )
+                if not page:
+                    break
+                events.extend(page)
+                cursor = page[-1]["id"]
+                if len(page) < 1000:
+                    break
+            dispatches = [
+                event for event in events
+                if event.get("event_type") == "dispatch_started"
+                and event.get("attempt_id") == claims.attempt_id
+                and event.get("task_ref") == claims.task_id
+            ]
+            if len(dispatches) != 1:
+                return False
+            approvals = [
+                item for item in self.store.list_workflow_approvals(claims.plan_id)
+                if item.get("approval_id") == claims.approval_id
+                and item.get("task_key") == claims.task_id
+                and item.get("revoked_at") is None
+                and float(item.get("expires_at", 0)) > time.time()
+            ]
+            if len(approvals) != 1:
+                return False
+            return self.store.has_valid_workflow_approval(
+                claims.plan_id, claims.task_id,
+            ) is True
+        except Exception:
+            # Storage, scope, manifest, or audit failures deny the provider socket.
+            return False
+
     def workflow_scheduler(
         self, *, plan_id: str | None = None, authorize=None, dispatch=None,
         worker_id: str = "workflow-worker",
