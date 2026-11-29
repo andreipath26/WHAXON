@@ -105,6 +105,7 @@ class ProviderCapabilityClaims:
     issued_at: int
     expires_at: int
     nonce: str
+    auth_epoch: int = 1
     request_budget: int = 1
     version: str = _TOKEN_VERSION
 
@@ -124,6 +125,12 @@ class ProviderCapabilityClaims:
                 raise ValueError(f"provider capability {name} must be lowercase SHA-256")
         if self.version != _TOKEN_VERSION:
             raise ValueError("unsupported provider capability version")
+        if (
+            isinstance(self.auth_epoch, bool)
+            or not isinstance(self.auth_epoch, int)
+            or self.auth_epoch < 1
+        ):
+            raise ValueError("provider capability auth_epoch must be a positive integer")
         if self.origin != _canonical_origin(
             self.origin, allow_loopback_http=allow_loopback_http,
         ):

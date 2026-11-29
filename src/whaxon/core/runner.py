@@ -646,15 +646,13 @@ class ToolRunner:
                 *argv,
                 stdout=_asyncio.subprocess.PIPE,
                 stderr=_asyncio.subprocess.PIPE,
+                start_new_session=(os.name == "posix"),
             )
             stdout, stderr = await _asyncio.wait_for(
                 proc.communicate(), timeout=timeout_s,
             )
         except TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            await self._kill_process_tree(proc)
             return "[error] ssh timeout"
         except FileNotFoundError:
             return "[error] ssh binary not found"
@@ -841,15 +839,17 @@ class ToolRunner:
             raise RuntimeError("scope service cannot provide pinned network destinations")
         from urllib.parse import urlsplit
 
+        from .port_filter import PortIsolationViolation, validate_execution_port_tuple
+
+        try:
+            target_port = validate_execution_port_tuple(target, argv)
+        except PortIsolationViolation as exc:
+            raise RuntimeError(f"port-level isolation violation: {exc}") from exc
+
         candidate = target if "://" in target else "//" + target
         try:
             parsed_target = urlsplit(candidate)
             target_host = parsed_target.hostname
-            target_port = parsed_target.port or (
-                443 if parsed_target.scheme == "https"
-                else 80 if parsed_target.scheme == "http"
-                else 1
-            )
         except ValueError as exc:
             raise RuntimeError("scanner target URL has an invalid port") from exc
         if not target_host:
@@ -857,6 +857,11 @@ class ToolRunner:
         resolution = resolver(target_host, port=target_port)
         if not getattr(resolution, "allowed", False):
             raise RuntimeError("scope denied scanner egress before process creation")
+        if getattr(resolution, "port", None):
+            try:
+                validate_execution_port_tuple(target, argv, allowed_ports=[resolution.port])
+            except PortIsolationViolation as exc:
+                raise RuntimeError(f"port-level isolation violation: {exc}") from exc
         addresses = getattr(resolution, "addresses", ())
         if not addresses:
             raise RuntimeError("scope returned no pinned scanner destinations")
@@ -1170,3 +1175,32 @@ class ToolRunner:
             # The leader may have exited while a descendant still holds pipes
             # open. Kill the isolated process group regardless of leader status.
             await self._kill_process_tree(proc)
+
+    def terminate_job_process_tree(self, job_id: str) -> bool:
+        """Stop the tool and any descendants started in its isolated process group with SIGKILL."""
+        proc = self._procs.get(job_id)
+        if proc is None:
+            return False
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, OSError):
+                pass
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
+        return True
+
+    def terminate_plan_processes(self, job_ids: Sequence[str]) -> int:
+        """Immediately and forcibly terminate process trees for all matching jobs/attempts."""
+        killed = 0
+        for job_id in job_ids:
+            if self.terminate_job_process_tree(job_id):
+                killed += 1
+        return killed
+
+
+Runner = ToolRunner
+

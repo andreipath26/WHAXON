@@ -47,11 +47,12 @@ name-rebinding to loopback or another destination. A loopback address is reachab
 only when that exact loopback address is returned by the V2 authorization resolver.
 Redirects or secondary requests to an unpinned host/IP cannot connect.
 
-systemd `IPAddressAllow` filters addresses, not ports. Consequently, every TCP/UDP
-port on each task's explicitly authorized pinned IP is reachable by that scanner
-task. There is no per-port restriction in this implementation; deployments requiring
-port-level policy need an additional port-aware firewall or isolated network
-namespace and must not treat this address-only filter as port enforcement.
+While systemd `IPAddressAllow` filters addresses at the OS network boundary, port-level
+isolation is strictly enforced in the tool and execution adapters (`src/whaxon/core/port_filter.py`).
+The runner extracts explicit ports from the authorized target and command-line arguments (e.g. `-p`,
+`--port`, `-u`, `--url`), rejecting unauthorized port expansion, mismatching port arguments, or
+arbitrary port scanning outside the approved target port tuple before process execution.
+
 
 The scanner child service is restricted to AF_INET/AF_INET6, cannot open AF_UNIX
 sockets, and has `/run/whaxon-egress` and `/run/whaxon-core` inaccessible. That prevents a same-UID scanner

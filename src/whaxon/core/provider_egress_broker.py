@@ -13,6 +13,7 @@ import json
 import socket
 import ssl
 import struct
+import threading
 from collections.abc import Callable
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -85,9 +86,13 @@ def _resolve_public(
     return unique
 
 
-def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], body: bytes,
-                    timeout: float, *, allow_loopback_http: bool = False,
-                    before_connect: Callable[[], bool] | None = None) -> tuple[int, dict[str, str], bytes]:
+def _pinned_request(
+    claims: ProviderCapabilityClaims, headers: dict[str, str], body: bytes,
+    timeout: float, *, allow_loopback_http: bool = False,
+    before_connect: Callable[[], bool] | None = None,
+    on_socket_created: Callable[[socket.socket], None] | None = None,
+    on_socket_closed: Callable[[socket.socket], None] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
     parsed = urlsplit(claims.origin + claims.path)
     host = parsed.hostname
     if not host:
@@ -100,6 +105,8 @@ def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], b
             raise ProviderEgressDenied("provider authorization changed before connect")
         sock = socket.socket(family, socket.SOCK_STREAM)
         sock.settimeout(timeout)
+        if on_socket_created is not None:
+            on_socket_created(sock)
         request_started = False
         try:
             if before_connect is not None and before_connect() is not True:
@@ -157,6 +164,9 @@ def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], b
                 raise ProviderEgressDenied(
                     "provider request failed after transmission began; retry denied"
                 ) from exc
+        finally:
+            if on_socket_closed is not None:
+                on_socket_closed(sock)
     raise ProviderEgressDenied("provider connection failed") from last_error
 
 
@@ -196,6 +206,8 @@ class _BrokerServer(HTTPServer):
 class ProviderEgressBroker:
     """Authenticated Unix-domain HTTP broker that owns upstream sockets."""
 
+    _instances: list[ProviderEgressBroker] = []
+
     def __init__(
         self,
         socket_path: str,
@@ -227,6 +239,49 @@ class ProviderEgressBroker:
         self.allowed_client_uids = frozenset(allowed_client_uids)
         self.timeout = timeout
         self._server: _BrokerServer | None = None
+        self._active_sockets: dict[str, set[socket.socket]] = {}
+        self._lock = threading.Lock()
+        type(self)._instances.append(self)
+
+    def register_socket(self, plan_id: str, sock: socket.socket) -> None:
+        with self._lock:
+            self._active_sockets.setdefault(plan_id, set()).add(sock)
+
+    def unregister_socket(self, plan_id: str, sock: socket.socket) -> None:
+        with self._lock:
+            sockets = self._active_sockets.get(plan_id)
+            if sockets is not None:
+                sockets.discard(sock)
+                if not sockets:
+                    self._active_sockets.pop(plan_id, None)
+
+    def terminate_connections(self, plan_id: str) -> int:
+        """Immediately and forcibly close all active upstream sockets for a plan."""
+        with self._lock:
+            sockets = list(self._active_sockets.pop(plan_id, set()))
+        closed = 0
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+            closed += 1
+        return closed
+
+    @classmethod
+    def terminate_all_connections(cls, plan_id: str) -> int:
+        """Terminate connections across all active broker instances."""
+        total = 0
+        for instance in list(cls._instances):
+            try:
+                total += instance.terminate_connections(plan_id)
+            except Exception:
+                pass
+        return total
 
     def _handle(self, payload: dict) -> tuple[int, dict[str, str], bytes]:
         if not isinstance(payload, dict):
@@ -301,6 +356,8 @@ class ProviderEgressBroker:
             claims, {str(k): str(v) for k, v in headers.items()}, body, self.timeout,
             allow_loopback_http=self.allow_loopback_http,
             before_connect=lambda: self.revalidate(claims) is True,
+            on_socket_created=lambda s: self.register_socket(claims.plan_id, s),
+            on_socket_closed=lambda s: self.unregister_socket(claims.plan_id, s),
         )
         return status, response_headers, response_body
 
@@ -388,24 +445,27 @@ class ProviderBrokerClient:
         conn = http.client.HTTPConnection("localhost", timeout=self.timeout)
         conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         conn.sock.settimeout(self.timeout)
-        conn.sock.connect(self.socket_path)
-        if _peer_uid(conn.sock) != expected_uid:
-            conn.sock.close()
-            raise PermissionError("provider broker server UID mismatch")
-        conn.putrequest("POST", "/v1/forward")
-        conn.putheader("Host", "localhost")
-        conn.putheader("Content-Type", "application/json")
-        conn.putheader("Content-Length", str(len(payload)))
-        conn.endheaders(payload)
-        response = conn.getresponse()
-        data = response.read()
-        response_headers = Message()
-        for name, value in response.getheaders():
-            response_headers.add_header(name, value)
-        if response.status >= 400:
-            raise urllib.error.URLError(
-                "provider egress broker denied request: " + data[:512].decode("utf-8", "replace")
-            )
-        result = addinfourl(BytesIO(data), response_headers, request.full_url, response.status)
-        result.code = response.status
-        return result
+        try:
+            conn.sock.connect(self.socket_path)
+            if _peer_uid(conn.sock) != expected_uid:
+                conn.sock.close()
+                raise PermissionError("provider broker server UID mismatch")
+            conn.putrequest("POST", "/v1/forward")
+            conn.putheader("Host", "localhost")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(len(payload)))
+            conn.endheaders(payload)
+            response = conn.getresponse()
+            data = response.read()
+            response_headers = Message()
+            for name, value in response.getheaders():
+                response_headers.add_header(name, value)
+            if response.status >= 400:
+                raise urllib.error.URLError(
+                    "provider egress broker denied request: " + data[:512].decode("utf-8", "replace")
+                )
+            result = addinfourl(BytesIO(data), response_headers, request.full_url, response.status)
+            result.code = response.status
+            return result
+        except (ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected) as exc:
+            raise PermissionError("provider broker connection rejected by peer") from exc

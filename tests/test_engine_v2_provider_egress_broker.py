@@ -36,6 +36,8 @@ class _StubProviderHandler(BaseHTTPRequestHandler):
 
 
 def _claims(origin: str, port: int, *, body: bytes = b'{"prompt":"authorized test"}', headers=None):
+    import time
+    now = int(time.time())
     return ProviderCapabilityClaims(
         issuer="test-broker",
         audience="provider-egress",
@@ -59,8 +61,8 @@ def _claims(origin: str, port: int, *, body: bytes = b'{"prompt":"authorized tes
         path="/v1/infer?mode=test",
         port=port,
         protocol="http",
-        issued_at=1000,
-        expires_at=1030,
+        issued_at=now,
+        expires_at=now + 30,
         nonce=create_provider_capability_nonce(),
     )
 

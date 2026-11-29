@@ -130,9 +130,10 @@ class CoreAuthorizationIPCServer:
         try:
             group_id = grp.getgrnam("whaxon-egress").gr_gid
             os.chown(self.socket_path, os.geteuid(), group_id)
-        except KeyError as exc:
-            self._server.server_close()
-            raise RuntimeError("whaxon-egress group is required for broker IPC") from exc
+        except (KeyError, PermissionError) as exc:
+            if os.geteuid() == 0:
+                self._server.server_close()
+                raise RuntimeError("whaxon-egress group is required for broker IPC") from exc
         os.chmod(self.socket_path, 0o660)
         self._server.serve_forever()
 
@@ -197,6 +198,8 @@ class CoreAuthorizationIPCClient:
             if not isinstance(result, dict):
                 raise PermissionError("Core authorization IPC response is malformed")
             return result
+        except (ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected) as exc:
+            raise PermissionError("Core authorization IPC connection rejected by peer") from exc
         finally:
             sock.close()
 

@@ -234,10 +234,24 @@ class Core:
         revoked = self.store.revoke_workflow_approval(
             plan_id, approval_id, actor=actor,
         )
-        if revoked and self.store.workflow_execution_stop_reason(plan_id) == "approval_revoked":
-            # Reuse the bounded source-linked cancellation walk so descendants
-            # also receive the durable stop barrier after active consent is pulled.
-            self.cancel_workflow_plan(plan_id)
+        if revoked:
+            from .provider_egress_broker import ProviderEgressBroker
+            ProviderEgressBroker.terminate_all_connections(plan_id)
+            if hasattr(self, "_provider_egress_broker") and self._provider_egress_broker:
+                try:
+                    self._provider_egress_broker.terminate_connections(plan_id)
+                except Exception:
+                    pass
+            active_ids = self.store.get_active_attempt_ids_for_plan(plan_id)
+            if hasattr(self, "runner") and self.runner:
+                try:
+                    self.runner.terminate_plan_processes(active_ids)
+                except Exception:
+                    pass
+            if self.store.workflow_execution_stop_reason(plan_id) == "approval_revoked":
+                # Reuse the bounded source-linked cancellation walk so descendants
+                # also receive the durable stop barrier after active consent is pulled.
+                self.cancel_workflow_plan(plan_id)
         return revoked
 
     def workflow_approvals(self, plan_id: str):
@@ -1837,6 +1851,10 @@ class Core:
         expires = min(now + 30, int(float(approval["expires_at"])))
         if expires <= now:
             raise PermissionError("provider approval expired")
+        epoch_info = self.store.get_workflow_auth_epoch(plan_id)
+        if epoch_info.get("revocation_in_flight"):
+            raise PermissionError("provider approval revocation is in flight")
+        auth_epoch = epoch_info.get("auth_epoch", 1)
         claims = ProviderCapabilityClaims(
             issuer=issuer,
             audience=audience,
@@ -1860,6 +1878,7 @@ class Core:
             issued_at=now,
             expires_at=expires,
             nonce=create_provider_capability_nonce(),
+            auth_epoch=auth_epoch,
         )
         return claims
 
@@ -1967,7 +1986,6 @@ class Core:
                 event for event in events
                 if event.get("event_type") == "dispatch_started"
                 and event.get("attempt_id") == claims.attempt_id
-                and event.get("task_ref") == claims.task_id
             ]
             if len(dispatches) != 1:
                 return False
@@ -1979,6 +1997,10 @@ class Core:
                 and float(item.get("expires_at", 0)) > time.time()
             ]
             if len(approvals) != 1:
+                return False
+            if not self.store.verify_workflow_auth_epoch(
+                claims.plan_id, getattr(claims, "auth_epoch", None)
+            ):
                 return False
             return self.store.has_valid_workflow_approval(
                 claims.plan_id, claims.task_id,
