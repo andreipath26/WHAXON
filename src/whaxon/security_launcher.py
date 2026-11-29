@@ -13,6 +13,12 @@ def _safe_environment() -> dict[str, str]:
         "HOME", "PATH", "LANG", "LC_ALL", "TERM", "DISPLAY", "WAYLAND_DISPLAY",
         "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
     }
+    if os.name == "nt":
+        allowed.update({
+            "APPDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA",
+            "PATHEXT", "PROGRAMDATA", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE",
+            "WINDIR",
+        })
     return {key: value for key, value in os.environ.items() if key in allowed}
 
 
@@ -42,7 +48,7 @@ def run_hardened_entrypoint(module: str, *, app_name: str, argv=None) -> int:
     systemd_run = shutil.which("systemd-run")
     if systemd_run and _has_user_manager():
         command = [
-            systemd_run, "--user", "--scope", "--wait", "--collect",
+            systemd_run, "--user", "--scope", "--collect",
             "--quiet", "--property=IPAddressDeny=any",
             "--", sys.executable, "-c", code,
         ]
