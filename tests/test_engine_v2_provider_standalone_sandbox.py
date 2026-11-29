@@ -97,3 +97,82 @@ def test_worker_service_hides_home_and_exposes_only_the_user_bus():
     assert "BindReadOnlyPaths=/run/user/%U\n" not in text
     assert "RuntimeDirectory=whaxon-core" in text
     assert "RuntimeDirectoryMode=0750" in text
+
+
+
+def test_runner_uses_pinned_hosts_in_worker_runtime_directory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import shutil
+
+    from whaxon.core.runner import ToolRunner
+
+    runtime = tmp_path / "whaxon-core"
+    runtime.mkdir(mode=0o750)
+    runtime.chmod(0o750)
+    user_runtime = tmp_path / "user-runtime"
+    user_runtime.mkdir(mode=0o700)
+    requested = {}
+
+    def resolve(host, *, port):
+        requested.update(host=host, port=port)
+        return SimpleNamespace(
+            allowed=True,
+            addresses=(SimpleNamespace(sockaddr=("192.0.2.44", port)),),
+        )
+
+    runner = object.__new__(ToolRunner)
+    runner._scope = SimpleNamespace(resolve_for_execution=resolve)
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/systemd-run")
+    monkeypatch.setenv("WHAXON_CORE_RUNTIME_DIR", str(runtime))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(user_runtime))
+
+    target = "https://scanner.example.test/path"
+    command = runner._sandbox_tool_argv(["/usr/bin/ffuf", "-u", target], target)
+
+    assert requested == {"host": "scanner.example.test", "port": 443}
+    bind = next(arg for arg in command if arg.startswith("--property=BindReadOnlyPaths="))
+    pinned_hosts = Path(bind.split("=", 1)[1].split(":", 1)[0])
+    assert pinned_hosts.parent == runtime
+    assert pinned_hosts.read_text(encoding="ascii") == "192.0.2.44 scanner.example.test\n"
+    assert "--property=IPAddressAllow=192.0.2.44/32" in command
+    assert "--property=IPAddressDeny=any" in command
+
+
+def test_provider_store_outage_fails_before_upstream_socket(tmp_path, monkeypatch):
+    import sqlite3
+
+    import whaxon.core.provider_egress_broker as broker_module
+    from whaxon.core.provider_egress_broker import ProviderEgressBroker
+
+    upstream_attempts = []
+
+    def upstream(*_args, **_kwargs):
+        upstream_attempts.append(True)
+        raise AssertionError("upstream socket must not be opened")
+
+    def unavailable(*_args, **_kwargs):
+        raise sqlite3.OperationalError("authorization store unavailable")
+
+    monkeypatch.setattr(broker_module, "_pinned_request", upstream)
+    broker = ProviderEgressBroker(
+        str(tmp_path / "unavailable.sock"),
+        authority=SimpleNamespace(issuer="issuer", audience="audience"),
+        nonce_store=SimpleNamespace(),
+        revalidate=lambda _claims: True,
+        grant_resolver=unavailable,
+        allow_loopback_http=True,
+    )
+    payload = {
+        "plan_id": "plan",
+        "task_id": "task",
+        "attempt_id": "attempt",
+        "url": "http://127.0.0.1:11434/api/chat",
+        "method": "POST",
+        "headers": {"Content-Type": "application/json"},
+        "body": "{}".encode().hex(),
+    }
+
+    with pytest.raises(sqlite3.OperationalError, match="store unavailable"):
+        broker._handle(payload)
+    assert upstream_attempts == []
