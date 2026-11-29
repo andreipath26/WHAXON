@@ -190,7 +190,6 @@ def test_revocation_observed_at_connect_boundary(tmp_path, monkeypatch):
         issuer="test-broker",
         audience="provider-egress",
     )
-    token = authority.issue(claims, allow_loopback_http=True)
     checks = []
     def revalidate(_claims):
         checks.append("check")
@@ -361,7 +360,8 @@ def test_loopback_provider_host_with_any_public_dns_answer_is_rejected(monkeypat
     import socket
 
     from whaxon.core.provider_egress_broker import (
-        ProviderEgressDenied, _resolve_public,
+        ProviderEgressDenied,
+        _resolve_public,
     )
 
     calls = []
