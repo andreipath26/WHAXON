@@ -375,3 +375,56 @@ def test_loopback_provider_host_with_any_public_dns_answer_is_rejected(monkeypat
     with pytest.raises(ProviderEgressDenied, match=r"outside loopback"):
         _resolve_public("localhost", 11434, allow_loopback=True)
     assert calls == [("localhost", 11434, socket.SOCK_STREAM)]
+
+
+def test_ambiguous_transmission_is_never_retried(monkeypatch):
+    import socket
+    from unittest.mock import Mock
+
+    from whaxon.core.provider_egress_broker import ProviderEgressDenied, _pinned_request
+
+    claims = _claims("http://127.0.0.1:12345", 12345)
+    addresses = [(socket.AF_INET, ("127.0.0.1", 12345)),
+                 (socket.AF_INET, ("127.0.0.2", 12345))]
+    sock = Mock()
+    factory = Mock(return_value=sock)
+    conn = Mock()
+    conn.endheaders.side_effect = OSError("ambiguous partial write")
+    monkeypatch.setattr("whaxon.core.provider_egress_broker._resolve_public",
+                        lambda *args, **kwargs: addresses)
+    monkeypatch.setattr("whaxon.core.provider_egress_broker.socket.socket", factory)
+    monkeypatch.setattr("whaxon.core.provider_egress_broker.http.client.HTTPConnection",
+                        lambda *args, **kwargs: conn)
+    with pytest.raises(ProviderEgressDenied, match="retry denied"):
+        _pinned_request(claims, {}, b"payload", 1, allow_loopback_http=True,
+                        before_connect=lambda: True)
+    assert factory.call_count == 1
+    conn.endheaders.assert_called_once()
+    sock.close.assert_called_once()
+
+
+def test_revocation_before_response_delivery_denies_payload(monkeypatch):
+    import socket
+    from unittest.mock import Mock
+
+    from whaxon.core.provider_egress_broker import ProviderEgressDenied, _pinned_request
+
+    claims = _claims("http://127.0.0.1:12345", 12345)
+    sock = Mock()
+    conn = Mock()
+    response = conn.getresponse.return_value
+    response.read.return_value = b"private response"
+    response.getheaders.return_value = []
+    response.status = 200
+    checks = iter([True, True, True, False])
+    monkeypatch.setattr("whaxon.core.provider_egress_broker._resolve_public",
+                        lambda *args, **kwargs: [(socket.AF_INET, ("127.0.0.1", 12345))])
+    monkeypatch.setattr("whaxon.core.provider_egress_broker.socket.socket",
+                        lambda *args, **kwargs: sock)
+    monkeypatch.setattr("whaxon.core.provider_egress_broker.http.client.HTTPConnection",
+                        lambda *args, **kwargs: conn)
+    with pytest.raises(ProviderEgressDenied, match="before response delivery"):
+        _pinned_request(claims, {}, b"payload", 1, allow_loopback_http=True,
+                        before_connect=lambda: next(checks))
+    conn.endheaders.assert_called_once()
+    sock.close.assert_called_once()
