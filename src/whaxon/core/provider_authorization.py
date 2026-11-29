@@ -19,6 +19,7 @@ import sqlite3
 import stat
 import time
 from dataclasses import asdict, dataclass
+from typing import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -247,7 +248,7 @@ class ProviderCapabilityAuthority:
     def verify(
         self, token: str, *, expected: dict[str, object],
         nonce_store: SqliteCapabilityNonceStore,
-        revalidate: callable,
+        revalidate: Callable[[ProviderCapabilityClaims], bool],
         now: int | None = None,
         allow_loopback_http: bool = False,
     ) -> ProviderCapabilityClaims:
