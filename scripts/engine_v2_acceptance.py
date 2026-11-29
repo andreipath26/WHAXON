@@ -310,7 +310,7 @@ def run_engine_v2_acceptance(
         "schema_version": "whaxon.engine-v2-acceptance.v1",
         "started_at": _utc_now(), "finished_at": None,
         "source_revision": source_revision,
-        "repository": "andreipath26/WHAXON-AI-Forensics",
+        "repository": "andreipath26/WHAXON",
         "environment": {
             "python_version": platform.python_version(),
             "python_implementation": platform.python_implementation(),

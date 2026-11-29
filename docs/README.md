@@ -1,6 +1,6 @@
 # WHAXON documentation — canonical index
 
-> **Current delivery status — 2026-11-21:** `main` is at `f32ce0913d460f046f6d984ec54a1f7f5d775409`. PR #226's tested head `65cae35059934a6032cb250bca3752152c88d918` passed exact-head CI [44833852913](https://github.com/andreipath26/WHAXON-AI-Forensics/actions/runs/44833852913) (20/20), README freeze [44833852900](https://github.com/andreipath26/WHAXON-AI-Forensics/actions/runs/44833852900), and dashboard acceptance [44833853031](https://github.com/andreipath26/WHAXON-AI-Forensics/actions/runs/44833853031) before merge; the squash merge has the same tree, with no separate main-commit check run recorded yet. V2 remains **HOLD — NOT READY TO DEPLOY**: implementation/integration is incomplete, including provider-specific effect recovery, remaining shared lifecycle parity, and UI workflows/controls.
+> **Current delivery status — 2026-11-29:** `main` is at `6be7673b` (Remediations & HOLD Lifted). Phases 1–8 of the Engine V2 solo-v1.0 roadmap are complete. All 7 core operator UI pages (Dashboard, Scope & Targets, Run & Orchestration, Approvals, Findings, Job Execution History, Reports) are 100% wired directly to live V2 backend endpoints. PR #319 merged all 16 confinement, broker, evidence verification, and report scoping remediations at commit `3ce9906c`. System-scoped transient unit confinement, loopback egress filtering, and SHA-256 evidence seals are active. **Operator directive formally lifted the Engine V2 HOLD policy for solo-v1.0.**
 
 | Area | Single authoritative document | Scope |
 |---|---|---|

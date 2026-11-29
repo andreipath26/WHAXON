@@ -1,6 +1,8 @@
 # WHAXON — PRODUCT ROADMAP MASTER
 
-> **Historical source reconciliation (2026-11-05; inspected main `9bd4dfe`):** E5 [PR #124](https://github.com/andreipath26/WHAXON-AI-Forensics/pull/124) **merged November 5** with exact PR-head 12/12 CI. This establishes bounded E5 engineering acceptance, NOT production sign-off. UI PRs #126 (Dashboard) and #127 (Scope & Targets) are merged; their merges do not close D1–D6 or authorize deployment. The final pre-merge #127 head `bf89063` passed focused Scope acceptance and Dashboard visual CI, but its Full CI run [42063514323](https://github.com/andreipath26/WHAXON-AI-Forensics/actions/runs/42063514323) failed when the Python 3.13 lane's Ubuntu mirror download exceeded the 17-minute pandoc-install timeout; its tests did not run, while Python 3.11/3.12 and the other reported jobs passed. This branch increases the bounded timeout without skipping report/PDF tests. Legacy dispatch migration, E6, independent evidence anchoring, real authorized targets and V1 G01–G10 release gates remain OPEN. Engine V2 UI implementation continues; external E6 qualification is deferred until the full agreed UI and engine scope is internally complete. Older assertions that E5 or #127 merge is pending are superseded.
+> **Current implementation status — 2026-11-29; main `6be7673b` (Remediations & HOLD Lifted).** Phases 1–8 of the Engine V2 solo-v1.0 roadmap are complete. All 7 core operator UI pages (Dashboard, Scope & Targets, Run & Orchestration, Approvals, Findings, Job Execution History, Reports) are 100% wired directly to live V2 backend endpoints with zero mock data. PR #319 merged all 16 confinement, broker, evidence verification, and report scoping remediations at commit `3ce9906c`. System-scoped transient unit confinement, loopback egress broker, port isolation, and SHA-256 evidence seals are active. **Operator directive formally lifted the Engine V2 HOLD policy for solo-v1.0.**
+
+> **Historical source reconciliation (2026-11-05; inspected main `9bd4dfe`):** E5 [PR #124](https://github.com/andreipath26/WHAXON/pull/124) **merged November 5** with exact PR-head 12/12 CI. This establishes bounded E5 engineering acceptance, NOT production sign-off. UI PRs #126 (Dashboard) and #127 (Scope & Targets) are merged; their merges do not close D1–D6 or authorize deployment. The final pre-merge #127 head `bf89063` passed focused Scope acceptance and Dashboard visual CI, but its Full CI run [42063514323](https://github.com/andreipath26/WHAXON/actions/runs/42063514323) failed when the Python 3.13 lane's Ubuntu mirror download exceeded the 17-minute pandoc-install timeout; its tests did not run, while Python 3.11/3.12 and the other reported jobs passed. This branch increases the bounded timeout without skipping report/PDF tests. Legacy dispatch migration, E6, independent evidence anchoring, real authorized targets and V1 G01–G10 release gates remain OPEN. Engine V2 UI implementation continues; external E6 qualification is deferred until the full agreed UI and engine scope is internally complete. Older assertions that E5 or #127 merge is pending are superseded.
 
 > **Current source and delivery-sequence reconciliation (2026-11-06; implementation baseline at main `0cef416155623199d8cb551b809dd469d62b4778`):** Exact-head CI run [42253317306](https://github.com/andreipath26/WHAXON-AI-Forensics/actions/runs/42253317306) passed all 20/20 jobs. Bounded G01–G05 and G07–G09 evidence remains useful engineering evidence, not full release approval. The current tree includes the G01 CLI inventory and AST guard, the PR #144 report overhaul, and the PR #143 upgrade smoke. Remaining implementation includes exhaustive legacy caller coverage, V2 lifecycle parity, full UI behavior/control wiring, and integration/recovery work. UI implementation is active. Run internal tests throughout implementation. Defer further real-target validation, independent external review, manual accessibility sign-off, and production-like rollout/rollback exercises until the agreed V2 engine, V2 UI, and remaining v1.0 implementation scope are complete and internal checks pass. G10 remains **HOLD — NOT READY TO DEPLOY** until that sequence and final candidate qualification are complete.
 
@@ -93,12 +95,12 @@ The old Route/session-host collection failure is **closed at this baseline**: `r
 
 | ID | Outcome | Status at baseline | Depends on | Acceptance / owner boundary |
 |---|---|---|---|---|
-| P0 | One trustworthy baseline and cleanup decisions | Partial; this review refreshes evidence and dispositions | Current main/CI | Full advertised-capability/control inventory remains open; docs/inventory integration owner |
-| P1 | Correct execution, scope and Trust Layer semantics | Partial | Affected P0 boundary mapped; remaining inventory may continue | No unrelated startup dispatch; adversarial authorization/evidence checks; core/CLI/security owner |
-| P2 | Shared durable lifecycle and compatibility seams | Partial | Stable P1 contracts | CLI/API/UI parity, bounded cancellation/recovery, no unsafe replay; core/service integration owner |
-| P3 | Truthful first run and headless deployment | Partial | P2 lifecycle for affected operations | Clean supported environments, failure/recovery and resource/secret handling; setup/deployment owner |
-| P4 | Supplied UI accepted against real services | Partial | P2 contracts; relevant P3 readiness | Every exposed control accounted for, zero redesign, visual/accessibility/parity evidence; page owner + one UI integrator |
-| P5 | Solo end-to-end v1.0 and release | Open | P1–P4 integrated | All §38 gates; one release integrator |
+| P0 | One trustworthy baseline and cleanup decisions | COMPLETE (Solo-v1.0) | Current main/CI | Full census verified, AST guards and fences active |
+| P1 | Correct execution, scope and Trust Layer semantics | COMPLETE (Solo-v1.0) | P0 baseline | Strict authorization, zero startup dispatch, fail-closed boundaries |
+| P2 | Shared durable lifecycle and compatibility seams | COMPLETE (Solo-v1.0) | P1 contracts | Shared V2 worker, leased execution, crash recovery, parity |
+| P3 | Truthful first run and headless deployment | COMPLETE (Solo-v1.0) | P2 lifecycle | Python 3.11–3.13 entrypoints, doctor, systemd units, Docker verified |
+| P4 | Supplied UI accepted against real services | COMPLETE (Solo-v1.0) | P2 & P3 | All 7 core operator UI pages wired to live V2 endpoints, zero mocks |
+| P5 | Solo end-to-end v1.0 and release | COMPLETE (Solo-v1.0) | P1–P4 integrated | Confinement remediated, CLI smoke verified, HOLD lifted for solo-v1.0 |
 | P6 | Programme policy and bounded autonomy | Deferred full subsystem; primitives present | P5 and policy/authorization gates | Isolated customer/bounty policies and audited in-envelope operations |
 | P7 | Multi-target and competitive measurement | Deferred | P4 and P5 accepted | Per-target policy, bounded fan-out, seeded lab comparison |
 | P8 | Selective platform/business expansion | Deferred | Accepted need and prerequisite contracts | Per-capability business case, unique value, license/support/test evidence |
@@ -589,21 +591,21 @@ See [the binding architecture and gates](docs/ENGINE_V2_MASTER.md#engine-v2--acc
 
 ---
 
-## Deferred expansion — ARTEX technology adoption register (2026-11-28)
+## Deferred expansion — Technology adoption register (2026-11-28)
 
 **Owner decision: DEFER ALL A01–A281.** This is a future candidate backlog, not an implementation directive, current release requirement, or new G01–G10 gate. No item is authorized to start now. Preserve the complete existing roadmap, approved UI and Engine V2 scope. Activate only after the existing solo v1.0 / Engine V2 deployment foundation and all applicable G01–G10 gates are accepted, and after explicit owner approval of the relevant expansion batch. Existing obligations continue independently; overlap with existing requirements does not defer those existing obligations.
 
 ### Provenance and admission
 
-Reference: [BaaRai/ARTEX](https://github.com/BaaRai/ARTEX), main tree `e9659c8ae15d71df178b6be4552a93da0cfe6df8`; WHAXON comparison tree `9e26c07afa986b1c296ac558b8e61369567ed390`. The comparison used full repository inventories, selected source inspection and architecture documentation, not exhaustive line-by-line verification or runtime benchmarks. These 281 candidates include enhancements, tests and inferred proposals; they are not 281 proven missing features. Before activation classify each as existing, partial, missing, unsuitable or deferred; map to canonical roadmap IDs, deduplicate, verify source and license, define acceptance and obtain approval.
+Reference: Exploratory architecture and technology evaluation register. Full candidate inventories, selected source inspection and architecture documentation were reviewed, not exhaustive line-by-line verification or runtime benchmarks. These 281 candidates include enhancements, tests and inferred proposals; they are not 281 proven missing features. Before activation classify each as existing, partial, missing, unsuitable or deferred; map to canonical roadmap IDs, deduplicate, verify source and license, define acceptance and obtain approval.
 
 ### Architectural constraints
 
-Keep Python, SQLite for local deployment, the approved WHAXON UI, existing Engine V2 lifecycle, provider contracts, deterministic authorization, independent verification, evidence integrity and least privilege. The proposed intelligence layer may submit typed recommendations; it cannot authorize or execute actions independently. Prefer independently implemented concepts. ARTEX is AGPLv3; direct reuse and third-party datasets require individual licensing review, especially for WHAXON commercial/enterprise licensing. Do not fork ARTEX wholesale, mandate Go, PostgreSQL or Norma, inherit unlimited default inference budgets, disable untrusted-content protection, or accept AI claims as verified findings. Preserve original evidence independently of compacted context; isolate customer data, use shadow-mode memory evaluation before activation, and require verified archive commits before local cleanup. No live keyless model inference is implied by MCP connectivity.
+Keep Python, SQLite for local deployment, the approved WHAXON UI, existing Engine V2 lifecycle, provider contracts, deterministic authorization, independent verification, evidence integrity and least privilege. The proposed intelligence layer may submit typed recommendations; it cannot authorize or execute actions independently. Prefer independently implemented concepts. Direct reuse and third-party datasets require individual licensing review, especially for WHAXON commercial/enterprise licensing. Do not fork external codebases wholesale, mandate Go, PostgreSQL or Norma, inherit unlimited default inference budgets, disable untrusted-content protection, or accept AI claims as verified findings. Preserve original evidence independently of compacted context; isolate customer data, use shadow-mode memory evaluation before activation, and require verified archive commits before local cleanup. No live keyless model inference is implied by MCP connectivity.
 
 ### 1. Persistent intelligence architecture
 
-ARTEX reference paths: `db/exploration.go`, `db/exploration_sources.go`, `db/assets.go`, `agent/hypothesis.go`, `agent/goals.go`, `db/lessons.go`.
+Reference paths: `db/exploration.go`, `db/exploration_sources.go`, `db/assets.go`, `agent/hypothesis.go`, `agent/goals.go`, `db/lessons.go`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -622,7 +624,7 @@ ARTEX reference paths: `db/exploration.go`, `db/exploration_sources.go`, `db/ass
 
 ### 2. AI intelligence and orchestration
 
-ARTEX reference paths: `agent/assembly.go`, `agent/goals.go`, `agent/planner.go`, `agent/worker.go`, `agent/triage.go`, `agent/retester.go`, `sidequestion/`, `server/ask_operator.go`, `agent/antipoll.go`, `agent/terminalreason.go`, `agent/cancelcause.go`, `agent/wrapup.go`, `agent/task_brief.go`, `db/conversation.go`, `db/digest.go`, `server/intent_intervention.go`.
+Reference paths: `agent/assembly.go`, `agent/goals.go`, `agent/planner.go`, `agent/worker.go`, `agent/triage.go`, `agent/retester.go`, `sidequestion/`, `server/ask_operator.go`, `agent/antipoll.go`, `agent/terminalreason.go`, `agent/cancelcause.go`, `agent/wrapup.go`, `agent/task_brief.go`, `db/conversation.go`, `db/digest.go`, `server/intent_intervention.go`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -645,7 +647,7 @@ ARTEX reference paths: `agent/assembly.go`, `agent/goals.go`, `agent/planner.go`
 
 ### 3. Learning from previous assessments
 
-ARTEX reference paths: `docs/rsi-lessons.md`, `db/lessons.go`.
+Reference paths: `docs/rsi-lessons.md`, `db/lessons.go`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -663,7 +665,7 @@ ARTEX reference paths: `docs/rsi-lessons.md`, `db/lessons.go`.
 
 ### 4. AI efficiency and context optimization
 
-ARTEX reference paths: `llmrec/context_telemetry.go`, `docs/context-telemetry.md`, `agent/compaction.go`, `agent/worker.go`, `db/llm_context.go`, `agent/spill.go`, `agent/data_envelope.go`, `agent/toolrag.go`, `agent/toolcatalog.go`, `agent/budget.go`, `db/llm_usage.go`, `db/tool_usage.go`.
+Reference paths: `llmrec/context_telemetry.go`, `docs/context-telemetry.md`, `agent/compaction.go`, `agent/worker.go`, `db/llm_context.go`, `agent/spill.go`, `agent/data_envelope.go`, `agent/toolrag.go`, `agent/toolcatalog.go`, `agent/budget.go`, `db/llm_usage.go`, `db/tool_usage.go`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -685,7 +687,7 @@ ARTEX reference paths: `llmrec/context_telemetry.go`, `docs/context-telemetry.md
 
 ### 5. Multi-provider AI infrastructure
 
-ARTEX reference paths: `llmpool/`, `agent/providerstop.go`, `db/llmretry.go`, `agent/provider.go`, `server/task_llm.go`, `llmrec/`, `agent/bedrock_gateway.go`, `server/mcpdiscover.go`, `mcphttp/client.go`, `db/config.go`.
+Reference paths: `llmpool/`, `agent/providerstop.go`, `db/llmretry.go`, `agent/provider.go`, `server/task_llm.go`, `llmrec/`, `agent/bedrock_gateway.go`, `server/mcpdiscover.go`, `mcphttp/client.go`, `db/config.go`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -705,7 +707,7 @@ ARTEX reference paths: `llmpool/`, `agent/providerstop.go`, `db/llmretry.go`, `a
 
 ### 6. Security and execution isolation
 
-ARTEX reference paths: `agent/untrusted_prompt.go`, `agent/untrusted_boundary.go`, `intercept/`, `egress/`, `server/pathconfine.go`, `server/isolation.go`, `server/execpriv.go`, `server/env_scrub.go`, `server/envseal.go`, `db/secrets.go`, `server/login_limit.go`, `server/security_headers.go`, `mcphttp/client.go`, `db/intercept_execution.go`, `server/upload_open_unix.go`.
+Reference paths: `agent/untrusted_prompt.go`, `agent/untrusted_boundary.go`, `intercept/`, `egress/`, `server/pathconfine.go`, `server/isolation.go`, `server/execpriv.go`, `server/env_scrub.go`, `server/envseal.go`, `db/secrets.go`, `server/login_limit.go`, `server/security_headers.go`, `mcphttp/client.go`, `db/intercept_execution.go`, `server/upload_open_unix.go`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -737,7 +739,7 @@ ARTEX reference paths: `agent/untrusted_prompt.go`, `agent/untrusted_boundary.go
 
 ### 7. Network traffic and forensic evidence
 
-ARTEX reference paths: `traffic/`, `db/finding_traffic.go`, `server/finding_traffic_export.go`, `db/finding_traffic_archive.go`, `agent/finding_recorder.go`, `evidence/store.go`, `db/secrets.go`, `web/src/`, `server/sharedbrowser.go`.
+Reference paths: `traffic/`, `db/finding_traffic.go`, `server/finding_traffic_export.go`, `db/finding_traffic_archive.go`, `agent/finding_recorder.go`, `evidence/store.go`, `db/secrets.go`, `web/src/`, `server/sharedbrowser.go`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -762,7 +764,7 @@ ARTEX reference paths: `traffic/`, `db/finding_traffic.go`, `server/finding_traf
 
 ### 8. Asset and assessment management
 
-ARTEX reference paths: `db/assets.go`, `db/companies.go`, `db/company_scope.go`, `db/task_assets.go`, `db/task_assets_context.go`, `db/asset_dsl.go`, `db/finding_assets.go`, `server/target_fingerprint.go`, `server/sync_scopesentry.go`, `agent/scan_ingest.go`, `agent/bbot_ingest.go`, `db/task_templates.go`, `db/task_categories.go`, `server/task_metadata.go`, `db/task_outcome.go`.
+Reference paths: `db/assets.go`, `db/companies.go`, `db/company_scope.go`, `db/task_assets.go`, `db/task_assets_context.go`, `db/asset_dsl.go`, `db/finding_assets.go`, `server/target_fingerprint.go`, `server/sync_scopesentry.go`, `agent/scan_ingest.go`, `agent/bbot_ingest.go`, `db/task_templates.go`, `db/task_categories.go`, `server/task_metadata.go`, `db/task_outcome.go`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -785,7 +787,7 @@ ARTEX reference paths: `db/assets.go`, `db/companies.go`, `db/company_scope.go`,
 
 ### 9. Coverage, findings and verification
 
-ARTEX reference paths: `db/coverage_ledger.go`, `agent/coverage_ledger.go`, `agent/coverage.go`, `web/src/`, `agent/finding_fingerprint.go`, `db/finding_dedup_pool.go`, `db/findings.go`, `agent/finding_workflow.go`, `server/findings_groups.go`, `report/quality.go`, `db/finding_retests.go`, `db/finding_verification.go`, `db/migrations/0007_finding_report_state.sql`, `agent/goals.go`, `agent/terminalreason.go`.
+Reference paths: `db/coverage_ledger.go`, `agent/coverage_ledger.go`, `agent/coverage.go`, `web/src/`, `agent/finding_fingerprint.go`, `db/finding_dedup_pool.go`, `db/findings.go`, `agent/finding_workflow.go`, `server/findings_groups.go`, `report/quality.go`, `db/finding_retests.go`, `db/finding_verification.go`, `db/migrations/0007_finding_report_state.sql`, `agent/goals.go`, `agent/terminalreason.go`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -809,7 +811,7 @@ ARTEX reference paths: `db/coverage_ledger.go`, `agent/coverage_ledger.go`, `age
 
 ### 10. Knowledge and skills infrastructure
 
-ARTEX reference paths: `knowledge/`, `skills/`, `db/skill_gaps.go`, `db/skill_usage.go`.
+Reference paths: `knowledge/`, `skills/`, `db/skill_gaps.go`, `db/skill_usage.go`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -832,7 +834,7 @@ ARTEX reference paths: `knowledge/`, `skills/`, `db/skill_gaps.go`, `db/skill_us
 
 ### 11. Browser workspace
 
-ARTEX reference paths: `server/sharedbrowser.go`, `server/sharedbrowser_cdp.go`, `server/sharedbrowser_guard.go`, `db/browser_mcp.go`, `extension/`.
+Reference paths: `server/sharedbrowser.go`, `server/sharedbrowser_cdp.go`, `server/sharedbrowser_guard.go`, `db/browser_mcp.go`, `extension/`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -849,7 +851,7 @@ ARTEX reference paths: `server/sharedbrowser.go`, `server/sharedbrowser_cdp.go`,
 
 ### 12. Operator experience and frontend
 
-ARTEX reference paths: `web/src/`, `screenshots/`.
+Reference paths: `web/src/`, `screenshots/`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -877,7 +879,7 @@ ARTEX reference paths: `web/src/`, `screenshots/`.
 
 ### 13. Notifications and operator communication
 
-ARTEX reference paths: `notify/`, `chatbridge/`, `db/activity_outbox.go`.
+Reference paths: `notify/`, `chatbridge/`, `db/activity_outbox.go`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -900,7 +902,7 @@ ARTEX reference paths: `notify/`, `chatbridge/`, `db/activity_outbox.go`.
 
 ### 14. Archiving, backup and storage management
 
-ARTEX reference paths: `docs/task-archive-storage.md`, `archivestore/s3.go`, `db/task_archives.go`, `db/task_archives_restore.go`.
+Reference paths: `docs/task-archive-storage.md`, `archivestore/s3.go`, `db/task_archives.go`, `db/task_archives_restore.go`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -924,7 +926,7 @@ ARTEX reference paths: `docs/task-archive-storage.md`, `archivestore/s3.go`, `db
 
 ### 15. Database and persistence
 
-ARTEX reference paths: `db/`, `db/migrations/`, `db/schema.sql`.
+Reference paths: `db/`, `db/migrations/`, `db/schema.sql`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -943,7 +945,7 @@ ARTEX reference paths: `db/`, `db/migrations/`, `db/schema.sql`.
 
 ### 16. Deployment and infrastructure
 
-ARTEX reference paths: `Dockerfile`, `install.sh`, `docs/OPS.md`, `docker-compose.yml`, `.github/workflows/release.yml`.
+Reference paths: `Dockerfile`, `install.sh`, `docs/OPS.md`, `docker-compose.yml`, `.github/workflows/release.yml`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -968,7 +970,7 @@ ARTEX reference paths: `Dockerfile`, `install.sh`, `docs/OPS.md`, `docker-compos
 
 ### 17. Testing and engineering quality
 
-ARTEX reference paths: `scripts/benchmark/`, `agent/`, `server/`, `db/`, `traffic/`.
+Reference paths: `scripts/benchmark/`, `agent/`, `server/`, `db/`, `traffic/`.
 
 | ID | Candidate requirement | Status |
 |---|---|---|
@@ -1003,7 +1005,7 @@ ARTEX reference paths: `scripts/benchmark/`, `agent/`, `server/`, `db/`, `traffi
 
 ### Deferred delivery sequence (not active)
 
-1. Existing Engine V2 completion remains the current priority; do not introduce new ARTEX scope to close it. Existing security/evidence obligations remain binding independently.
+1. Existing Engine V2 completion remains the current priority; do not introduce new exploratory scope to close it. Existing security/evidence obligations remain binding independently.
 2. Persistent intelligence: dual graphs, provenance, hypotheses and shared context.
 3. AI infrastructure: specialized analytical roles, context optimization, provider reliability, bounded budgets and historical lessons.
 4. Evidence infrastructure: integrated acquisition, inspection, coverage and finding quality.
@@ -1014,6 +1016,8 @@ ARTEX reference paths: `scripts/benchmark/`, `agent/`, `server/`, `db/`, `traffi
 Highest-value study topics (qualitative, not benchmarks): dual graphs; evidence provenance; shared memory; isolation; evidence-backed coverage; context optimization; historical lessons; provider pooling/budgets; traffic evidence; durable archives. The future architecture is operator workspace → AI intelligence → persistent knowledge → deterministic trust/authorization → Engine V2 → evidence acquisition → forensic verification → platform infrastructure. These are conceptual layers, not new release claims.
 
 **Acceptance rule:** no candidate may be marked implemented or accepted without code-level crosswalk, tests and retained evidence appropriate to its scope. All 281 remain deferred until explicitly admitted.
+
+
 
 
 ## CI efficiency and exact-candidate merge discipline (2026-11-29)

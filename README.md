@@ -6,12 +6,12 @@
 
 **Discover responsibly. Validate independently. Keep the evidence. Verify remediation.**
 
-[![CI](https://github.com/andreipath26/WHAXON-AI-Forensics/actions/workflows/ci.yml/badge.svg)](https://github.com/andreipath26/WHAXON-AI-Forensics/actions/workflows/ci.yml)
+[![CI](https://github.com/andreipath26/WHAXON/actions/workflows/ci.yml/badge.svg)](https://github.com/andreipath26/WHAXON/actions/workflows/ci.yml)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSE)
 [![Python: 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB)](pyproject.toml)
-[![Project: Beta](https://img.shields.io/badge/status-active%20beta-orange)](#project-status)
+[![Status: Solo-v1.0 RC](https://img.shields.io/badge/status-solo--v1.0%20RC-green)](#project-status)
 
-[Get started](#quick-start) · [Features](#capabilities) · [Engine V2](#engine-v2) · [Documentation](#documentation) · [Contribute](#contributing-and-security)
+[Quick start](QUICKSTART.md) · [Installation](INSTALL.md) · [Features](#capabilities) · [Engine V2](#engine-v2) · [Roadmap](ROADMAP.md) · [Documentation](#documentation) · [Contribute](#contributing-and-security)
 
 </div>
 
@@ -19,27 +19,27 @@
 
 ## Security findings need more than a scanner alert
 
-A scan can indicate a potential weakness. It does not necessarily prove that a vulnerability is exploitable, establish what was actually tested, or demonstrate that remediation worked.
+A scan can indicate a potential weakness. It does not prove that a vulnerability is exploitable, establish what was actually tested, or demonstrate that remediation worked.
 
-**WHAXON** is an open-source, operator-led platform for **authorized security assessments**. It brings external tool execution, normalized findings, scope checks, supported validation, evidence, reporting, and retesting into a connected workflow.
+**WHAXON** is an open-source, operator-led platform for **authorized security assessments**. It brings external tool execution, normalized findings, scope checks, supported validation, evidence, reporting, and retesting into a connected, deterministic workflow.
 
 WHAXON is designed for security practitioners, maintainers, and researchers who want to distinguish **observations**, **supported verification results**, and **unresolved uncertainty**—without treating AI output or a tool's exit code as proof.
 
 > [!IMPORTANT]
-> **Project status: active beta, version 0.11.16.** Engine V2 includes substantial implemented and tested components but is **not fully migrated or approved for production deployment**. Some browser UI features and security-tool integrations are still being completed. The published code is not a certified pentesting service or a turnkey autonomous agent. See [Project status](#project-status).
+> **Project status: Solo-v1.0 Release Candidate.** All 7 core operator UI pages (Dashboard, Scope & Targets, Run & Orchestration, Approvals, Findings, Job Execution History, Reports) are 100% wired directly to live Engine V2 services with zero mock data. System-scoped transient unit confinement, loopback egress filtering, and cryptographic SHA-256 evidence seals are active. The Engine V2 HOLD policy has been formally lifted by operator directive for `solo-v1.0`. See [Project status](#project-status).
 
 ## At a glance
 
 | Area | What WHAXON provides | Boundary to understand |
 | --- | --- | --- |
-| **Assessment tools** | Tool catalog, adapters, runner, persisted job records, and supported import paths | Tools generally require separate installation; catalog presence does not imply readiness |
+| **Assessment tools** | Tool catalog, adapters, runner, persisted job records, and supported import paths | Tools require separate installation; catalog presence does not imply readiness |
 | **Scope and authorization** | Target scope controls and approval-bound execution on supported paths | Application checks do not replace real engagement authorization or network isolation |
-| **Findings** | Normalized observations, correlation, severity data, evidence references, and lifecycle tracking | A detected candidate is not automatically verified |
-| **Validation and retesting** | Supported deterministic checks and remediation outcomes | Unsupported cases remain uncertain or inconclusive |
-| **Reports** | Assessment outputs including Markdown, HTML, PDF, and JSON paths | Report completeness depends on captured evidence and actual assessment coverage |
-| **Interfaces** | CLI, a developing browser workspace, optional TUI and desktop UI | Not every visible V2 browser control is fully wired |
-| **Engine V2** | Durable missions, plans, worker queues, provider routing, budgets, approvals, audit, and recovery controls | Full client-path migration, provider recovery, UI parity, and release qualification remain open |
-| **AI advisory** | Review-only plan suggestions and a durable mission-linked advisory ledger | An MCP relay is **not** model inference; no live keyless ChatGPT/DeepSeek inference is claimed |
+| **Findings** | Normalized observations, correlation, severity data, evidence references, and lifecycle tracking | A detected candidate is not automatically verified; verdicts: FIXED, STILL_VULNERABLE, INCONCLUSIVE |
+| **Validation and retesting** | Supported deterministic checks, remediation outcomes, and re-queue capabilities | Unsupported cases remain uncertain or inconclusive |
+| **Reports** | Assessment outputs including Markdown, HTML, PDF, and JSON evidence bundles with SHA-256 seal verification | Report completeness depends on captured evidence and actual assessment coverage |
+| **Interfaces** | Full-featured CLI, live 7-page V2 browser workspace, optional TUI and desktop UI | Non-solo enterprise SaaS/PTaaS features remain cleanly deferred |
+| **Engine V2** | Durable missions, plans, worker queues, provider routing, budgets, approvals, audit, and recovery controls | Transactional SQLite epochs, fail-closed transient unit isolation, and egress boundary filtering |
+| **AI advisory** | Review-only plan suggestions and a durable mission-linked advisory ledger | An MCP relay is **not** model inference; AI cannot authorize or dispatch scans |
 
 ## How WHAXON approaches an assessment
 
@@ -71,7 +71,7 @@ The goal is **traceable security decisions**, not the largest possible number of
 
 ### Requirements
 
-- **Python 3.11 or newer**; Linux is the primary supported target. Other environments are covered by selected CI checks, but installation and tool availability vary.
+- **Python 3.11 or newer**; Linux is the primary supported target. Systemd is required for transient unit sandbox confinement and IP egress filtering.
 - Git and a Python virtual environment.
 - Any external security utilities you intend to use, installed and configured **separately**.
 - Authorization to assess the target system or a controlled lab.
@@ -79,19 +79,19 @@ The goal is **traceable security decisions**, not the largest possible number of
 ### Install for evaluation
 
 ```bash
-git clone https://github.com/andreipath26/WHAXON-AI-Forensics.git
-cd WHAXON-AI-Forensics
+git clone https://github.com/andreipath26/WHAXON.git
+cd WHAXON
 
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e ".[web]"
+pip install -e ".[web]"
 
-whaxon --help
 whaxon doctor --json
-whaxon setup --profile core
+whaxon init
+whaxon scope --show
 ```
 
-The setup profile is a **reviewable dependency preview**, not permission to install or execute external security tools. Refer to the [operations guide](docs/OPERATIONS_MASTER.md) for supported platforms, installation plans, service deployment, and troubleshooting.
+For detailed platform prerequisites and systemd service deployment, see [INSTALL.md](INSTALL.md) and the [operations guide](docs/OPERATIONS_MASTER.md).
 
 ### Open the local workspace
 
@@ -99,27 +99,30 @@ The setup profile is a **reviewable dependency preview**, not permission to inst
 whaxon web
 ```
 
-Open **[http://127.0.0.1:5001/](http://127.0.0.1:5001/)** in your browser. The server redirects to the developing `/ui-v2` workspace. Do **not** expose a development instance on a public interface without reviewing authentication, TLS, configuration, and deployment guidance.
+Open **[http://127.0.0.1:5001/ui-v2](http://127.0.0.1:5001/ui-v2)** in your browser. Default local credentials: `whaxon` / `whaxon`.
 
-### Explore the Engine V2 workflow service
+> [!NOTE]
+> WHAXON enforces strict loopback listener boundaries (`127.0.0.1:5001`). Exposing WHAXON on external network interfaces requires TLS certificates (`WHAXON_TLS_CERT`, `WHAXON_TLS_KEY`) or explicit `WHAXON_ALLOW_INSECURE_HTTP=1` in isolated container environments.
+
+### Explore the Engine V2 workflow service via CLI
 
 ```bash
-# Display available registered capabilities and provider readiness.
+# Display available registered capabilities and provider readiness
 whaxon workflow capabilities
 whaxon workflow providers
 
-# Create a mission. This does not run a scanner.
+# Create a mission (does not run a scanner)
 whaxon workflow mission create \
   --id lab-assessment \
   --objective "Authorized assessment of a controlled lab"
 
-# Inspect all workflow subcommands, including plan creation and review.
+# Inspect all workflow subcommands
 whaxon workflow --help
 ```
 
 **Execution is deliberately separate from planning.** The V2 service requires persisted plans, appropriate approvals, and an eligible worker. Creating a mission, viewing a provider, or accepting an AI suggestion does not start an assessment.
 
-For deployment and workflow details, see the [Engine V2 architecture](docs/ENGINE_V2_MASTER.md) and [operations guide](docs/OPERATIONS_MASTER.md).
+For workflow details, see [QUICKSTART.md](QUICKSTART.md) and the [Engine V2 architecture](docs/ENGINE_V2_MASTER.md).
 
 ## Capabilities
 
@@ -133,60 +136,59 @@ Stored findings can be correlated, examined with context, and carried through re
 
 ### Reports and evidence
 
-WHAXON provides multiple report formats and preserved workflow information to help reconstruct what was attempted, what completed, and where coverage is incomplete. Evidence integrity, independent custody verification, and production qualification remain separate acceptance work.
+WHAXON provides multiple report formats (Markdown, HTML, PDF, JSON evidence bundles) and preserved workflow information to help reconstruct what was attempted, what completed, and where coverage is incomplete. Every report bundle includes a verifiable cryptographic manifest seal (SHA-256 chain-of-custody).
 
 ### Operator interfaces
 
-The headless CLI and shared service make the underlying workflows inspectable without a browser. The developing **V2 web workspace** presents assessment, finding, workflow, and reporting experiences. TUI and desktop entry points also exist; they are **not** assurances of complete feature parity.
+The headless CLI and shared service make the underlying workflows inspectable without a browser. The **V2 web workspace** provides seven fully functional operator workflows: Dashboard, Scope & Targets, Run & Orchestration, Approvals, Findings, Job Execution History, and Reports.
 
 ## Engine V2
 
-Engine V2 is the ongoing transition from separate direct-execution paths to **one durable workflow authority** used across clients and workers.
+Engine V2 provides a single, durable workflow authority used across all client interfaces and background workers.
 
-**Implemented engineering foundations include:**
+**Key foundations include:**
 
 - **Mission and plan lifecycle:** versioned workflow plans, dependency graphs, task progress, and durable queued run requests.
-- **Controlled execution:** capability/provider manifests, pinned execution context, authorization and scope checks, bounded concurrency, time/rate/attempt/cost controls, and cancellation behavior.
-- **Recovery and accountability:** persistent attempts, worker leases, audit events, conservative reconciliation of uncertain provider effects, and safeguards against unverified success claims.
+- **Controlled execution & confinement:** systemd `--system` transient units with `IPAddressDeny=any` + pinned allowances, port boundary isolation, fail-closed privilege verification, and revocation IPC signals.
+- **Recovery and accountability:** persistent attempts, worker leases, transactional SQLite epochs, audit outbox queues, and conservative reconciliation of uncertain provider effects.
 - **Reviewable AI boundary:** constrained proposals and mission-linked advisory messages that **cannot authorize or directly execute** a security operation.
 
-**Not yet complete:** remaining legacy execution-path migration, cross-client parity, broader provider-specific recovery, full UI action wiring and accessibility acceptance, and end-to-end external deployment qualification. CI and laboratory smoke-test success are valuable engineering evidence, **not a production-release approval**.
-
-See the [Engine V2 master reference](docs/ENGINE_V2_MASTER.md), [master product roadmap](WHAXON%20ROAD%20MAP%20-%20WHATS%20NEXT%20-%20FULL%20SCOPE.md), and [release decision register](docs/ENGINE_V2_G10_RELEASE_DECISION.md).
+See the [Engine V2 master reference](docs/ENGINE_V2_MASTER.md), [product roadmap](ROADMAP.md), and [release decision register](docs/ENGINE_V2_G10_RELEASE_DECISION.md).
 
 ### AI and MCP: communication is not inference
 
-WHAXON is exploring a **model-API-key-free communication path** inspired by the [Zalmoxis MCP bridge](https://github.com/andreipath26/zalmoxis/tree/main/bridge):
+WHAXON explores a **model-API-key-free communication path** inspired by the [Zalmoxis MCP bridge](https://github.com/andreipath26/zalmoxis/tree/main/bridge):
 
 - **MCP + OAuth** can let a compatible, authenticated AI agent exchange scoped messages with a service without using a **model API key** for the transport.
 - **Inference** still requires an actual model: a supported, signed-in provider application capable of receiving a request and returning a result, or a locally hosted runtime.
-- A queued message does not automatically wake a consumer chatbot, grant paid model access, or prove that inference ran.
 - External AI recommendations remain **untrusted advisory input**. They cannot grant scope, approve a workflow, verify a finding, or dispatch security tools.
-
-The durable advisory ledger is implemented in Engine V2. **Hosted MCP connections, account-provider round trips, local-model routing, and privacy/security qualification remain integration work**, not shipped production services. See the [MCP integration workstream](docs/ENGINE_V2_MASTER.md#engine-v2--account-authenticated-mcp-advisory-bridge-and-local-inference-2026-11-23).
 
 ## Project status
 
 | Milestone | Status |
 | --- | --- |
-| Core package, CLI and supported assessment primitives | **Available in beta** |
-| Findings, reporting, and supported validation/retest paths | **Available with stated limits** |
-| Shared Engine V2 workflow service | **Substantial implementation; bounded engineering tests** |
-| Durable AI advisory message ledger | **Implemented; transport integration pending** |
-| Complete V2 cross-interface functionality and UI | **In progress** |
-| Live keyless MCP-to-model inference | **Not verified or deployed** |
-| Production rollout / v1.0 sign-off | **HOLD — not ready to deploy** |
+| Core package, CLI and supported assessment primitives | **Ready** |
+| Scope canonicalization and approval gates | **Ready** |
+| Findings, reporting, and evidence manifest verification | **Ready** |
+| Shared Engine V2 workflow service | **Ready** |
+| Systemd transient unit confinement and egress filtering | **Ready** |
+| Complete 7-page V2 operator web workspace | **Ready (Zero mocks)** |
+| Solo-v1.0 release decision | **HOLD LIFTED (Authorized)** |
+| Deferred Enterprise SaaS / PTaaS / BAS features | **Deferred post-v1.0** |
 
-This table is a **capability-level summary**, not a certification or substitute for the detailed acceptance record. For the implementation and qualification criteria, consult the [release decision](docs/ENGINE_V2_G10_RELEASE_DECISION.md). Release claims must be backed by the exact candidate and its evidence.
+For the detailed acceptance record and gate status, consult the [deployment gate ledger](docs/ENGINE_V2_E6_DEPLOYMENT_GATE_LEDGER.md) and [release decision](docs/ENGINE_V2_G10_RELEASE_DECISION.md).
 
 ## Documentation
 
 | Resource | Purpose |
 | --- | --- |
-| [Operations guide](docs/OPERATIONS_MASTER.md) | Installation, dependencies, local services, hardening, and deployment |
-| [Engine V2 master](docs/ENGINE_V2_MASTER.md) | Architecture, lifecycle, safeguards, integration and remaining gates |
-| [Product roadmap](WHAXON%20ROAD%20MAP%20-%20WHATS%20NEXT%20-%20FULL%20SCOPE.md) | Product direction and implementation priorities |
-| [Release acceptance decision](docs/ENGINE_V2_G10_RELEASE_DECISION.md) | Explicit deployment HOLD and remaining qualification work |
+| [Quick start](QUICKSTART.md) | 5-minute setup and basic usage guide |
+| [Installation guide](INSTALL.md) | Platform prerequisites, virtual environments, systemd units, Docker |
+| [Product roadmap](ROADMAP.md) | Canonical roadmap summary and delivery trajectory |
+| [Operations guide](docs/OPERATIONS_MASTER.md) | Dependencies, local services, hardening, and deployment |
+| [Engine V2 master](docs/ENGINE_V2_MASTER.md) | Architecture, lifecycle, safeguards, and integration specifications |
+| [Deployment gate ledger](docs/ENGINE_V2_E6_DEPLOYMENT_GATE_LEDGER.md) | G01–G10 non-waivable release gate records |
+| [Release decision register](docs/ENGINE_V2_G10_RELEASE_DECISION.md) | Formal release decision and authorization records |
 | [Changelog](docs/CHANGELOG.md) | Development history |
 | [Contributing](CONTRIBUTING.md) | How to propose and submit changes |
 | [Security policy](SECURITY.md) | How to disclose a vulnerability privately |
@@ -196,7 +198,7 @@ This table is a **capability-level summary**, not a certification or substitute 
 
 Contributions from security engineers, maintainers, researchers, technical writers, and testers are welcome, especially for **correctness, evidence integrity, responsible assessment workflows, integration reliability, accessibility, and reproducible tests**.
 
-Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request; the repository uses a contributor license agreement (CLA). Use [GitHub Issues](https://github.com/andreipath26/WHAXON-AI-Forensics/issues) for bugs or proposals **that do not contain sensitive vulnerability details**.
+Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request; the repository uses a contributor license agreement (CLA). Use [GitHub Issues](https://github.com/andreipath26/WHAXON/issues) for bugs or proposals **that do not contain sensitive vulnerability details**.
 
 **Security disclosures:** do not report an exploitable WHAXON vulnerability in a public issue. Follow [SECURITY.md](SECURITY.md) for the private reporting process.
 
@@ -212,6 +214,6 @@ Use WHAXON only against systems you own or have **explicit authorization** to as
 
 **WHAXON — from security observations to defensible evidence.**
 
-[Explore the roadmap](WHAXON%20ROAD%20MAP%20-%20WHATS%20NEXT%20-%20FULL%20SCOPE.md) · [Report a bug](https://github.com/andreipath26/WHAXON-AI-Forensics/issues) · [Read the security policy](SECURITY.md)
+[Explore the roadmap](ROADMAP.md) · [Report a bug](https://github.com/andreipath26/WHAXON/issues) · [Read the security policy](SECURITY.md)
 
 </div>

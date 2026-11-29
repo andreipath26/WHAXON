@@ -22,7 +22,7 @@
 
 # Getting Started
 
-This guide describes the current `main` checkout of **andreipath26/WHAXON-AI-Forensics**. The inspected source declares version `0.11.16` in `pyproject.toml`; PyPI publication/version identity was not independently verified here. The repository may contain unreleased changes. Use `whaxon --help` to confirm the commands available in your installed copy.
+This guide describes the current `main` checkout of **andreipath26/WHAXON** (formerly WHAXON-AI-Forensics). The inspected source declares version `0.11.16` in `pyproject.toml`; PyPI publication/version identity was not independently verified here. The repository may contain unreleased changes. Use `whaxon --help` to confirm the commands available in your installed copy.
 
 ## Requirements
 
@@ -33,8 +33,8 @@ This guide describes the current `main` checkout of **andreipath26/WHAXON-AI-For
 ## Install from source
 
 ```bash
-git clone https://github.com/andreipath26/WHAXON-AI-Forensics.git
-cd WHAXON-AI-Forensics
+git clone https://github.com/andreipath26/WHAXON.git
+cd WHAXON
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
@@ -702,7 +702,7 @@ Deleting `whaxon.db`, its WAL/SHM files or the configured data directory destroy
 
 ## Getting help
 
-Open an issue in the active repository: https://github.com/andreipath26/WHAXON-AI-Forensics/issues. Include the operating system, Python version, WHAXON package/source revision, exact command, relevant diagnostic output and job ID. Redact credentials, tokens, private target data and other sensitive evidence before sharing.
+Open an issue in the active repository: https://github.com/andreipath26/WHAXON/issues. Include the operating system, Python version, WHAXON package/source revision, exact command, relevant diagnostic output and job ID. Redact credentials, tokens, private target data and other sensitive evidence before sharing.
 
 
 ---
@@ -961,7 +961,7 @@ A scripted walkthrough for a controlled lab. Use a Metasploitable2 VM or another
 ## 0:00 - Setup
 
 ```bash
-cd WHAXON-AI-Forensics
+cd WHAXON
 source .venv/bin/activate
 whaxon web
 ```
