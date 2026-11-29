@@ -887,6 +887,13 @@ def main(args: list[str] | None = None) -> int:
                 except (OSError, RuntimeError, ValueError):
                     # Worker remains available for non-provider work. A missing
                     # trusted broker identity or IPC socket denies provider egress.
+                    if ipc_server is not None:
+                        try:
+                            ipc_server.shutdown()
+                        except Exception:
+                            pass
+                    if ipc_thread is not None:
+                        ipc_thread.join(timeout=2)
                     ipc_server = None
                     ipc_thread = None
                 for sig in (signal.SIGINT, signal.SIGTERM):
