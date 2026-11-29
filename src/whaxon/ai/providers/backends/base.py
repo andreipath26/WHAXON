@@ -58,10 +58,10 @@ def provider_urlopen(
 ):
     """Open a provider request without ambient proxies or cross-origin redirects.
 
-    HTTPS certificate and hostname verification remain enabled through urllib's
-    default HTTPS handler. Redirects fail as HTTP errors instead of forwarding
-    credentials or request bodies to another origin. Plain HTTP is rejected
-    except for explicit loopback Ollama endpoints.
+    HTTPS requests go through the authenticated Unix-socket broker, which
+    verifies the signed request binding and performs TLS verification. Redirects
+    are returned without following them. Plain HTTP is restricted to explicit
+    loopback Ollama endpoints.
     """
     from urllib.parse import urlsplit
 
