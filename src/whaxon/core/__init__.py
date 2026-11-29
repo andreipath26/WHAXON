@@ -1726,8 +1726,10 @@ class Core:
         import json
         import time
         from urllib.parse import urlsplit
+
         from .provider_authorization import (
-            ProviderCapabilityClaims, create_provider_capability_nonce,
+            ProviderCapabilityClaims,
+            create_provider_capability_nonce,
             provider_request_fingerprint,
         )
         from .workflow import WorkflowPlan, WorkflowTask
@@ -1863,8 +1865,9 @@ class Core:
         import json
         import time
         from urllib.parse import urlsplit
+
         from .provider_authorization import ProviderCapabilityClaims
-        from .workflow import WorkflowPlan, WorkflowTask
+        from .workflow import WorkflowPlan
 
         try:
             if not isinstance(claims, ProviderCapabilityClaims):
