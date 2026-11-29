@@ -42,6 +42,7 @@ def test_tool_runner_launches_child_with_only_exact_resolved_ip_allowlist(monkey
         (_Pinned(("10.20.30.40", 1)), _Pinned(("fd00::1234", 1, 0, 0))),
     ))
     monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/systemd-run")
+    monkeypatch.setattr(ToolRunner, "_resolver_allow_cidrs", staticmethod(lambda: {"127.0.0.53/32"}))
     runner = ToolRunner(EventBus(), scope=scope)
 
     argv = runner._sandbox_tool_argv(["/usr/bin/nmap", "-Pn", "host.example"], "host.example")
@@ -49,8 +50,9 @@ def test_tool_runner_launches_child_with_only_exact_resolved_ip_allowlist(monkey
     assert scope.calls == [("host.example", 1)]
     assert argv[0] == "/usr/bin/systemd-run"
     assert "--property=IPAddressDeny=any" in argv
-    assert "--property=IPAddressAllow=localhost" in argv
+    assert "--property=IPAddressAllow=127.0.0.53/32" in argv
     assert "--property=IPAddressAllow=10.20.30.40/32" in argv
+    assert not any(arg.endswith("IPAddressAllow=localhost") for arg in argv)
     assert "--property=IPAddressAllow=fd00::1234/128" in argv
     assert argv[-4:] == ["--", "/usr/bin/nmap", "-Pn", "host.example"]
 
@@ -123,7 +125,7 @@ def test_live_systemd_scope_allows_only_the_resolved_scanner_ip():
     )
     common = [
         systemd_run, "--user", "--scope", "--wait", "--collect", "--pipe", "--quiet",
-        "--property=IPAddressDeny=any", "--property=IPAddressAllow=localhost",
+        "--property=IPAddressDeny=any",
     ]
     allowed = subprocess.run(
         common + [f"--property=IPAddressAllow={host_ip}/32", "--", sys.executable, "-c", probe],
