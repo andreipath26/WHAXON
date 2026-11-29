@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import Request
+
+import pytest
+
+from whaxon.core.provider_authorization import (
+    ProviderCapabilityAuthority,
+    ProviderCapabilityClaims,
+    SqliteCapabilityNonceStore,
+    create_provider_capability_nonce,
+)
+from whaxon.core.provider_egress_broker import ProviderBrokerClient, ProviderEgressBroker
+
+
+class _StubProviderHandler(BaseHTTPRequestHandler):
+    hits = 0
+
+    def do_POST(self):
+        type(self).hits += 1
+        size = int(self.headers.get("Content-Length", "0"))
+        payload = self.rfile.read(size)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({"received": payload.decode()}).encode())
+
+    def log_message(self, *_args):
+        pass
+
+
+def _claims(origin: str, port: int):
+    return ProviderCapabilityClaims(
+        issuer="test-broker",
+        audience="provider-egress",
+        plan_id="plan",
+        plan_digest="a" * 64,
+        task_id="task",
+        attempt_id="attempt",
+        approval_id="approval",
+        provider_id="provider.test",
+        provider_version="test-1",
+        manifest_fingerprint="b" * 64,
+        target=origin + "/",
+        target_digest="c" * 64,
+        scope_digest="d" * 64,
+        origin=origin,
+        method="POST",
+        path="/v1/infer?mode=test",
+        port=port,
+        protocol="http",
+        issued_at=1000,
+        expires_at=1030,
+        nonce=create_provider_capability_nonce(),
+    )
+
+
+def test_provider_request_is_served_by_unix_socket_broker(tmp_path):
+    _StubProviderHandler.hits = 0
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _StubProviderHandler)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    port = upstream.server_address[1]
+    origin = f"http://127.0.0.1:{port}"
+    claims = _claims(origin, port)
+    authority = ProviderCapabilityAuthority(
+        b"broker-test-key-material-at-least-32-bytes",
+        issuer="test-broker",
+        audience="provider-egress",
+    )
+    token = authority.issue(claims, allow_loopback_http=True)
+    broker = ProviderEgressBroker(
+        str(tmp_path / "egress.sock"),
+        authority=authority,
+        nonce_store=SqliteCapabilityNonceStore(tmp_path / "nonces.sqlite"),
+        revalidate=lambda current: current == claims,
+        allow_loopback_http=True,
+    )
+    broker_thread = threading.Thread(target=broker.serve_forever, daemon=True)
+    broker_thread.start()
+    try:
+        import time
+        for _ in range(100):
+            if (tmp_path / "egress.sock").exists():
+                break
+            time.sleep(0.01)
+        req = Request(
+            origin + claims.path,
+            data=b'{"prompt":"authorized test"}',
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with ProviderBrokerClient(str(tmp_path / "egress.sock")).open(
+            req, capability=token,
+        ) as response:
+            response_body = response.read()
+        assert response.code == 200
+        assert b"authorized test" in response_body
+        assert _StubProviderHandler.hits == 1
+    finally:
+        broker.shutdown()
+        broker_thread.join(timeout=2)
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)
+
+
+def test_revoked_provider_capability_never_opens_upstream_socket(tmp_path):
+    _StubProviderHandler.hits = 0
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _StubProviderHandler)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    port = upstream.server_address[1]
+    origin = f"http://127.0.0.1:{port}"
+    claims = _claims(origin, port)
+    authority = ProviderCapabilityAuthority(
+        b"broker-test-key-material-at-least-32-bytes",
+        issuer="test-broker",
+        audience="provider-egress",
+    )
+    token = authority.issue(claims, allow_loopback_http=True)
+    broker = ProviderEgressBroker(
+        str(tmp_path / "revoked.sock"),
+        authority=authority,
+        nonce_store=SqliteCapabilityNonceStore(tmp_path / "revoked-nonces.sqlite"),
+        revalidate=lambda _current: False,
+        allow_loopback_http=True,
+    )
+    broker_thread = threading.Thread(target=broker.serve_forever, daemon=True)
+    broker_thread.start()
+    try:
+        import time
+        for _ in range(100):
+            if (tmp_path / "revoked.sock").exists():
+                break
+            time.sleep(0.01)
+        req = Request(origin + claims.path, data=b"blocked", method="POST")
+        with pytest.raises(Exception, match="denied"):
+            ProviderBrokerClient(str(tmp_path / "revoked.sock")).open(
+                req, capability=token,
+            )
+        assert _StubProviderHandler.hits == 0
+    finally:
+        broker.shutdown()
+        broker_thread.join(timeout=2)
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)
