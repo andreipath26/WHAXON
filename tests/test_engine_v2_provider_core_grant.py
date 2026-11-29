@@ -112,3 +112,152 @@ def test_core_refuses_claims_without_active_persisted_approval(tmp_path):
         core.derive_provider_capability_claims(
             task, request, "test-broker", "provider-egress",
         )
+
+
+def test_real_ollama_backend_uses_core_context_and_broker_socket(tmp_path, monkeypatch):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from whaxon.ai.providers.backends.ollama import OllamaBackend
+    import whaxon.core.provider_egress_broker as broker_module
+    from whaxon.core.provider_authorization import (
+        ProviderCapabilityAuthority, SqliteCapabilityNonceStore,
+    )
+
+    class StubHandler(BaseHTTPRequestHandler):
+        hits = 0
+
+        def do_POST(self):
+            type(self).hits += 1
+            size = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(size)
+            payload = json.dumps({"message": {"content": "brokered result"}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_args):
+            pass
+
+    StubHandler.hits = 0
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    port = upstream.server_address[1]
+    origin = f"http://127.0.0.1:{port}"
+    messages = [{"role": "user", "content": "approved"}]
+    body = json.dumps({
+        "model": "fixture-model",
+        "messages": messages,
+        "stream": False,
+        "options": {"temperature": 0.1},
+    }).encode()
+    request = Request(
+        origin + "/api/chat", data=body,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    request_digest = provider_request_fingerprint(
+        request.full_url, request.get_method(), dict(request.header_items()), body,
+    )
+
+    (tmp_path / "scope.json").write_text(json.dumps({
+        "engagement": "provider broker E2E",
+        "enabled": True,
+        "in_scope": ["target.example.test"],
+        "out_of_scope": [],
+        "notes": "",
+    }), encoding="utf-8")
+    core = Core(tmp_path)
+    core.create_mission("broker-mission", "Authorized provider request")
+    manifest = CapabilityManifest(
+        capability_id="fixture.ollama_call",
+        provider_id="fixture.ollama",
+        provider_version="1.0",
+        transports=("http",),
+        target_types=("hostname",),
+        permissions=("network.provider",),
+        side_effects=("network_traffic",),
+        impact="high",
+    )
+    task = WorkflowTask(
+        id="ollama-task",
+        capability_id=manifest.capability_id,
+        target="target.example.test",
+        inputs={
+            "provider_origin": origin,
+            "provider_method": "POST",
+            "provider_path": "/api/chat",
+            "provider_port": port,
+            "provider_request_digest": request_digest,
+        },
+        permissions=("network.provider",),
+        impact="high",
+    )
+    core.save_workflow_plan("ollama-plan", WorkflowPlan("broker-mission", (task,)))
+    core.providers = _Bindings(manifest)
+    core.authorize_workflow_task = lambda _task: True
+    assert core.grant_workflow_approval(
+        "ollama-plan", task.id, "ollama-approval", "operator",
+        expires_at=time.time() + 600,
+    )
+    claimed = core.store.claim_ready_workflow_task("ollama-plan", "worker")
+    assert claimed is not None
+    object.__setattr__(task, "_plan_id", "ollama-plan")
+    object.__setattr__(task, "_attempt_id", claimed["attempt_id"])
+    assert core.store.mark_workflow_dispatch_started(
+        "ollama-plan", task._attempt_id, approval_required=True,
+    )
+    context = core.provider_authorization_context(task)
+
+    def grant_resolver(plan_id, task_id, attempt_id, url, method, headers, request_body,
+                       issuer, audience):
+        stored = core.store.get_workflow_plan(plan_id)
+        persisted = WorkflowPlan.from_dict(stored["plan"])
+        persisted_task = next(item for item in persisted.tasks if item.id == task_id)
+        object.__setattr__(persisted_task, "_plan_id", plan_id)
+        object.__setattr__(persisted_task, "_attempt_id", attempt_id)
+        actual_request = Request(
+            url, data=request_body, headers=headers, method=method,
+        )
+        return core.derive_provider_capability_claims(
+            persisted_task, actual_request, issuer, audience,
+        )
+
+    broker = ProviderEgressBroker(
+        str(tmp_path / "ollama-broker.sock"),
+        authority=ProviderCapabilityAuthority(
+            b"isolated-broker-test-key-material-at-least-32-bytes",
+            issuer="test-broker", audience="provider-egress",
+        ),
+        nonce_store=SqliteCapabilityNonceStore(tmp_path / "ollama-nonces.sqlite"),
+        revalidate=core.revalidate_provider_capability,
+        grant_resolver=grant_resolver,
+        allow_loopback_http=True,
+    )
+    broker_thread = threading.Thread(target=broker.serve_forever, daemon=True)
+    broker_thread.start()
+    real_client = broker_module.ProviderBrokerClient
+    monkeypatch.setattr(
+        broker_module, "ProviderBrokerClient",
+        lambda timeout=60.0: real_client(
+            str(tmp_path / "ollama-broker.sock"),
+            expected_broker_uid=os.getuid(), timeout=timeout,
+        ),
+    )
+    try:
+        import time as _time
+        for _ in range(100):
+            if (tmp_path / "ollama-broker.sock").exists():
+                break
+            _time.sleep(0.01)
+        backend = OllamaBackend("fixture-model", host=origin)
+        assert backend.chat(messages, authorization_context=context) == "brokered result"
+        assert StubHandler.hits == 1
+    finally:
+        broker.shutdown()
+        broker_thread.join(timeout=2)
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)
