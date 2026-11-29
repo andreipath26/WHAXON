@@ -89,9 +89,10 @@ def provider_urlopen(
             request, authorization_context=authorization_context,
         )
 
-    # Explicit loopback-only HTTP (Ollama) without a workflow context remains direct.
-    # rejects non-loopback hosts before this point; systemd units must still
-    # constrain this path at the OS boundary.
+    if parsed.scheme == "http" and not is_safe_health_probe:
+        raise BackendError("loopback provider prompt requires broker authorization")
+
+    # Only the bounded Ollama model-list health probe may use direct HTTP.
     from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
     class _NoRedirect(HTTPRedirectHandler):
