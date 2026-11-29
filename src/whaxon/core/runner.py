@@ -1058,6 +1058,12 @@ class ToolRunner:
             self._lines_by_job.pop(job_id, None)
             await asyncio.sleep(0)
             raise
+        except BaseException:
+            await self._kill_process_tree(proc)
+            self._cleanup_sandbox_hosts(sandbox_argv)
+            self._procs.pop(job_id, None)
+            self._lines_by_job.pop(job_id, None)
+            raise
 
         self._cleanup_sandbox_hosts(sandbox_argv)
         self._procs.pop(job_id, None)
