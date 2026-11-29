@@ -42,8 +42,14 @@ checks before dispatch.
 ## Platform limits and required verification
 
 This control is available for system services on systemd hosts with the
-required cgroup BPF support. A kernel or container manager that cannot attach
-the filters may not enforce them; do not treat configuration presence as proof.
+required cgroup BPF support. It covers only processes launched inside these two
+units. Operator-launched CLI, TUI, GUI, and other standalone WHAXON processes can
+still make provider requests outside these cgroups; all-provider egress isolation
+is therefore not yet established. Deploy those entry points under an equivalent
+host-enforced network sandbox or disable external providers until an
+authorization-aware broker is available. A kernel or container manager that
+cannot attach the filters may not enforce them; do not treat configuration
+presence as proof.
 The deployment gate must run `systemd-analyze verify` on both production units
 and exercise an authorized destination and a blocked destination from each
 service cgroup.
