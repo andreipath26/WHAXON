@@ -5,7 +5,12 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import pytest
+
 from whaxon.core.findings import Finding
+from whaxon.core.events import EventBus
+from whaxon.core.runner import ToolRunner
+from whaxon.core.scope import ScopeMatch
 from whaxon.core.validator import Validator
 
 
@@ -103,3 +108,62 @@ def test_sqli_verifier_does_not_follow_cross_origin_redirect():
             server.server_close()
         for thread in threads:
             thread.join(timeout=2)
+
+
+class _MissingV2ExecutionService:
+    """Legacy check-only objects must not authorize execution entry points."""
+
+    def check(self, _target):
+        return ScopeMatch(True, "legacy check", "legacy")
+
+
+class _UnavailableV2ExecutionService:
+    def check_for_execution(self, _target):
+        raise OSError("scope storage unavailable")
+
+
+async def test_runner_blocks_execution_when_v2_authorization_service_is_missing():
+    runner = ToolRunner(EventBus(), catalog=None, scope=None)
+
+    with pytest.raises(RuntimeError, match="authorization service is unavailable"):
+        await runner.run_tool("nmap", "127.0.0.1")
+
+
+async def test_runner_rejects_legacy_scope_check_fallback():
+    runner = ToolRunner(
+        EventBus(), catalog=None, scope=_MissingV2ExecutionService(),
+    )
+
+    with pytest.raises(RuntimeError, match="V2 execution authorization service"):
+        await runner.run_tool("nmap", "127.0.0.1")
+
+
+async def test_runner_propagates_scope_storage_failure_before_dispatch():
+    runner = ToolRunner(
+        EventBus(), catalog=None, scope=_UnavailableV2ExecutionService(),
+    )
+
+    with pytest.raises(OSError, match="scope storage unavailable"):
+        await runner.run_tool("nmap", "127.0.0.1")
+
+
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("_run_smb_session", ("smb:tester@127.0.0.1", "whoami", 1)),
+        ("_run_wmi_session", ("wmi:tester@127.0.0.1", "whoami", 1)),
+        ("_run_ssh_session", ("ssh:tester@127.0.0.1", "whoami", 1)),
+    ],
+)
+async def test_session_execution_helpers_require_v2_authorization(method, args):
+    runner = ToolRunner(EventBus(), scope=None)
+
+    with pytest.raises(RuntimeError, match="authorization service is unavailable"):
+        await getattr(runner, method)(*args)
+
+
+def test_msf_session_identity_requires_v2_authorization_service():
+    runner = ToolRunner(EventBus(), scope=None)
+
+    with pytest.raises(RuntimeError, match="authorization service is unavailable"):
+        runner._authorize_session_host("127.0.0.1", source="test")
