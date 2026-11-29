@@ -28,10 +28,10 @@ def test_systemd_worker_shares_web_identity_and_persistent_state():
     # web adds a dedicated-worker mode flag, while the data path is shared.
     assert worker["Environment"] == "WHAXON_DATA=/var/lib/whaxon/data"
     assert worker["Environment"] in web["Environment"].split()
-    assert worker["StateDirectory"] == "whaxon"
+    assert worker["StateDirectory"] == "whaxon/data"
     assert worker["StateDirectoryMode"] == "0700"
-    assert worker_unit["Unit"]["RequiresMountsFor"] == "/var/lib/whaxon"
-    assert web_unit["Unit"]["RequiresMountsFor"] == "/var/lib/whaxon"
+    assert worker_unit["Unit"]["RequiresMountsFor"] == "/var/lib/whaxon/data"
+    assert web_unit["Unit"]["RequiresMountsFor"] == "/var/lib/whaxon/data"
     assert worker["Type"] == "simple"
     assert worker["Restart"] == "on-failure"
     assert worker["NoNewPrivileges"] == "true"

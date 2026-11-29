@@ -2,14 +2,14 @@
 Description=WHAXON Engine V2 durable workflow request worker
 After=network.target whaxon-provider-egress.service
 Wants=whaxon-provider-egress.service
-RequiresMountsFor=/var/lib/whaxon
+RequiresMountsFor=/var/lib/whaxon/data
 
 [Service]
 Type=simple
 User=whaxon
 Group=whaxon-egress
 WorkingDirectory=/opt/whaxon
-StateDirectory=whaxon
+StateDirectory=whaxon/data
 StateDirectoryMode=0700
 RuntimeDirectory=whaxon-core
 RuntimeDirectoryMode=0750
@@ -30,7 +30,7 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 BindReadOnlyPaths=/run/user/%U/bus
-ReadWritePaths=/var/lib/whaxon
+ReadWritePaths=/var/lib/whaxon/data
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

@@ -1,14 +1,14 @@
 [Unit]
 Description=WHAXON web interface
 After=network.target
-RequiresMountsFor=/var/lib/whaxon
+RequiresMountsFor=/var/lib/whaxon/data
 
 [Service]
 Type=simple
 User=whaxon
 Group=whaxon-egress
 WorkingDirectory=/opt/whaxon
-StateDirectory=whaxon
+StateDirectory=whaxon/data
 StateDirectoryMode=0700
 EnvironmentFile=-/etc/whaxon.env
 Environment=WHAXON_DATA=/var/lib/whaxon/data WHAXON_V2_EXTERNAL_WORKER=1
@@ -25,7 +25,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/whaxon
+ReadWritePaths=/var/lib/whaxon/data
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

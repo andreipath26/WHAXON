@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import shutil
 import socket
 import subprocess
@@ -144,8 +145,6 @@ def test_live_systemd_scope_allows_only_the_resolved_scanner_ip():
         "--property=IPAddressDeny=any",
         "--property=RestrictAddressFamilies=AF_INET AF_INET6",
         "--property=InaccessiblePaths=/run/whaxon-egress",
-        "--property=RestrictAddressFamilies=AF_INET AF_INET6",
-        "--property=InaccessiblePaths=/run/whaxon-egress",
     ]
     allowed = subprocess.run(
         [*common, f"--property=IPAddressAllow={host_ip}/32", "--", sys.executable, "-c", probe],
@@ -221,7 +220,11 @@ def test_explicit_scope_pinned_loopback_is_the_only_loopback_allow(monkeypatch):
         ]
         hosts_bind = next(
             arg for arg in argv
-            if arg.startswith("--property=BindReadOnlyPaths=/tmp/whaxon-hosts-")
+            if arg.startswith(
+                "--property=BindReadOnlyPaths="
+                + os.environ["WHAXON_CORE_RUNTIME_DIR"]
+                + "/whaxon-hosts-"
+            )
         )
         hosts_path = hosts_bind.split("=", 1)[1].split(":", 1)[0]
         assert allow_properties == ["--property=IPAddressAllow=127.0.0.1/32"]

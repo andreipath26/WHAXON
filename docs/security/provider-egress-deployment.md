@@ -32,7 +32,7 @@ systemctl daemon-reload
 systemctl enable --now whaxon-provider-egress.service
 ```
 
-The workflow worker uses a transient per-task scope through the `whaxon` user manager.
+The workflow worker uses a transient per-task systemd service through the `whaxon` user manager.
 Enable the persistent user manager so system services can reach its bus:
 
 ```sh
@@ -52,17 +52,17 @@ before enabling workflow dispatch.
 
 Each scanner task resolves its target once through the V2 scope resolver. The runner
 creates the pinned hosts file under the protected `/run/whaxon-core` runtime directory, then starts a
-transient user service (not a scope) so systemd applies its mount namespace. It
+transient user service so systemd applies its mount namespace and cgroup policy. It
 mounts a private `/etc/hosts` containing only that task's returned hostname-to-IP
-pins, masks `/etc/resolv.conf`, and creates a unique systemd scope that denies IP
+pins, masks `/etc/resolv.conf`, and creates a unique service cgroup that denies IP
 traffic by default and allows only those exact IPs. Tools cannot issue arbitrary DNS
-queries from the task scope; rebinding to any different address, including loopback,
+queries from the task service; rebinding to any different address, including loopback,
 is blocked. Loopback is reachable only when the exact loopback address is explicitly
 returned by the authorized V2 scope resolution.
 
 systemd's `IPAddressAllow` filter is address based, not port aware. Therefore every
 TCP/UDP port on each explicitly authorized target IP is reachable by that scanner
-task. The scope policy does not claim per-port enforcement. Do not use this deployment
+task. The per-task cgroup policy does not claim per-port enforcement. Do not use this deployment
 when an engagement requires narrower destination-port control unless a port-aware
 firewall or network namespace policy is installed for each task.
 
@@ -76,8 +76,8 @@ for app-wide cgroup filtering; do not treat fallback mode as arbitrary-socket is
 ## Operational verification
 
 Use the repository's scanner sandbox and broker test suites, then verify installed
-units on the target host with `systemd-analyze verify`. CI's live scope test is
+units on the target host with `systemd-analyze verify`. CI's live worker service-context test is
 conditional on a user systemd manager with IP filtering support. A passing unit test
-does not prove the deployed worker can create child scopes; run a live scanner scope
+does not prove the deployed worker can create per-task child services; run a live scanner service-context
 check under the installed `whaxon-workflow-worker.service` account before enabling
 production jobs.

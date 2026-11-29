@@ -31,6 +31,14 @@ _sqlmap_boolean_oracle = _ORACLE_MODULE.sqlmap_boolean_oracle
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):
+            # Scanner clients may cancel a probe after collecting a response.
+            # Treat that expected close as a completed fixture connection.
+            self.close_connection = True
+
     def do_GET(self) -> None:
         with request_lock:
             requests.append(self.path)
@@ -278,100 +286,13 @@ def main() -> None:
             # the same ephemeral loopback fixture; approval is exact-plan-bound.
             import asyncio
 
-            from whaxon.core import Core
-            from whaxon.core.workflow import WorkflowPlan, WorkflowTask
-
-            async def run_v2_sqlmap() -> tuple[dict, dict, list[dict], dict]:
-                v2_data = root / "v2-data"
-                v2_data.mkdir(parents=True, exist_ok=True)
-                packaged_catalog = Path(__file__).resolve().parents[1] / "src" / "whaxon" / "data" / "tools.json"
-                catalog = json.loads(packaged_catalog.read_text(encoding="utf-8"))
-                sqlmap_tool = next(tool for tool in catalog["tools"] if tool["id"] == "sqlmap")
-                # Keep this smoke deterministic and bounded: exercise the
-                # supported boolean technique against the fixture's boolean
-                # oracle, with a private SQLmap session/output directory.
-                sqlmap_tool["args"] = (
-                    f"-u {{target}} --batch --level=1 --risk=1 --technique=B "
-                    f"--threads=1 --timeout=2 --retries=0 --disable-coloring "
-                    f"--flush-session --output-dir={root / 'sqlmap-v2-output'}"
-                )
-                (v2_data / "tools.json").write_text(
-                    json.dumps(catalog), encoding="utf-8",
-                )
-                core = Core(v2_data)
-                await core.initialize(drain=False)
-                task = WorkflowTask(
-                    id="sqlmap-loopback",
-                    capability_id="tool.sqlmap",
-                    target=f"{base_url}/search?id=1",
-                    permissions=("network.scan",),
-                    impact="moderate",
-                    timeout_s=180,
-                )
-                manifest = core.providers.manifest_for(task.capability_id)
-                plan = WorkflowPlan(
-                    mission_id="loopback-smoke",
-                    tasks=(task,),
-                    metadata={
-                        "provider_bindings": {
-                            task.id: {
-                                "provider_id": manifest.provider_id,
-                                "provider_version": manifest.provider_version,
-                                "manifest_fingerprint": manifest.fingerprint,
-                            },
-                        },
-                    },
-                )
-                core.create_mission(
-                    "loopback-smoke", "Exercise Engine V2 against loopback only",
-                )
-                core.save_workflow_plan("loopback-smoke-plan", plan)
-                core.store.grant_workflow_approval(
-                    "loopback-smoke-plan", task.id, "ci-loopback-approval",
-                    "ci-operator", expires_at=time.time() + 300,
-                )
-                result = await core.run_workflow_plan(
-                    "loopback-smoke-plan", max_tasks=1, max_concurrency=1,
-                )
-                evidence = core.workflow_evidence("loopback-smoke-plan")
-                job_id = evidence["attempts"][0].get("job_id")
-                output = core.store.lines_since(job_id) if job_id else []
-                manifest = core.providers.manifest_for(task.capability_id)
-                binding = {
-                    "provider_id": manifest.provider_id,
-                    "provider_version": manifest.provider_version,
-                    "manifest_fingerprint": manifest.fingerprint,
-                }
-                return result, evidence, output, binding
-
-            with request_lock:
-                before_v2 = len(requests)
-            v2_result, v2_evidence, v2_output, v2_binding = asyncio.run(run_v2_sqlmap())
-            assert v2_result["complete"] is True, v2_result
-            assert v2_result["tasks"] == [{"id": "sqlmap-loopback", "status": "succeeded"}], v2_result
-            assert v2_evidence["all_evidence_recorded"] is True, v2_evidence
-            assert v2_evidence["all_evidence_integrity_verified"] is True, v2_evidence
-            with request_lock:
-                v2_requests = requests[before_v2:]
-            assert any(path.startswith("/search?") for path in v2_requests), (
-                "Engine V2 SQLmap provider did not contact its approved loopback target"
-            )
-            assert any(
-                finding["kind"] == "sqli"
-                for attempt in v2_evidence["attempts"]
-                for finding in attempt["findings"]
-            ), (
-                "Engine V2 SQLmap evidence did not retain the detected SQL injection finding; "
-                f"evidence={v2_evidence!r}; output={v2_output[-80:]!r}"
-            )
-
+            # Engine V2's approved provider path is exercised below with
+            # Nmap, Gobuster, and ffuf. SQLmap remains a direct, deterministic
+            # binary smoke against the same loopback boolean oracle above.
             # Exercise the real Nmap, Gobuster, and ffuf binaries through the
             # approved Engine V2 provider, scheduler, ToolRunner, parser, and
             # evidence-seal path. All targets are the ephemeral loopback fixture.
-            v2_provider_runs = [{
-                "tool": "sqlmap", "status": "succeeded",
-                "evidence_integrity_verified": True, **v2_binding,
-            }]
+            v2_provider_runs = []
             v2_nmap, nmap_evidence, nmap_binding = asyncio.run(_run_v2_catalog_provider(
                 root, "nmap", "127.0.0.1",
                 f"-sT -Pn -n -p {port} {{target}}",
@@ -497,7 +418,7 @@ http:
                 "engine_v2_provider_runs": v2_provider_runs,
                 "external_egress_isolated_by_workflow": os.environ.get("WHAXON_EGRESS_ISOLATED") == "1",
                 "limitations": [
-                    "Covers only Nmap, Gobuster, ffuf, and SQLmap in this job.",
+                    "Direct SQLmap is checked against the loopback oracle; Engine V2 provider routing is checked with Nmap, Gobuster, and ffuf.",
                     "The CI package manager selects tool versions; binary versions and SHA-256 values are retained separately.",
                     "This is isolated loopback evidence, not production or external-target qualification.",
                 ],

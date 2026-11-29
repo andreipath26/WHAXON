@@ -28,7 +28,9 @@ jobs:
           set -euo pipefail
           python -m pip install build
           python -m build --wheel
-          sudo useradd --system --home /opt/whaxon --shell /usr/sbin/nologin whaxon
+          sudo useradd --system --user-group --home /opt/whaxon --shell /usr/sbin/nologin whaxon
+          sudo install -D -m 0644 whaxon-provider-egress.conf /usr/lib/sysusers.d/whaxon-provider-egress.conf
+          sudo systemd-sysusers
           sudo mkdir -p /opt/whaxon /var/lib/whaxon/data
           sudo chown -R whaxon:whaxon /opt/whaxon /var/lib/whaxon
           sudo python3 -m venv /opt/whaxon/.venv
@@ -73,13 +75,13 @@ jobs:
           sudo systemctl is-active --quiet whaxon.service
           sudo systemctl is-active --quiet whaxon-workflow-worker.service
           sudo -u whaxon env WHAXON_DATA=/var/lib/whaxon/data \
-            /opt/whaxon/.venv/bin/whaxon workflow mission create \
+            /opt/whaxon/.venv/bin/whaxon workflow --data-dir /var/lib/whaxon/data mission create \
               --id systemd-e5-durable --objective "inert systemd persistence" > e5-systemd-created.json
           sudo systemctl restart whaxon-workflow-worker.service whaxon.service
           sudo systemctl is-active --quiet whaxon.service
           sudo systemctl is-active --quiet whaxon-workflow-worker.service
           sudo -u whaxon env WHAXON_DATA=/var/lib/whaxon/data \
-            /opt/whaxon/.venv/bin/whaxon workflow mission list > e5-systemd-restored.json
+            /opt/whaxon/.venv/bin/whaxon workflow --data-dir /var/lib/whaxon/data mission list > e5-systemd-restored.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -206,7 +208,7 @@ jobs:
           print("Web Core-ready (not a worker-liveness guarantee)")
           PY
           docker compose -f docker-compose.e5.yml exec -T workflow-worker \
-            whaxon workflow plan queue-summary > e5-queue-before.json
+            whaxon workflow --data-dir /data plan queue-summary > e5-queue-before.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -218,9 +220,9 @@ jobs:
           # must be visible from the independent web container after restart,
           # proving both services use the same durable state volume.
           docker compose -f docker-compose.e5.yml exec -T workflow-worker \
-            whaxon workflow mission create --id e5-ci-shared-state --objective "inert persistence check" > e5-mission-created.json
+            whaxon workflow --data-dir /data mission create --id e5-ci-shared-state --objective "inert persistence check" > e5-mission-created.json
           docker compose -f docker-compose.e5.yml exec -T web \
-            whaxon workflow mission list > e5-missions-before.json
+            whaxon workflow --data-dir /data mission list > e5-missions-before.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -300,7 +302,7 @@ jobs:
           PY
           docker compose -f docker-compose.e5.yml restart workflow-worker
           docker compose -f docker-compose.e5.yml exec -T web \
-            whaxon workflow mission list > e5-missions-after.json
+            whaxon workflow --data-dir /data mission list > e5-missions-after.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -308,7 +310,7 @@ jobs:
           assert any(row["id"] == "e5-ci-shared-state" for row in missions)
           PY
           docker compose -f docker-compose.e5.yml exec -T workflow-worker \
-            whaxon workflow plan queue-summary > e5-queue-after.json
+            whaxon workflow --data-dir /data plan queue-summary > e5-queue-after.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -1504,14 +1506,21 @@ jobs:
           getent ahosts example.com
           sudo install -D -m 0644 scripts/ci/worker_scope_egress_probe.py /usr/local/libexec/whaxon-worker-egress-probe.py
           sudo install -D -m 0644 /dev/stdin \
-            /etc/systemd/system/user@.service.d/whaxon-ci-runtime.conf <<EOF
+            /etc/systemd/user/dbus.service.d/whaxon-ci-runtime.conf <<EOF
           [Service]
-          Environment=XDG_RUNTIME_DIR=/run/user/%i
-          Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%i/bus
+          Environment=XDG_RUNTIME_DIR=/run/user/%U
+          Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus
           EOF
           sudo systemctl daemon-reload
           sudo systemctl restart "user-runtime-dir@$uid.service" "user@$uid.service"
-          sudo systemctl --machine=whaxon@.host --user start dbus.socket
+          sudo -u whaxon env \
+            XDG_RUNTIME_DIR="/run/user/$uid" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+            systemctl --user daemon-reload
+          sudo -u whaxon env \
+            XDG_RUNTIME_DIR="/run/user/$uid" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+            systemctl --user start dbus.socket
           for attempt in $(seq 1 40); do
             if [[ -S "/run/user/$uid/bus" ]]; then
               break

@@ -70,6 +70,6 @@ pinned host data, DNS masking, and fail-closed launcher behavior. CI's live scan
 scope test runs only when the runner provides a working user systemd manager and
 cgroup IP filtering. A production deployment must additionally prove the child scope
 from the installed worker service account before dispatch is enabled; checking unit
-text alone is not proof that the worker can create a scope. Other operating systems
+text alone is not proof that the worker can create a per-task service. Other operating systems
 and container runtimes require equivalent OS-level confinement and are unsupported
 for scanner network execution unless that boundary is provided.
