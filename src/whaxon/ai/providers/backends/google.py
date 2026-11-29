@@ -7,7 +7,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .base import BackendError, LLMBackend, validate_provider_endpoint
+from .base import BackendError, LLMBackend, provider_urlopen, validate_provider_endpoint
 
 DEFAULT_HOST = "https://generativelanguage.googleapis.com"
 
@@ -63,7 +63,7 @@ class GoogleBackend(LLMBackend):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with provider_urlopen(req, timeout=timeout) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as e:
             raise BackendError("google HTTP %s: %s" % (e.code, e.reason)) from e
