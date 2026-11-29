@@ -122,6 +122,7 @@ def test_real_ollama_backend_uses_core_context_and_broker_socket(tmp_path, monke
     from whaxon.ai.providers.llm import LLMProvider
     from whaxon.ai.providers.llm import _slim_catalog, _slim_history
     import whaxon.core.provider_egress_broker as broker_module
+    import whaxon.core.provider_authorization_ipc as auth_ipc
     from whaxon.core.provider_authorization import (
         ProviderCapabilityAuthority, SqliteCapabilityNonceStore,
     )
@@ -239,20 +240,20 @@ def test_real_ollama_backend_uses_core_context_and_broker_socket(tmp_path, monke
     )
     context = core.provider_authorization_context(task)
 
-    def grant_resolver(plan_id, task_id, attempt_id, url, method, headers, request_body,
-                       issuer, audience):
-        stored = core.store.get_workflow_plan(plan_id)
-        persisted = WorkflowPlan.from_dict(stored["plan"])
-        persisted_task = next(item for item in persisted.tasks if item.id == task_id)
-        object.__setattr__(persisted_task, "_plan_id", plan_id)
-        object.__setattr__(persisted_task, "_attempt_id", attempt_id)
-        actual_request = Request(
-            url, data=request_body, headers=headers, method=method,
-        )
-        return core.derive_provider_capability_claims(
-            persisted_task, actual_request, issuer, audience,
-        )
-
+    monkeypatch.setattr(
+        auth_ipc, "CORE_UID_FILE", str(tmp_path / "core.uid"),
+    )
+    core_ipc = CoreAuthorizationIPCServer(
+        core,
+        socket_path=str(tmp_path / "core-auth.sock"),
+        allowed_client_uids={os.getuid()},
+    )
+    core_ipc_thread = threading.Thread(target=core_ipc.serve_forever, daemon=True)
+    core_ipc_thread.start()
+    core_client = CoreAuthorizationIPCClient(
+        socket_path=str(tmp_path / "core-auth.sock"),
+        expected_core_uid=os.getuid(),
+    )
     broker = ProviderEgressBroker(
         str(tmp_path / "ollama-broker.sock"),
         authority=ProviderCapabilityAuthority(
@@ -260,8 +261,8 @@ def test_real_ollama_backend_uses_core_context_and_broker_socket(tmp_path, monke
             issuer="test-broker", audience="provider-egress",
         ),
         nonce_store=SqliteCapabilityNonceStore(tmp_path / "ollama-nonces.sqlite"),
-        revalidate=core.revalidate_provider_capability,
-        grant_resolver=grant_resolver,
+        revalidate=core_client.revalidate,
+        grant_resolver=core_client.derive,
         allow_loopback_http=True,
     )
     broker_thread = threading.Thread(target=broker.serve_forever, daemon=True)
@@ -292,6 +293,8 @@ def test_real_ollama_backend_uses_core_context_and_broker_socket(tmp_path, monke
     finally:
         broker.shutdown()
         broker_thread.join(timeout=2)
+        core_ipc.shutdown()
+        core_ipc_thread.join(timeout=2)
         upstream.shutdown()
         upstream.server_close()
         upstream_thread.join(timeout=2)
