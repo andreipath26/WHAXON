@@ -211,3 +211,34 @@ def test_systemd_egress_filter_allows_loopback_and_denies_other_addresses_when_s
     thread.join(timeout=6)
     assert result.returncode == 0, result.stderr or result.stdout
     assert accepted.is_set(), "loopback allowlist did not permit the local fixture"
+
+
+def test_provider_urlopen_rejects_remote_http_before_opening(monkeypatch):
+    import urllib.request
+
+    from whaxon.ai.providers.backends.base import provider_urlopen
+
+    def unexpected_open(*_args, **_kwargs):
+        raise AssertionError("socket opener must not be constructed for remote HTTP")
+
+    monkeypatch.setattr(urllib.request, "build_opener", unexpected_open)
+    request = urllib.request.Request("http://provider.example.test/chat")
+    with pytest.raises(ValueError, match="HTTPS"):
+        provider_urlopen(request)
+
+
+def test_provider_urlopen_accepts_loopback_http_only_when_explicit(monkeypatch):
+    import urllib.request
+
+    from whaxon.ai.providers.backends.base import provider_urlopen
+
+    class _Opener:
+        def open(self, request, timeout=None):
+            return request.full_url
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: _Opener())
+    request = urllib.request.Request("http://127.0.0.1:11434/api/chat")
+
+    with pytest.raises(ValueError, match="HTTPS"):
+        provider_urlopen(request)
+    assert provider_urlopen(request, allow_loopback_http=True) == request.full_url
