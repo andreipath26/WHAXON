@@ -48,6 +48,7 @@ def main() -> int:
         nonce_store=SqliteCapabilityNonceStore(NONCE_DATABASE),
         revalidate=core.revalidate,
         grant_resolver=core.derive,
+        allow_loopback_http=True,
         allowed_client_uids={pwd.getpwnam("whaxon").pw_uid},
     )
     previous = {}
