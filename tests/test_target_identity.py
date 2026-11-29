@@ -130,3 +130,29 @@ def test_scope_and_resolution_share_the_same_canonical_host_identity(
 
     assert result.allowed
     assert calls == [("xn--bcher-kva.example", 443)]
+
+
+
+def test_hostname_scope_rules_are_canonicalized_with_target_identity(tmp_path):
+    scope = _scope(
+        tmp_path / "scope.json",
+        ["bücher.example", "*.éxample.test"],
+    )
+
+    assert scope.in_scope == ["xn--bcher-kva.example", "*.xn--xample-9ua.test"]
+    assert scope.check("https://BÜCHER.example.:443/").allowed
+    assert scope.check("sub.éxample.test").allowed
+
+
+@pytest.mark.parametrize("rule", ["2130706433", "0177.0.0.1", "bad..example"])
+def test_ambiguous_hostname_scope_rules_are_rejected(tmp_path, rule):
+    path = tmp_path / "scope.json"
+    path.write_text(json.dumps({
+        "engagement": "ambiguous-rule-test",
+        "enabled": True,
+        "in_scope": [rule],
+        "out_of_scope": [],
+    }), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="malformed 'in_scope' rule"):
+        ScopeManager(path)
