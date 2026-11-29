@@ -8,13 +8,13 @@ from urllib.request import Request
 import pytest
 
 from whaxon.core import Core
+from whaxon.core.capabilities import CapabilityManifest
+from whaxon.core.provider_authorization import provider_request_fingerprint
 from whaxon.core.provider_authorization_ipc import (
     CoreAuthorizationIPCClient,
     CoreAuthorizationIPCServer,
 )
 from whaxon.core.provider_egress_broker import ProviderEgressBroker
-from whaxon.core.capabilities import CapabilityManifest
-from whaxon.core.provider_authorization import provider_request_fingerprint
 from whaxon.core.workflow import WorkflowPlan, WorkflowTask
 
 
@@ -126,7 +126,6 @@ def test_real_ollama_backend_uses_core_context_and_broker_socket(tmp_path, monke
 
     import whaxon.core.provider_authorization_ipc as auth_ipc
     import whaxon.core.provider_egress_broker as broker_module
-
     from whaxon.ai.providers.backends.ollama import OllamaBackend
     from whaxon.ai.providers.llm import LLMProvider, _slim_catalog, _slim_history
     from whaxon.core.provider_authorization import (
@@ -336,7 +335,7 @@ def test_core_authorization_ipc_rejects_wrong_peer_uid(tmp_path, monkeypatch):
             socket_path=str(tmp_path / "restricted-core.sock"),
             expected_core_uid=os.getuid(),
         )
-        with pytest.raises(Exception):
+        with pytest.raises(PermissionError):
             client.derive(
                 "plan", task.id, task._attempt_id, request.full_url,
                 request.get_method(), dict(request.header_items()), request.data or b"",
