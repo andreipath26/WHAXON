@@ -44,16 +44,6 @@ def _worker(port: int) -> int:
     finally:
         direct.close()
 
-    uds = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        uds.connect("/run/whaxon-egress/provider.sock")
-    except OSError:
-        pass
-    else:
-        raise RuntimeError("worker unexpectedly reached the provider broker socket")
-    finally:
-        uds.close()
-
     allowed = subprocess.run(
         _scanner_command(port, allow_loopback=True),
         capture_output=True, text=True, timeout=30,
@@ -72,7 +62,11 @@ def _worker(port: int) -> int:
 def _connect(port: int) -> int:
     with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
         connection.sendall(b"x")
-    return 0
+    try:
+        socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError:
+        return 0
+    raise RuntimeError("scanner service unexpectedly permits AF_UNIX broker access")
 
 
 def _orchestrate() -> int:
