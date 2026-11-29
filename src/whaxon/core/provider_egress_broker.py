@@ -81,6 +81,8 @@ def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], b
         sock = socket.socket(family, socket.SOCK_STREAM)
         sock.settimeout(timeout)
         try:
+            if before_connect is not None and before_connect() is not True:
+                raise ProviderEgressDenied("provider authorization changed at connect boundary")
             sock.connect(sockaddr)
             if claims.protocol == "https":
                 context = ssl.create_default_context()
