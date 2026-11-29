@@ -51,14 +51,22 @@ def validate_provider_endpoint(host: str, *, allow_loopback_http: bool = False) 
     return host.rstrip("/")
 
 
-def provider_urlopen(request, *, timeout: float = 60.0):
+def provider_urlopen(
+    request, *, timeout: float = 60.0, allow_loopback_http: bool = False,
+):
     """Open a provider request without ambient proxies or cross-origin redirects.
 
     HTTPS certificate and hostname verification remain enabled through urllib's
     default HTTPS handler. Redirects fail as HTTP errors instead of forwarding
-    credentials or request bodies to another origin.
+    credentials or request bodies to another origin. Plain HTTP is rejected
+    except for explicit loopback Ollama endpoints.
     """
+    from urllib.parse import urlsplit
     from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
+
+    parsed = urlsplit(request.full_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    validate_provider_endpoint(origin, allow_loopback_http=allow_loopback_http)
 
     class _NoRedirect(HTTPRedirectHandler):
         def redirect_request(self, request, fp, code, msg, headers, newurl):
