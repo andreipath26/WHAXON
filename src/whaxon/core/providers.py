@@ -15,8 +15,6 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-
-
 from .capabilities import (
     CapabilityManifest,
     CapabilityRegistry,
@@ -31,6 +29,7 @@ from .provider_execution import (
 from .provider_execution import provider_execution_job_id as _provider_execution_job_id
 from .workflow import WorkflowTask
 
+
 def _finding_verification_process(connection, payload_dir, finding_data, target_url, revalidate):
     """Run urllib validation in a killable child process.
 
@@ -39,6 +38,7 @@ def _finding_verification_process(connection, payload_dir, finding_data, target_
     """
     try:
         from .findings import Finding
+        from .validator import Validator
 
         finding = Finding(
             kind=finding_data["kind"], severity=finding_data["severity"],
