@@ -18,8 +18,8 @@ import secrets
 import sqlite3
 import stat
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from typing import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
