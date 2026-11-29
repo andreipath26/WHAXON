@@ -28,7 +28,7 @@ class ProviderEgressDenied(PermissionError):
     """The broker refused a request before opening an upstream socket."""
 
 
-def _resolve_public(host: str, port: int) -> list[tuple[int, tuple]]:
+def _resolve_public(host: str, port: int, *, allow_loopback: bool = False) -> list[tuple[int, tuple]]:
     """Resolve once, reject mixed/private answers, and return pinned socket addrs."""
     try:
         literal = ipaddress.ip_address(host)
@@ -62,12 +62,12 @@ def _resolve_public(host: str, port: int) -> list[tuple[int, tuple]]:
 
 
 def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], body: bytes,
-                    timeout: float) -> tuple[int, dict[str, str], bytes]:
+                    timeout: float, *, allow_loopback_http: bool = False) -> tuple[int, dict[str, str], bytes]:
     parsed = urlsplit(claims.origin + claims.path)
     host = parsed.hostname
     if not host:
         raise ProviderEgressDenied("provider origin has no host")
-    addresses = _resolve_public(host, claims.port)
+    addresses = _resolve_public(host, claims.port,\n                                allow_loopback=allow_loopback_http and claims.protocol == "http")
     last_error = None
     for family, sockaddr in addresses:
         sock = socket.socket(family, socket.SOCK_STREAM)
@@ -111,6 +111,10 @@ class _BrokerServer(HTTPServer):
     address_family = socket.AF_UNIX
     allow_reuse_address = False
     daemon_threads = True
+
+    def __init__(self, server_address, RequestHandlerClass):
+        self.server_bind_address = server_address
+        super().__init__(server_address, RequestHandlerClass)
 
     def server_bind(self):
         self.socket = socket.socket(self.address_family, self.socket_type)
@@ -159,7 +163,7 @@ class ProviderEgressBroker:
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
             origin_host = f"[{host}]" if host and ":" in host else host
             origin = f"{parsed.scheme}://{origin_host}" + (
-                f":{port}" if port not in (443, 80) else ""
+                f":{port}" if port != (443 if parsed.scheme == "https" else 80) else ""
             )
             path = parsed.path or "/"
             if parsed.query:
