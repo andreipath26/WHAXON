@@ -169,7 +169,10 @@ class SqliteCapabilityNonceStore:
     def __init__(self, database_path: str | os.PathLike[str]) -> None:
         self.path = Path(database_path)
 
-    def consume(self, nonce: str, expires_at: int, *, now: int | None = None) -> bool:
+    def consume(
+        self, nonce: str, expires_at: int, *, now: int | None = None,
+        attempt_id: str | None = None, request_budget: int = 1,
+    ) -> bool:
         current = int(time.time()) if now is None else now
         if not isinstance(current, int) or current >= expires_at:
             return False
@@ -179,10 +182,26 @@ class SqliteCapabilityNonceStore:
                 "CREATE TABLE IF NOT EXISTS provider_capability_nonces "
                 "(nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)"
             )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS provider_attempt_request_uses "
+                "(attempt_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)"
+            )
+            if attempt_id is not None and (
+                not isinstance(attempt_id, str) or not attempt_id or request_budget != 1
+            ):
+                return False
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 "DELETE FROM provider_capability_nonces WHERE expires_at<=?", (current,),
             )
+            connection.execute(
+                "DELETE FROM provider_attempt_request_uses WHERE expires_at<=?", (current,),
+            )
+            if attempt_id is not None:
+                connection.execute(
+                    "INSERT INTO provider_attempt_request_uses(attempt_id,expires_at) VALUES (?,?)",
+                    (attempt_id, expires_at),
+                )
             connection.execute(
                 "INSERT INTO provider_capability_nonces(nonce,expires_at) VALUES (?,?)",
                 (nonce, expires_at),
@@ -279,7 +298,10 @@ class ProviderCapabilityAuthority:
             raise ValueError("provider capability does not match complete expected binding")
         if not callable(revalidate) or revalidate(claims) is not True:
             raise PermissionError("provider capability authorization is no longer valid")
-        if not nonce_store.consume(claims.nonce, claims.expires_at, now=current):
+        if not nonce_store.consume(
+            claims.nonce, claims.expires_at, now=current,
+            attempt_id=claims.attempt_id, request_budget=claims.request_budget,
+        ):
             raise PermissionError("provider capability nonce was already used")
         return claims
 
