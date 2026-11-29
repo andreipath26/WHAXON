@@ -36,6 +36,12 @@ def _scanner_command(host: str, port: int, hosts_path: str, *, allow_loopback: b
 def _worker(port: int, hosts_path: str) -> int:
     # Production worker is restricted to AF_UNIX. Hostname resolution must
     # therefore use the local systemd-resolved NSS socket, never IP DNS.
+    resolved = subprocess.run(
+        ["getent", "ahosts", "example.com"],
+        capture_output=True, text=True, timeout=10,
+    )
+    if resolved.returncode or not resolved.stdout.strip():
+        raise RuntimeError("worker getent did not resolve through the Unix NSS resolver")
     socket.getaddrinfo("example.com", 443, type=socket.SOCK_STREAM)
     direct = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     direct.settimeout(1)
@@ -95,7 +101,7 @@ def _orchestrate() -> int:
 
     fd, hosts_path = tempfile.mkstemp(prefix="whaxon-hosts-probe-", dir=runtime)
     with os.fdopen(fd, "w", encoding="ascii") as hosts:
-        hosts.write("127.0.0.1 pinned.test\\n")
+        hosts.write("127.0.0.1 pinned.test\n")
         hosts.flush()
         os.fsync(hosts.fileno())
     os.chown(hosts_path, uid, account.pw_gid)
