@@ -55,21 +55,27 @@ if set(SEMANTIC_OPERATION_IDS) != set(_CATALOG_TARGETS):
     raise RuntimeError("semantic operation map and admitted adapter list differ")
 
 _ADAPTER_SERIES = "catalog-v2"
-_PROXY_ENVIRONMENT_KEYS = frozenset({
-    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY",
+# Child scanners receive only the small set of process settings needed to
+# locate binaries and preserve readable output. Credentials, proxy routes,
+# Python import hooks, and user-specific configuration paths must never be
+# inherited from the WHAXON server process.
+_PROVIDER_ENVIRONMENT_KEYS = frozenset({
+    "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM", "NO_COLOR",
+    "SYSTEMROOT", "WINDIR", "PATHEXT",
 })
 
 
 def _provider_process_environment() -> dict[str, str]:
-    """Prevent catalog tools from inheriting ambient proxy routing settings.
+    """Build a minimal environment for a catalog scanner subprocess.
 
-    This is a defense against accidental proxy-mediated scope bypass, not a
-    network sandbox. Deployment still needs host/firewall egress controls.
+    This prevents ambient proxy routing and secret/configuration leakage. It
+    does not sandbox network syscalls: deployment still needs an OS/container
+    egress policy that permits only the approved target and required services.
     """
     return {
         key: value
         for key, value in os.environ.items()
-        if key.upper() not in _PROXY_ENVIRONMENT_KEYS
+        if key.upper() in _PROVIDER_ENVIRONMENT_KEYS
     }
 
 
