@@ -863,7 +863,21 @@ class ToolRunner:
             ]
         else:
             hosts_lines = []
-        fd, hosts_path = tempfile.mkstemp(prefix="whaxon-hosts-", text=True)
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+        runtime_path = Path(runtime_dir)
+        try:
+            runtime_stat = runtime_path.stat()
+        except OSError as exc:
+            raise RuntimeError("scanner scope requires a shared XDG_RUNTIME_DIR") from exc
+        if (
+            not runtime_path.is_dir()
+            or runtime_stat.st_uid != os.getuid()
+            or runtime_stat.st_mode & 0o077
+        ):
+            raise RuntimeError("scanner scope XDG_RUNTIME_DIR has unsafe ownership or mode")
+        fd, hosts_path = tempfile.mkstemp(
+            prefix="whaxon-hosts-", text=True, dir=runtime_dir,
+        )
         try:
             with os.fdopen(fd, "w", encoding="ascii") as hosts_file:
                 hosts_file.write("\n".join(hosts_lines) + ("\n" if hosts_lines else ""))
@@ -878,8 +892,9 @@ class ToolRunner:
             raise
 
         command = [
-            systemd_run, "--user", "--scope", "--wait", "--collect", "--pipe",
-            "--quiet", "--property=IPAddressDeny=any",
+            systemd_run, "--user", "--wait", "--collect", "--pipe",
+            "--quiet", "--unit=whaxon-scan-" + uuid.uuid4().hex + ".service",
+            "--property=IPAddressDeny=any",
             "--property=RestrictAddressFamilies=AF_INET AF_INET6",
             "--property=InaccessiblePaths=/run/whaxon-egress",
             f"--property=BindReadOnlyPaths={hosts_path}:/etc/hosts",
