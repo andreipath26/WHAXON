@@ -13,6 +13,7 @@ import json
 import socket
 import ssl
 import threading
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Callable
 from urllib.parse import urlsplit
@@ -21,6 +22,7 @@ from .provider_authorization import (
     ProviderCapabilityAuthority,
     ProviderCapabilityClaims,
     SqliteCapabilityNonceStore,
+    ProviderAuthorizationContext,
 )
 
 
@@ -48,7 +50,7 @@ def _resolve_public(host: str, port: int, *, allow_loopback: bool = False) -> li
         raise ProviderEgressDenied("provider DNS returned no addresses")
     for _family, sockaddr in addresses:
         ip = ipaddress.ip_address(sockaddr[0])
-        if not ip.is_global:
+        if not ip.is_global and not (allow_loopback and ip.is_loopback):
             raise ProviderEgressDenied("provider destination resolved to a non-public address")
     # Deduplicate while preserving resolver preference.
     seen = set()
@@ -67,7 +69,8 @@ def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], b
     host = parsed.hostname
     if not host:
         raise ProviderEgressDenied("provider origin has no host")
-    addresses = _resolve_public(host, claims.port,\n                                allow_loopback=allow_loopback_http and claims.protocol == "http")
+    addresses = _resolve_public(host, claims.port,
+                                allow_loopback=allow_loopback_http and claims.protocol == "http")
     last_error = None
     for family, sockaddr in addresses:
         sock = socket.socket(family, socket.SOCK_STREAM)
@@ -199,6 +202,7 @@ class ProviderEgressBroker:
                 raise ProviderEgressDenied("HTTP is restricted to explicit loopback")
         status, response_headers, response_body = _pinned_request(
             claims, {str(k): str(v) for k, v in headers.items()}, body, self.timeout,
+            allow_loopback_http=self.allow_loopback_http,
         )
         return status, response_headers, response_body
 
