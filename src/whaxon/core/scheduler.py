@@ -236,6 +236,9 @@ class WorkflowScheduler:
                     return {"task_id": task.id, "status": "uncertain"}
                 reason = {
                     "plan_cancelled": "cancellation requested while provider was executing",
+                    "approval_revoked": (
+                        "approval revoked while provider was executing"
+                    ),
                     "mission_deadline_exceeded": (
                         "mission deadline expired while provider was executing"
                     ),
