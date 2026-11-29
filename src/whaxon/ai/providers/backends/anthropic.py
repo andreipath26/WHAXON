@@ -6,7 +6,7 @@ import os
 import urllib.error
 import urllib.request
 
-from .base import BackendError, LLMBackend, validate_provider_endpoint
+from .base import BackendError, LLMBackend, provider_urlopen, validate_provider_endpoint
 
 DEFAULT_HOST = "https://api.anthropic.com"
 DEFAULT_VERSION = "2023-06-01"
@@ -56,7 +56,7 @@ class AnthropicBackend(LLMBackend):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with provider_urlopen(req, timeout=timeout) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as e:
             raise BackendError("anthropic HTTP %s: %s" % (e.code, e.reason)) from e
