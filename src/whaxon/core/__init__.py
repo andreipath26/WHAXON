@@ -1779,11 +1779,16 @@ class Core:
             self.store.get_workflow_attempt_status(attempt_id) != "running"
         ):
             raise PermissionError("provider workflow attempt is not active")
+        attempts = self.store.list_workflow_attempts(plan_id, limit=1000)
+        if not any(
+            item.get("id") == attempt_id and item.get("task_key") == task.id
+            for item in attempts
+        ):
+            raise PermissionError("provider attempt does not belong to this task")
         events = self.store.list_workflow_events(plan_id, limit=1000)
         if not any(
             event.get("event_type") == "dispatch_started"
             and event.get("attempt_id") == attempt_id
-            and event.get("task_ref") == task.id
             for event in events
         ):
             raise PermissionError("provider dispatch has not crossed the durable gate")
