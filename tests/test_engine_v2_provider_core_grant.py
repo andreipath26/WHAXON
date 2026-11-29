@@ -124,13 +124,14 @@ def test_real_ollama_backend_uses_core_context_and_broker_socket(tmp_path, monke
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    from whaxon.ai.providers.backends.ollama import OllamaBackend
-    from whaxon.ai.providers.llm import LLMProvider
-    from whaxon.ai.providers.llm import _slim_catalog, _slim_history
-    import whaxon.core.provider_egress_broker as broker_module
     import whaxon.core.provider_authorization_ipc as auth_ipc
+    import whaxon.core.provider_egress_broker as broker_module
+
+    from whaxon.ai.providers.backends.ollama import OllamaBackend
+    from whaxon.ai.providers.llm import LLMProvider, _slim_catalog, _slim_history
     from whaxon.core.provider_authorization import (
-        ProviderCapabilityAuthority, SqliteCapabilityNonceStore,
+        ProviderCapabilityAuthority,
+        SqliteCapabilityNonceStore,
     )
 
     class StubHandler(BaseHTTPRequestHandler):
