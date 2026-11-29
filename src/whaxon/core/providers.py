@@ -926,6 +926,9 @@ class FindingVerificationProvider:
         )
         try:
             validation_process.start()
+        except Exception:
+            parent_connection.close()
+            raise
         finally:
             child_connection.close()
         self._validation_processes[evidence_job_id] = validation_process
