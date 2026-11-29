@@ -179,7 +179,7 @@ def test_systemd_analyze_verifies_production_units_and_egress_dropins_when_avail
 
         # systemd-analyze --root checks ExecStart beneath its root and
         # resolves default ordering targets from the unit search path.
-        target_dir = systemd / "usr" / "lib" / "systemd" / "system"
+        target_dir = root / "usr" / "lib" / "systemd" / "system"
         target_dir.mkdir(parents=True)
         for target in ("sysinit.target", "network.target"):
             (target_dir / target).write_text(
@@ -230,10 +230,16 @@ def test_systemd_egress_filter_allows_loopback_and_denies_nonloopback_when_suppo
         return server
 
     allowed_server = listener_for("127.0.0.1")
+    baseline_server = listener_for(nonloopback_ip)
     denied_server = listener_for(nonloopback_ip)
     allowed_port = allowed_server.getsockname()[1]
+    baseline_port = baseline_server.getsockname()[1]
     denied_port = denied_server.getsockname()[1]
-    accepted = {"loopback": threading.Event(), "nonloopback": threading.Event()}
+    accepted = {
+        "loopback": threading.Event(),
+        "host_nonloopback": threading.Event(),
+        "filtered_nonloopback": threading.Event(),
+    }
 
     def accept_one(server, event):
         try:
@@ -247,20 +253,28 @@ def test_systemd_egress_filter_allows_loopback_and_denies_nonloopback_when_suppo
 
     threads = [
         threading.Thread(target=accept_one, args=(allowed_server, accepted["loopback"]), daemon=True),
-        threading.Thread(target=accept_one, args=(denied_server, accepted["nonloopback"]), daemon=True),
+        threading.Thread(target=accept_one, args=(baseline_server, accepted["host_nonloopback"]), daemon=True),
+        threading.Thread(target=accept_one, args=(denied_server, accepted["filtered_nonloopback"]), daemon=True),
     ]
     for thread in threads:
         thread.start()
+
+    # Prove the same host interface and listener are reachable without the
+    # transient systemd cgroup policy before testing the filtered process.
+    with socket.create_connection((nonloopback_ip, baseline_port), timeout=2):
+        pass
+    threads[1].join(timeout=2)
+    assert accepted["host_nonloopback"].is_set(), "host could not reach non-loopback fixture"
 
     probe = (
         "import errno,socket; "
         f"s=socket.create_connection(('127.0.0.1',{allowed_port}),timeout=2); s.close(); "
         "s=socket.socket(); s.settimeout(2); "
         f"\ntry: s.connect(({nonloopback_ip!r},{denied_port}))\n"
-        "except OSError as e:\n"
-        " assert e.errno in (errno.EACCES,errno.EPERM), repr(e)\n"
-        "except TimeoutError:\n"
-        " pass  # cgroup BPF drops denied packets until connect timeout\n"
+        "except TimeoutError:\\n"
+        " pass  # cgroup BPF drops denied packets until connect timeout\\n"
+        "except OSError as e:\\n"
+        " assert e.errno in (errno.EACCES,errno.EPERM), repr(e)\\n"
         "else:\n raise AssertionError('non-loopback egress was not denied')\n"
     )
     unit_name = "whaxon-g02-egress-" + uuid.uuid4().hex[:12]
@@ -272,11 +286,11 @@ def test_systemd_egress_filter_allows_loopback_and_denies_nonloopback_when_suppo
             shutil.which("python3"), "-c", probe,
         ], capture_output=True, text=True, timeout=20,
     )
-    for thread in threads:
+    for thread in (threads[0], threads[2]):
         thread.join(timeout=5)
     assert result.returncode == 0, result.stderr or result.stdout
     assert accepted["loopback"].is_set(), "loopback allowlist did not permit the local fixture"
-    assert not accepted["nonloopback"].is_set(), "blocked non-loopback fixture received a connection"
+    assert not accepted["filtered_nonloopback"].is_set(), "blocked non-loopback fixture received a connection"
 
 
 def test_provider_urlopen_rejects_remote_http_before_opening(monkeypatch):
