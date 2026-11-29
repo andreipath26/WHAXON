@@ -117,7 +117,7 @@ def test_parallel_workers_cannot_dispatch_after_concurrent_approval_revocation(
             # Revoke every task's exact operator grant while every scheduler
             # worker is paused after its second authorization pass and before
             # the durable dispatch marker can commit.
-            for task_id, approval_id in approval_ids.items():
+            for approval_id in approval_ids.values():
                 assert core.revoke_workflow_approval(
                     "plan", approval_id, actor="operator",
                 )
@@ -130,8 +130,8 @@ def test_parallel_workers_cannot_dispatch_after_concurrent_approval_revocation(
     assert len(result["outcomes"]) == task_count
     assert all(item["status"] == "blocked" for item in result["outcomes"])
     assert all(
-        core.store.list_workflow_approvals("plan")[index]["revoked_at"] is not None
-        for index in range(task_count)
+        approval["revoked_at"] is not None
+        for approval in core.store.list_workflow_approvals("plan")
     )
     assert not [
         event for event in core.store.list_workflow_events("plan")
