@@ -197,9 +197,8 @@ class CoreAuthorizationIPCClient:
             if not isinstance(result, dict):
                 raise PermissionError("Core authorization IPC response is malformed")
             return result
-        except Exception:
+        finally:
             sock.close()
-            raise
 
     def derive(self, plan_id, task_id, attempt_id, url, method, headers, body,
                issuer, audience) -> ProviderCapabilityClaims:
