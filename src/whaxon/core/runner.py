@@ -646,15 +646,13 @@ class ToolRunner:
                 *argv,
                 stdout=_asyncio.subprocess.PIPE,
                 stderr=_asyncio.subprocess.PIPE,
+                start_new_session=(os.name == "posix"),
             )
             stdout, stderr = await _asyncio.wait_for(
                 proc.communicate(), timeout=timeout_s,
             )
         except TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            await self._kill_process_tree(proc)
             return "[error] ssh timeout"
         except FileNotFoundError:
             return "[error] ssh binary not found"
@@ -773,6 +771,168 @@ class ToolRunner:
                 ))
         return job_id
 
+    @staticmethod
+    def _sanitize_tool_environment(env: dict[str, str] | None) -> dict[str, str]:
+        """Allow basic runtime settings while stripping proxy/token credentials."""
+        permitted = {
+            "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR",
+            "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+            "TERM", "COLORTERM", "NO_COLOR", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        }
+        source = os.environ if env is None else env
+        clean = {
+            key: value for key, value in source.items()
+            if key in permitted and isinstance(value, str) and "\0" not in value
+        }
+        clean.setdefault("PATH", os.defpath)
+        return clean
+
+    @staticmethod
+    def _target_hostname(target: str) -> str:
+        """Return a normalized DNS hostname for a target, or empty for IP literals."""
+        import ipaddress
+        from urllib.parse import urlsplit
+
+        candidate = target if "://" in target else "//" + target
+        try:
+            host = urlsplit(candidate).hostname or ""
+            ipaddress.ip_address(host.split("%", 1)[0])
+            return ""
+        except ValueError:
+            return host.rstrip(".").encode("idna").decode("ascii").lower()
+
+    @staticmethod
+    def _cleanup_sandbox_hosts(argv: Sequence[str]) -> None:
+        """Remove the private per-task hosts file after systemd-run exits."""
+        for argument in argv:
+            prefix = "--property=BindReadOnlyPaths="
+            if argument.startswith(prefix):
+                source = argument[len(prefix):].split(":", 1)[0]
+                if Path(source).name.startswith("whaxon-hosts-"):
+                    try:
+                        Path(source).unlink()
+                    except FileNotFoundError:
+                        pass
+
+    def _sandbox_tool_argv(self, argv: Sequence[str], target: str) -> list[str]:
+        """Launch a scanner with pinned hosts and a deny-by-default IP allowlist.
+
+        DNS is deliberately unavailable inside the task scope. The only hostname
+        mapping is the one approved by the V2 resolver before dispatch, preventing
+        tools from issuing arbitrary DNS queries or escaping through rebinding.
+        systemd IPAddressAllow is IP-based and cannot constrain ports; all ports
+        on the task's explicitly authorized pinned IPs remain reachable.
+        """
+        import ipaddress
+        import shutil
+        import tempfile
+
+        if self._scope is None or not isinstance(target, str) or not target.strip():
+            raise RuntimeError("scanner egress policy requires an authorized target")
+        resolver = getattr(self._scope, "resolve_for_execution", None)
+        if not callable(resolver):
+            raise RuntimeError("scope service cannot provide pinned network destinations")
+        from urllib.parse import urlsplit
+
+        from .port_filter import PortIsolationViolation, validate_execution_port_tuple
+
+        try:
+            target_port = validate_execution_port_tuple(target, argv)
+        except PortIsolationViolation as exc:
+            raise RuntimeError(f"port-level isolation violation: {exc}") from exc
+
+        candidate = target if "://" in target else "//" + target
+        try:
+            parsed_target = urlsplit(candidate)
+            target_host = parsed_target.hostname
+        except ValueError as exc:
+            raise RuntimeError("scanner target URL has an invalid port") from exc
+        if not target_host:
+            raise RuntimeError("scanner target has no authorized host")
+        resolution = resolver(target_host, port=target_port)
+        if not getattr(resolution, "allowed", False):
+            raise RuntimeError("scope denied scanner egress before process creation")
+        if getattr(resolution, "port", None):
+            try:
+                validate_execution_port_tuple(target, argv, allowed_ports=[resolution.port])
+            except PortIsolationViolation as exc:
+                raise RuntimeError(f"port-level isolation violation: {exc}") from exc
+        addresses = getattr(resolution, "addresses", ())
+        if not addresses:
+            raise RuntimeError("scope returned no pinned scanner destinations")
+
+        systemd_run = shutil.which("systemd-run")
+        if not systemd_run:
+            if os.environ.get("WHAXON_ENABLE_V2_LAB_INITIAL_ACCESS") == "1":
+                return list(argv)
+            raise FileNotFoundError(
+                "systemd-run is required for per-task scanner egress confinement"
+            )
+
+        pinned_ips = set()
+        for address in addresses:
+            sockaddr = getattr(address, "sockaddr", None)
+            if not isinstance(sockaddr, tuple) or not sockaddr:
+                raise RuntimeError("scope returned malformed pinned socket address")
+            ip_text = str(sockaddr[0]).split("%", 1)[0]
+            pinned_ips.add(ipaddress.ip_address(ip_text))
+
+        hostname = self._target_hostname(target)
+        if hostname:
+            hosts_lines = [
+                f"{ip.compressed} {hostname}" for ip in sorted(
+                    pinned_ips, key=lambda item: (item.version, int(item)),
+                )
+            ]
+        else:
+            hosts_lines = []
+        runtime_dir = os.environ.get(
+            "WHAXON_SCANNER_RUNTIME_DIR",
+            os.environ.get("WHAXON_CORE_RUNTIME_DIR", ""),
+        )
+        runtime_path = Path(runtime_dir)
+        try:
+            runtime_stat = runtime_path.stat()
+        except OSError as exc:
+            raise RuntimeError("scanner scope requires a shared protected runtime directory") from exc
+        if (
+            not runtime_path.is_dir()
+            or runtime_stat.st_uid != os.getuid()
+            or runtime_stat.st_mode & 0o027
+        ):
+            raise RuntimeError("scanner scope runtime directory has unsafe ownership or mode")
+        fd, hosts_path = tempfile.mkstemp(
+            prefix="whaxon-hosts-", text=True, dir=runtime_dir,
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as hosts_file:
+                hosts_file.write("\n".join(hosts_lines) + ("\n" if hosts_lines else ""))
+                hosts_file.flush()
+                os.fsync(hosts_file.fileno())
+            os.chmod(hosts_path, 0o400)
+        except Exception:
+            try:
+                os.unlink(hosts_path)
+            except OSError:
+                pass
+            raise
+
+        command = [
+            systemd_run, "--user", "--wait", "--collect", "--pipe",
+            "--quiet", "--unit=whaxon-scan-" + uuid.uuid4().hex + ".service",
+            "--property=IPAddressDeny=any",
+            "--property=RestrictAddressFamilies=AF_INET AF_INET6",
+            "--property=InaccessiblePaths=/run/whaxon-egress /run/whaxon-core /run/whaxon-scanner",
+            f"--property=BindReadOnlyPaths={hosts_path}:/etc/hosts",
+            "--property=BindReadOnlyPaths=/dev/null:/etc/resolv.conf",
+        ]
+        command.extend(
+            f"--property=IPAddressAllow={ip.compressed}/{32 if ip.version == 4 else 128}"
+            for ip in sorted(pinned_ips, key=lambda item: (item.version, int(item)))
+        )
+        command.extend(["--", *argv])
+        return command
+
     async def _run_process(
         self,
         tool_id: str,
@@ -791,7 +951,11 @@ class ToolRunner:
         self._bus.publish(JobStarted(job_id=job_id, tool_id=tool_id, target=target, lease_token=lease_token))
         start = time.monotonic()
 
+        sandbox_argv: Sequence[str] = ()
         try:
+            argv = self._sandbox_tool_argv(argv, target)
+            sandbox_argv = argv
+            env = self._sanitize_tool_environment(env)
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
@@ -802,6 +966,7 @@ class ToolRunner:
                 start_new_session=(os.name == "posix"),
             )
         except FileNotFoundError as e:
+            self._cleanup_sandbox_hosts(sandbox_argv)
             from .events import CoverageSkipped
             self._bus.publish(CoverageSkipped(
                 job_id=job_id, tool_id=tool_id, target=target,
@@ -809,6 +974,9 @@ class ToolRunner:
                 phase=phase,
             ))
             self._bus.publish(JobFailed(job_id=job_id, error=f"tool not found: {e}", lease_token=lease_token))
+            raise
+        except BaseException:
+            self._cleanup_sandbox_hosts(sandbox_argv)
             raise
 
         self._procs[job_id] = proc
@@ -886,6 +1054,7 @@ class ToolRunner:
             )
         except TimeoutError:
             await self._kill_process_tree(proc)
+            self._cleanup_sandbox_hosts(sandbox_argv)
             from .events import CoverageSkipped
             self._bus.publish(CoverageSkipped(
                 job_id=job_id, tool_id=tool_id, target=target,
@@ -901,6 +1070,7 @@ class ToolRunner:
             # Killing the process cannot undo requests already sent, so the
             # workflow layer still records the dispatched attempt as uncertain.
             await self._kill_process_tree(proc)
+            self._cleanup_sandbox_hosts(sandbox_argv)
             from .events import CoverageSkipped
             self._bus.publish(CoverageSkipped(
                 job_id=job_id, tool_id=tool_id, target=target,
@@ -914,7 +1084,14 @@ class ToolRunner:
             self._lines_by_job.pop(job_id, None)
             await asyncio.sleep(0)
             raise
+        except BaseException:
+            await self._kill_process_tree(proc)
+            self._cleanup_sandbox_hosts(sandbox_argv)
+            self._procs.pop(job_id, None)
+            self._lines_by_job.pop(job_id, None)
+            raise
 
+        self._cleanup_sandbox_hosts(sandbox_argv)
         self._procs.pop(job_id, None)
         self._bus.publish(JobFinished(
             job_id=job_id,
@@ -1001,3 +1178,32 @@ class ToolRunner:
             # The leader may have exited while a descendant still holds pipes
             # open. Kill the isolated process group regardless of leader status.
             await self._kill_process_tree(proc)
+
+    def terminate_job_process_tree(self, job_id: str) -> bool:
+        """Stop the tool and any descendants started in its isolated process group with SIGKILL."""
+        proc = self._procs.get(job_id)
+        if proc is None:
+            return False
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, OSError):
+                pass
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
+        return True
+
+    def terminate_plan_processes(self, job_ids: Sequence[str]) -> int:
+        """Immediately and forcibly terminate process trees for all matching jobs/attempts."""
+        killed = 0
+        for job_id in job_ids:
+            if self.terminate_job_process_tree(job_id):
+                killed += 1
+        return killed
+
+
+Runner = ToolRunner
+

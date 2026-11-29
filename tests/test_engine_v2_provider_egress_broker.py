@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request
@@ -35,6 +36,8 @@ class _StubProviderHandler(BaseHTTPRequestHandler):
 
 
 def _claims(origin: str, port: int, *, body: bytes = b'{"prompt":"authorized test"}', headers=None):
+    import time
+    now = int(time.time())
     return ProviderCapabilityClaims(
         issuer="test-broker",
         audience="provider-egress",
@@ -58,8 +61,8 @@ def _claims(origin: str, port: int, *, body: bytes = b'{"prompt":"authorized tes
         path="/v1/infer?mode=test",
         port=port,
         protocol="http",
-        issued_at=1000,
-        expires_at=1030,
+        issued_at=now,
+        expires_at=now + 30,
         nonce=create_provider_capability_nonce(),
     )
 
@@ -79,11 +82,11 @@ def test_provider_request_is_served_by_unix_socket_broker(tmp_path):
         issuer="test-broker",
         audience="provider-egress",
     )
-    token = authority.issue(claims, allow_loopback_http=True)
     broker = ProviderEgressBroker(
         str(tmp_path / "egress.sock"),
         authority=authority,
         nonce_store=SqliteCapabilityNonceStore(tmp_path / "nonces.sqlite"),
+        grant_resolver=lambda *_args: claims,
         revalidate=lambda current: current == claims,
         allow_loopback_http=True,
     )
@@ -101,10 +104,8 @@ def test_provider_request_is_served_by_unix_socket_broker(tmp_path):
             headers={"Content-type": "application/json"},
             method="POST",
         )
-        context = ProviderAuthorizationContext(
-            capability=token, socket_path=str(tmp_path / "egress.sock"), claims=claims,
-        )
-        with ProviderBrokerClient(str(tmp_path / "egress.sock")).open(
+        context = ProviderAuthorizationContext("plan", "task", "attempt")
+        with ProviderBrokerClient(str(tmp_path / "egress.sock"), expected_broker_uid=os.getuid()).open(
             req, authorization_context=context,
         ) as response:
             response_body = response.read()
@@ -133,11 +134,11 @@ def test_revoked_provider_capability_never_opens_upstream_socket(tmp_path):
         issuer="test-broker",
         audience="provider-egress",
     )
-    token = authority.issue(claims, allow_loopback_http=True)
     broker = ProviderEgressBroker(
         str(tmp_path / "revoked.sock"),
         authority=authority,
         nonce_store=SqliteCapabilityNonceStore(tmp_path / "revoked-nonces.sqlite"),
+        grant_resolver=lambda *_args: claims,
         revalidate=lambda _current: False,
         allow_loopback_http=True,
     )
@@ -150,11 +151,9 @@ def test_revoked_provider_capability_never_opens_upstream_socket(tmp_path):
                 break
             time.sleep(0.01)
         req = Request(origin + claims.path, data=body, method="POST")
-        context = ProviderAuthorizationContext(
-            capability=token, socket_path=str(tmp_path / "revoked.sock"), claims=claims,
-        )
+        context = ProviderAuthorizationContext("plan", "task", "attempt")
         with pytest.raises(Exception, match="denied"):
-            ProviderBrokerClient(str(tmp_path / "revoked.sock")).open(
+            ProviderBrokerClient(str(tmp_path / "revoked.sock"), expected_broker_uid=os.getuid()).open(
                 req, authorization_context=context,
             )
         assert _StubProviderHandler.hits == 0
@@ -193,18 +192,19 @@ def test_revocation_observed_at_connect_boundary(tmp_path, monkeypatch):
         issuer="test-broker",
         audience="provider-egress",
     )
-    token = authority.issue(claims, allow_loopback_http=True)
     checks = []
     def revalidate(_claims):
         checks.append("check")
-        # verify succeeds; the pre-socket check succeeds; the final
-        # immediately-before-connect check observes revocation.
-        return len(checks) < 3
+        # Signature verification, pre-socket, and pre-connect checks pass.
+        # The post-connect / pre-send recheck observes revocation, so no HTTP
+        # headers or prompt bytes are sent upstream.
+        return len(checks) < 4
 
     broker = ProviderEgressBroker(
         str(tmp_path / "boundary.sock"),
         authority=authority,
         nonce_store=SqliteCapabilityNonceStore(tmp_path / "boundary-nonces.sqlite"),
+        grant_resolver=lambda *_args: claims,
         revalidate=revalidate,
         allow_loopback_http=True,
     )
@@ -217,14 +217,12 @@ def test_revocation_observed_at_connect_boundary(tmp_path, monkeypatch):
                 break
             time.sleep(0.01)
         request = Request(origin + claims.path, data=body, method="POST")
-        context = ProviderAuthorizationContext(
-            capability=token, socket_path=str(tmp_path / "boundary.sock"), claims=claims,
-        )
+        context = ProviderAuthorizationContext("plan", "task", "attempt")
         with pytest.raises(Exception, match="denied"):
-            ProviderBrokerClient(str(tmp_path / "boundary.sock")).open(
+            ProviderBrokerClient(str(tmp_path / "boundary.sock"), expected_broker_uid=os.getuid()).open(
                 request, authorization_context=context,
             )
-        assert len(checks) == 3
+        assert len(checks) == 4
         assert _StubProviderHandler.hits == 0
     finally:
         broker.shutdown()
@@ -249,11 +247,11 @@ def test_unix_broker_rejects_unapproved_peer_uid(tmp_path):
         issuer="test-broker",
         audience="provider-egress",
     )
-    token = authority.issue(claims, allow_loopback_http=True)
     broker = ProviderEgressBroker(
         str(tmp_path / "peer.sock"),
         authority=authority,
         nonce_store=SqliteCapabilityNonceStore(tmp_path / "peer-nonces.sqlite"),
+        grant_resolver=lambda *_args: claims,
         revalidate=lambda _claims: True,
         allow_loopback_http=True,
         allowed_client_uids={os.getuid() + 1},
@@ -267,11 +265,9 @@ def test_unix_broker_rejects_unapproved_peer_uid(tmp_path):
                 break
             time.sleep(0.01)
         request = Request(origin + claims.path, data=body, method="POST")
-        context = ProviderAuthorizationContext(
-            capability=token, socket_path=str(tmp_path / "peer.sock"), claims=claims,
-        )
-        with pytest.raises(Exception):
-            ProviderBrokerClient(str(tmp_path / "peer.sock")).open(
+        context = ProviderAuthorizationContext("plan", "task", "attempt")
+        with pytest.raises(PermissionError):
+            ProviderBrokerClient(str(tmp_path / "peer.sock"), expected_broker_uid=os.getuid()).open(
                 request, authorization_context=context,
             )
         assert _StubProviderHandler.hits == 0
@@ -298,11 +294,11 @@ def test_broker_rejects_request_body_or_header_drift_before_upstream(tmp_path):
         issuer="test-broker",
         audience="provider-egress",
     )
-    token = authority.issue(claims, allow_loopback_http=True)
     broker = ProviderEgressBroker(
         str(tmp_path / "drift.sock"),
         authority=authority,
         nonce_store=SqliteCapabilityNonceStore(tmp_path / "drift-nonces.sqlite"),
+        grant_resolver=lambda *_args: claims,
         revalidate=lambda current: current == claims,
         allow_loopback_http=True,
     )
@@ -314,15 +310,13 @@ def test_broker_rejects_request_body_or_header_drift_before_upstream(tmp_path):
             if (tmp_path / "drift.sock").exists():
                 break
             time.sleep(0.01)
-        context = ProviderAuthorizationContext(
-            capability=token, socket_path=str(tmp_path / "drift.sock"), claims=claims,
-        )
+        context = ProviderAuthorizationContext("plan", "task", "attempt")
         for request in (
             Request(origin + claims.path, data=b"modified", headers=authorized_headers, method="POST"),
             Request(origin + claims.path, data=authorized_body, headers={"X-Other": "value"}, method="POST"),
         ):
             with pytest.raises(Exception, match="denied"):
-                ProviderBrokerClient(str(tmp_path / "drift.sock")).open(
+                ProviderBrokerClient(str(tmp_path / "drift.sock"), expected_broker_uid=os.getuid()).open(
                     request, authorization_context=context,
                 )
         assert _StubProviderHandler.hits == 0
@@ -332,3 +326,107 @@ def test_broker_rejects_request_body_or_header_drift_before_upstream(tmp_path):
         upstream.shutdown()
         upstream.server_close()
         upstream_thread.join(timeout=2)
+
+
+def test_loopback_health_probe_exemption_rejects_query_body_and_custom_headers(monkeypatch):
+    from urllib.request import Request
+
+    from whaxon.ai.providers.backends.base import BackendError, provider_urlopen
+
+    def forbidden_socket(*_args, **_kwargs):
+        raise AssertionError("non-health loopback requests must not create a socket")
+
+    monkeypatch.setattr("socket.socket", forbidden_socket)
+    invalid_requests = (
+        Request("http://127.0.0.1:11434/api/tags?exfil=1", method="GET"),
+        Request("http://127.0.0.1:11434/api/tags", data=b"prompt", method="GET"),
+        Request(
+            "http://127.0.0.1:11434/api/tags",
+            headers={"Authorization": "Bearer secret"},
+            method="GET",
+        ),
+        Request(
+            "http://127.0.0.1:11434/api/tags",
+            headers={"X-Private": "secret"},
+            method="GET",
+        ),
+    )
+    for request in invalid_requests:
+        with pytest.raises(BackendError, match=r"requires broker authorization|requires broker"):
+            provider_urlopen(request, allow_loopback_http=True)
+
+
+def test_loopback_provider_host_with_any_public_dns_answer_is_rejected(monkeypatch):
+    import socket
+
+    from whaxon.core.provider_egress_broker import (
+        ProviderEgressDenied,
+        _resolve_public,
+    )
+
+    calls = []
+
+    def mixed_answers(host, port, *, type):
+        calls.append((host, port, type))
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port)),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", mixed_answers)
+    with pytest.raises(ProviderEgressDenied, match=r"outside loopback"):
+        _resolve_public("localhost", 11434, allow_loopback=True)
+    assert calls == [("localhost", 11434, socket.SOCK_STREAM)]
+
+
+def test_ambiguous_transmission_is_never_retried(monkeypatch):
+    import socket
+    from unittest.mock import Mock
+
+    from whaxon.core.provider_egress_broker import ProviderEgressDenied, _pinned_request
+
+    claims = _claims("http://127.0.0.1:12345", 12345)
+    addresses = [(socket.AF_INET, ("127.0.0.1", 12345)),
+                 (socket.AF_INET, ("127.0.0.2", 12345))]
+    sock = Mock()
+    factory = Mock(return_value=sock)
+    conn = Mock()
+    conn.endheaders.side_effect = OSError("ambiguous partial write")
+    monkeypatch.setattr("whaxon.core.provider_egress_broker._resolve_public",
+                        lambda *args, **kwargs: addresses)
+    monkeypatch.setattr("whaxon.core.provider_egress_broker.socket.socket", factory)
+    monkeypatch.setattr("whaxon.core.provider_egress_broker.http.client.HTTPConnection",
+                        lambda *args, **kwargs: conn)
+    with pytest.raises(ProviderEgressDenied, match="retry denied"):
+        _pinned_request(claims, {}, b"payload", 1, allow_loopback_http=True,
+                        before_connect=lambda: True)
+    assert factory.call_count == 1
+    conn.endheaders.assert_called_once()
+    sock.close.assert_called_once()
+
+
+def test_revocation_before_response_delivery_denies_payload(monkeypatch):
+    import socket
+    from unittest.mock import Mock
+
+    from whaxon.core.provider_egress_broker import ProviderEgressDenied, _pinned_request
+
+    claims = _claims("http://127.0.0.1:12345", 12345)
+    sock = Mock()
+    conn = Mock()
+    response = conn.getresponse.return_value
+    response.read.return_value = b"private response"
+    response.getheaders.return_value = []
+    response.status = 200
+    checks = iter([True, True, True, False])
+    monkeypatch.setattr("whaxon.core.provider_egress_broker._resolve_public",
+                        lambda *args, **kwargs: [(socket.AF_INET, ("127.0.0.1", 12345))])
+    monkeypatch.setattr("whaxon.core.provider_egress_broker.socket.socket",
+                        lambda *args, **kwargs: sock)
+    monkeypatch.setattr("whaxon.core.provider_egress_broker.http.client.HTTPConnection",
+                        lambda *args, **kwargs: conn)
+    with pytest.raises(ProviderEgressDenied, match="before response delivery"):
+        _pinned_request(claims, {}, b"payload", 1, allow_loopback_http=True,
+                        before_connect=lambda: next(checks))
+    conn.endheaders.assert_called_once()
+    sock.close.assert_called_once()

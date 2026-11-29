@@ -18,8 +18,8 @@ import secrets
 import sqlite3
 import stat
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from typing import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -105,6 +105,7 @@ class ProviderCapabilityClaims:
     issued_at: int
     expires_at: int
     nonce: str
+    auth_epoch: int = 1
     request_budget: int = 1
     version: str = _TOKEN_VERSION
 
@@ -124,6 +125,12 @@ class ProviderCapabilityClaims:
                 raise ValueError(f"provider capability {name} must be lowercase SHA-256")
         if self.version != _TOKEN_VERSION:
             raise ValueError("unsupported provider capability version")
+        if (
+            isinstance(self.auth_epoch, bool)
+            or not isinstance(self.auth_epoch, int)
+            or self.auth_epoch < 1
+        ):
+            raise ValueError("provider capability auth_epoch must be a positive integer")
         if self.origin != _canonical_origin(
             self.origin, allow_loopback_http=allow_loopback_http,
         ):
@@ -139,6 +146,8 @@ class ProviderCapabilityClaims:
             raise ValueError("provider capability port is invalid")
         if self.protocol not in {"https", "http"}:
             raise ValueError("provider capability protocol is invalid")
+        if type(self.request_budget) is not int or self.request_budget != 1:
+            raise ValueError("provider capability request budget must be exactly one")
         parsed = urlsplit(self.origin)
         if parsed.scheme != self.protocol or (parsed.port or (
             443 if self.protocol == "https" else 80
@@ -169,7 +178,10 @@ class SqliteCapabilityNonceStore:
     def __init__(self, database_path: str | os.PathLike[str]) -> None:
         self.path = Path(database_path)
 
-    def consume(self, nonce: str, expires_at: int, *, now: int | None = None) -> bool:
+    def consume(
+        self, nonce: str, expires_at: int, *, now: int | None = None,
+        attempt_id: str | None = None, request_budget: int = 1,
+    ) -> bool:
         current = int(time.time()) if now is None else now
         if not isinstance(current, int) or current >= expires_at:
             return False
@@ -179,10 +191,27 @@ class SqliteCapabilityNonceStore:
                 "CREATE TABLE IF NOT EXISTS provider_capability_nonces "
                 "(nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)"
             )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS provider_attempt_request_uses "
+                "(attempt_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)"
+            )
+            if attempt_id is not None and (
+                not isinstance(attempt_id, str) or not attempt_id or request_budget != 1
+            ):
+                return False
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 "DELETE FROM provider_capability_nonces WHERE expires_at<=?", (current,),
             )
+            # Attempt-use rows outlive short-lived capabilities. Expiring a
+            # token must not reset the aggregate one-request budget while its
+            # workflow attempt remains active.
+
+            if attempt_id is not None:
+                connection.execute(
+                    "INSERT INTO provider_attempt_request_uses(attempt_id,expires_at) VALUES (?,?)",
+                    (attempt_id, expires_at),
+                )
             connection.execute(
                 "INSERT INTO provider_capability_nonces(nonce,expires_at) VALUES (?,?)",
                 (nonce, expires_at),
@@ -279,7 +308,10 @@ class ProviderCapabilityAuthority:
             raise ValueError("provider capability does not match complete expected binding")
         if not callable(revalidate) or revalidate(claims) is not True:
             raise PermissionError("provider capability authorization is no longer valid")
-        if not nonce_store.consume(claims.nonce, claims.expires_at, now=current):
+        if not nonce_store.consume(
+            claims.nonce, claims.expires_at, now=current,
+            attempt_id=claims.attempt_id, request_budget=claims.request_budget,
+        ):
             raise PermissionError("provider capability nonce was already used")
         return claims
 
@@ -293,22 +325,22 @@ def create_provider_capability_nonce() -> str:
 ProviderAuthorizationClaims = ProviderCapabilityClaims
 
 
+PROVIDER_BROKER_SOCKET = "/run/whaxon-egress/provider.sock"
+
+
 @dataclass(frozen=True)
 class ProviderAuthorizationContext:
-    """Runtime-only broker capability; never serialize into workflow task data."""
+    """Runtime-only identifiers; broker derives authorization from its trusted Core IPC."""
 
-    capability: str
-    socket_path: str
-    claims: ProviderCapabilityClaims
+    plan_id: str
+    task_id: str
+    attempt_id: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.capability, str) or not self.capability:
-            raise ValueError("provider capability is required")
-        if not isinstance(self.socket_path, str) or not self.socket_path.startswith("/"):
-            raise ValueError("provider broker must use an absolute Unix socket path")
-        if not isinstance(self.claims, ProviderCapabilityClaims):
-            raise ValueError("complete typed provider capability claims are required")
-
+        for name in ("plan_id", "task_id", "attempt_id"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value or value != value.strip():
+                raise ValueError(f"provider runtime {name} is invalid")
 
 
 def provider_request_fingerprint(url: str, method: str, headers: dict[str, str], body: bytes) -> str:

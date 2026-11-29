@@ -28,7 +28,9 @@ jobs:
           set -euo pipefail
           python -m pip install build
           python -m build --wheel
-          sudo useradd --system --home /opt/whaxon --shell /usr/sbin/nologin whaxon
+          sudo useradd --system --user-group --home /opt/whaxon --shell /usr/sbin/nologin whaxon
+          sudo install -D -m 0644 whaxon-provider-egress.conf /usr/lib/sysusers.d/whaxon-provider-egress.conf
+          sudo systemd-sysusers
           sudo mkdir -p /opt/whaxon /var/lib/whaxon/data
           sudo chown -R whaxon:whaxon /opt/whaxon /var/lib/whaxon
           sudo python3 -m venv /opt/whaxon/.venv
@@ -73,13 +75,13 @@ jobs:
           sudo systemctl is-active --quiet whaxon.service
           sudo systemctl is-active --quiet whaxon-workflow-worker.service
           sudo -u whaxon env WHAXON_DATA=/var/lib/whaxon/data \
-            /opt/whaxon/.venv/bin/whaxon workflow mission create \
+            /opt/whaxon/.venv/bin/whaxon workflow --data-dir /var/lib/whaxon/data mission create \
               --id systemd-e5-durable --objective "inert systemd persistence" > e5-systemd-created.json
           sudo systemctl restart whaxon-workflow-worker.service whaxon.service
           sudo systemctl is-active --quiet whaxon.service
           sudo systemctl is-active --quiet whaxon-workflow-worker.service
           sudo -u whaxon env WHAXON_DATA=/var/lib/whaxon/data \
-            /opt/whaxon/.venv/bin/whaxon workflow mission list > e5-systemd-restored.json
+            /opt/whaxon/.venv/bin/whaxon workflow --data-dir /var/lib/whaxon/data mission list > e5-systemd-restored.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -206,7 +208,7 @@ jobs:
           print("Web Core-ready (not a worker-liveness guarantee)")
           PY
           docker compose -f docker-compose.e5.yml exec -T workflow-worker \
-            whaxon workflow plan queue-summary > e5-queue-before.json
+            whaxon workflow --data-dir /data plan queue-summary > e5-queue-before.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -218,9 +220,9 @@ jobs:
           # must be visible from the independent web container after restart,
           # proving both services use the same durable state volume.
           docker compose -f docker-compose.e5.yml exec -T workflow-worker \
-            whaxon workflow mission create --id e5-ci-shared-state --objective "inert persistence check" > e5-mission-created.json
+            whaxon workflow --data-dir /data mission create --id e5-ci-shared-state --objective "inert persistence check" > e5-mission-created.json
           docker compose -f docker-compose.e5.yml exec -T web \
-            whaxon workflow mission list > e5-missions-before.json
+            whaxon workflow --data-dir /data mission list > e5-missions-before.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -300,7 +302,7 @@ jobs:
           PY
           docker compose -f docker-compose.e5.yml restart workflow-worker
           docker compose -f docker-compose.e5.yml exec -T web \
-            whaxon workflow mission list > e5-missions-after.json
+            whaxon workflow --data-dir /data mission list > e5-missions-after.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -308,7 +310,7 @@ jobs:
           assert any(row["id"] == "e5-ci-shared-state" for row in missions)
           PY
           docker compose -f docker-compose.e5.yml exec -T workflow-worker \
-            whaxon workflow plan queue-summary > e5-queue-after.json
+            whaxon workflow --data-dir /data plan queue-summary > e5-queue-after.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -807,15 +809,16 @@ jobs:
         run: |
           set -eu
           whaxon setup --profile core --json > setup-plan.json
+          cat setup-plan.json
           python - <<'PY'
           import json
           from pathlib import Path
           plan = json.loads(Path("setup-plan.json").read_text(encoding="utf-8"))
-          assert plan["profile"] == "core"
-          assert plan["execution"]["commands_executed"] is False
-          assert plan["execution"]["network_accessed"] is False
-          assert plan["execution"]["privilege_escalation_attempted"] is False
-          assert plan["dependency_plan"]["plan_id"].startswith("plan-")
+          assert plan["profile"] == "core", plan
+          assert plan["execution"]["commands_executed"] is False, plan
+          assert plan["execution"]["network_accessed"] is False, plan
+          assert plan["execution"]["privilege_escalation_attempted"] is False, plan
+          assert plan["dependency_plan"]["plan_id"].startswith("plan-"), plan
           PY
           whaxon setup --create-venv --venv-path .ci-setup-venv
           python - <<'PY'
@@ -1182,7 +1185,9 @@ jobs:
           PYTHON_BIN="$(command -v python)"
           # Run every scanner in a fresh network namespace containing only lo.
           # The fixture and all provider child processes share this namespace.
-          sudo env "PATH=$PATH" WHAXON_EGRESS_ISOLATED=1 unshare --net -- /bin/bash -ceu '
+          sudo install -d -m 0700 -o root -g root /run/whaxon-ci-runtime
+          sudo env "PATH=$PATH" WHAXON_CORE_RUNTIME_DIR=/run/whaxon-ci-runtime \
+            WHAXON_EGRESS_ISOLATED=1 unshare --net -- /bin/bash -ceu '
             ip link set lo up
             exec "$1" tests/smoke_external_tools.py
           ' _ "$PYTHON_BIN"
@@ -1476,3 +1481,78 @@ jobs:
         run: |
           docker compose -f docker-compose.g01-lab.yml down -v --remove-orphans || true
           sudo rm -rf artifacts/g01
+
+  engine-v2-worker-egress-service-context:
+    name: Engine V2 worker and pinned scanner systemd boundary (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build and install packaged WHAXON runtime for worker probe
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade build
+          python -m build --wheel
+          sudo python3 -m venv /opt/whaxon-egress-probe
+          sudo /opt/whaxon-egress-probe/bin/pip install dist/*.whl
+      - name: Provision user manager and local Unix DNS resolver
+        run: |
+          set -euo pipefail
+          uid=0
+          trap 'rc=$?; echo "egress probe provisioning failed at: ${BASH_COMMAND}"; sudo systemctl --no-pager status systemd-resolved "user-runtime-dir@${uid}.service" "user@${uid}.service" || true; sudo journalctl -u systemd-resolved -u "user-runtime-dir@${uid}.service" -u "user@${uid}.service" --no-pager -n 80 || true; exit "$rc"' ERR
+          sudo apt-get update
+          sudo apt-get install -y libnss-resolve dbus-user-session python3-venv
+          sudo useradd --system --create-home --home-dir /var/lib/whaxon-user --shell /usr/sbin/nologin whaxon
+          uid="$(id -u whaxon)"
+          sudo systemctl start systemd-resolved
+          # Use the AF_UNIX systemd-resolved NSS module so the constrained
+          # worker can resolve names without opening IP sockets.
+          sudo sed -i -E 's/^hosts:.*/hosts: files resolve dns/' /etc/nsswitch.conf
+          test -S /run/systemd/resolve/io.systemd.Resolve
+          getent ahosts example.com
+          sudo install -D -m 0644 scripts/ci/worker_scope_egress_probe.py /usr/local/libexec/whaxon-worker-egress-probe.py
+          sudo install -d -o whaxon -g whaxon -m 0750 /run/whaxon-core /run/whaxon-scanner
+          # Keep pam_systemd's canonical XDG_RUNTIME_DIR for the user manager.
+          # Only this dedicated account receives the custom bus socket configuration.
+          home="$(getent passwd whaxon | cut -d: -f6)"
+          sudo install -d -o whaxon -g whaxon -m 0700 "$home/.config" "$home/.config/systemd" "$home/.config/systemd/user"
+          for unit in dbus.socket dbus-broker.socket; do
+            sudo install -D -o whaxon -g whaxon -m 0644 /dev/stdin \
+              "$home/.config/systemd/user/${unit}.d/whaxon-ci-runtime.conf" <<EOF
+          [Socket]
+          ListenStream=
+          ListenStream=/run/whaxon-core/bus
+          SocketMode=0660
+          # The distribution hook targets the canonical bus, which is deliberately absent.
+          ExecStartPost=
+          EOF
+            sudo chown whaxon:whaxon "$home/.config/systemd/user/${unit}.d"
+          done
+          sudo install -D -m 0644 /dev/stdin \
+            "/etc/systemd/system/user@${uid}.service.d/whaxon-ci-runtime.conf" <<EOF
+          [Service]
+          Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus
+          EOF
+          sudo systemctl daemon-reload
+          sudo loginctl enable-linger whaxon
+          sudo systemctl start "user@$uid.service"
+          sudo -u whaxon env XDG_RUNTIME_DIR="/run/user/$uid" \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus \
+            systemctl --user --no-pager status dbus.socket || true
+          sudo find /run/whaxon-core "/run/user/$uid" -maxdepth 2 -type s -ls 2>&1 || true
+          for attempt in $(seq 1 40); do
+            if sudo test -S /run/whaxon-core/bus; then
+              break
+            fi
+            sleep 0.25
+          done
+          sudo test -S /run/whaxon-core/bus
+          # Verify the dedicated endpoint is usable, not merely present.
+          sudo systemctl --machine=whaxon@.host --user set-environment DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus || true
+          sudo systemctl --machine=whaxon@.host --user is-active dbus.socket || true
+          sudo test ! -S "/run/user/$uid/bus"
+      - name: Prove worker service resolution and per-task egress isolation
+        run: sudo /opt/whaxon-egress-probe/bin/python /usr/local/libexec/whaxon-worker-egress-probe.py

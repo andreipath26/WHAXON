@@ -855,12 +855,50 @@ def main(args: list[str] | None = None) -> int:
         if options.command == "plan" and options.plan_command == "serve-requests":
             import signal
 
+            from whaxon.core.provider_authorization_ipc import (
+                BROKER_UID_FILE,
+                CoreAuthorizationIPCServer,
+                _read_uid,
+            )
+
             stop = threading.Event()
             previous = {}
+            ipc_server = None
+            ipc_thread = None
+
             def _stop(_signum, _frame):
                 stop.set()
 
             try:
+                try:
+                    broker_uid = _read_uid(BROKER_UID_FILE)
+                    ipc_server = CoreAuthorizationIPCServer(
+                        core, allowed_client_uids={broker_uid},
+                    )
+                    ipc_thread = threading.Thread(
+                        target=ipc_server.serve_forever, daemon=True,
+                    )
+                    ipc_thread.start()
+                    for _ in range(100):
+                        if Path(ipc_server.socket_path).exists():
+                            break
+                        if not ipc_thread.is_alive():
+                            raise RuntimeError("Core authorization IPC server failed to start")
+                        threading.Event().wait(0.01)
+                    if not Path(ipc_server.socket_path).exists():
+                        raise RuntimeError("Core authorization IPC socket did not appear")
+                except (OSError, RuntimeError, ValueError):
+                    # Worker remains available for non-provider work. A missing
+                    # trusted broker identity or IPC socket denies provider egress.
+                    if ipc_server is not None:
+                        try:
+                            ipc_server.shutdown()
+                        except Exception:
+                            pass
+                    if ipc_thread is not None:
+                        ipc_thread.join(timeout=2)
+                    ipc_server = None
+                    ipc_thread = None
                 for sig in (signal.SIGINT, signal.SIGTERM):
                     previous[sig] = signal.getsignal(sig)
                     signal.signal(sig, _stop)
@@ -873,6 +911,10 @@ def main(args: list[str] | None = None) -> int:
                                  sort_keys=True))
                 return 0
             finally:
+                if ipc_server is not None:
+                    ipc_server.shutdown()
+                if ipc_thread is not None:
+                    ipc_thread.join(timeout=2)
                 for sig, old in previous.items():
                     signal.signal(sig, old)
         if options.command == "plan" and options.plan_command == "drain-requests":

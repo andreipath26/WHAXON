@@ -27,7 +27,7 @@ WORKDIR /app
 COPY pyproject.toml README.md LICENSE NOTICE ./
 COPY src/ ./src/
 # Required by pyproject.toml wheel force-include entries.
-COPY whaxon.service whaxon-workflow-worker.service ./
+COPY whaxon.service whaxon-workflow-worker.service whaxon-provider-egress.service whaxon-provider-egress.conf ./
 
 # Install into the venv (no --break-system-packages needed)
 RUN pip install ".[web]"

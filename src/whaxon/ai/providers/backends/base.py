@@ -68,28 +68,17 @@ def provider_urlopen(
     parsed = urlsplit(request.full_url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
     validate_provider_endpoint(origin, allow_loopback_http=allow_loopback_http)
-    if parsed.scheme == "https":
-        # External provider sockets belong to the authorization-aware broker.
-        # Missing context fails before opening either local or external sockets.
-        from whaxon.core.provider_authorization import ProviderAuthorizationContext
-        if not isinstance(authorization_context, ProviderAuthorizationContext):
-            raise BackendError("external provider request requires broker authorization")
-        from whaxon.core.provider_egress_broker import ProviderBrokerClient
-        return ProviderBrokerClient(authorization_context.socket_path, timeout=timeout).open(
-            request, authorization_context=authorization_context,
-        )
-
-    # Explicit loopback-only HTTP (Ollama) remains direct. The endpoint validator
-    # rejects non-loopback hosts before this point; systemd units must still
-    # constrain this path at the OS boundary.
-    from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
-
-    class _NoRedirect(HTTPRedirectHandler):
-        def redirect_request(self, request, fp, code, msg, headers, newurl):
-            return None
-
-    opener = build_opener(ProxyHandler({}), _NoRedirect())
-    return opener.open(request, timeout=timeout)
+    from whaxon.core.provider_authorization import ProviderAuthorizationContext
+    if parsed.scheme not in {"http", "https"}:
+        raise BackendError("provider request protocol is unsupported")
+    if not isinstance(authorization_context, ProviderAuthorizationContext):
+        raise BackendError("provider request requires broker authorization")
+    # Even the bodyless local health check is brokered: a URL that is
+    # syntactically loopback can still name a sensitive local service.
+    from whaxon.core.provider_egress_broker import ProviderBrokerClient
+    return ProviderBrokerClient(timeout=timeout).open(
+        request, authorization_context=authorization_context,
+    )
 
 
 class LLMBackend(ABC):

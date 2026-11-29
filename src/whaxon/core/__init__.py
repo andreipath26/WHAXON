@@ -234,10 +234,24 @@ class Core:
         revoked = self.store.revoke_workflow_approval(
             plan_id, approval_id, actor=actor,
         )
-        if revoked and self.store.workflow_execution_stop_reason(plan_id) == "approval_revoked":
-            # Reuse the bounded source-linked cancellation walk so descendants
-            # also receive the durable stop barrier after active consent is pulled.
-            self.cancel_workflow_plan(plan_id)
+        if revoked:
+            from .provider_egress_broker import ProviderEgressBroker
+            ProviderEgressBroker.terminate_all_connections(plan_id)
+            if hasattr(self, "_provider_egress_broker") and self._provider_egress_broker:
+                try:
+                    self._provider_egress_broker.terminate_connections(plan_id)
+                except Exception:
+                    pass
+            active_ids = self.store.get_active_attempt_ids_for_plan(plan_id)
+            if hasattr(self, "runner") and self.runner:
+                try:
+                    self.runner.terminate_plan_processes(active_ids)
+                except Exception:
+                    pass
+            if self.store.workflow_execution_stop_reason(plan_id) == "approval_revoked":
+                # Reuse the bounded source-linked cancellation walk so descendants
+                # also receive the durable stop barrier after active consent is pulled.
+                self.cancel_workflow_plan(plan_id)
         return revoked
 
     def workflow_approvals(self, plan_id: str):
@@ -1681,7 +1695,45 @@ class Core:
         except (ValueError, TypeError, RuntimeError, KeyError):
             return False
 
-    def provider_authorization_context(self, task, request, broker):
+    def provider_authorization_context(self, task):
+        """Create a runtime-only broker reference after the durable dispatch gate."""
+        from .provider_authorization import ProviderAuthorizationContext
+        from .workflow import WorkflowPlan, WorkflowTask
+
+        if not isinstance(task, WorkflowTask):
+            raise PermissionError("workflow task is required")
+        plan_id = getattr(task, "_plan_id", None)
+        attempt_id = getattr(task, "_attempt_id", None)
+        if not isinstance(plan_id, str) or not isinstance(attempt_id, str):
+            raise PermissionError("scheduler-owned plan and attempt context is required")
+        row = self.store.get_workflow_plan(plan_id)
+        if row is None or row.get("status") == "cancel_requested":
+            raise PermissionError("workflow plan is unavailable or stopped")
+        plan = WorkflowPlan.from_dict(row["plan"])
+        if plan.digest != row.get("digest") or not any(
+            candidate == task for candidate in plan.tasks
+        ):
+            raise PermissionError("workflow task does not match persisted plan")
+        if (
+            not self.store.workflow_attempt_owned(attempt_id)
+            or self.store.get_workflow_attempt_status(attempt_id) != "running"
+        ):
+            raise PermissionError("workflow attempt is not active")
+        attempts = self.store.list_workflow_attempts(plan_id, limit=1000)
+        if not any(
+            row.get("id") == attempt_id and row.get("task_key") == task.id
+            for row in attempts
+        ):
+            raise PermissionError("workflow attempt does not belong to this task")
+        if not any(
+            event.get("event_type") == "dispatch_started"
+            and event.get("attempt_id") == attempt_id
+            for event in self.store.list_workflow_events(plan_id, limit=1000)
+        ):
+            raise PermissionError("durable dispatch has not started")
+        return ProviderAuthorizationContext(plan_id, task.id, attempt_id)
+
+    def derive_provider_capability_claims(self, task, request, issuer, audience):
         """Mint a runtime-only provider context from persisted active approval.
 
         This path accepts a request object, but derives every authorization
@@ -1693,20 +1745,16 @@ class Core:
         import json
         import time
         from urllib.parse import urlsplit
+
         from .provider_authorization import (
-            ProviderCapabilityClaims, create_provider_capability_nonce,
+            ProviderCapabilityClaims,
+            create_provider_capability_nonce,
             provider_request_fingerprint,
         )
-        from .provider_egress_broker import ProviderEgressBroker
         from .workflow import WorkflowPlan, WorkflowTask
 
-        if not isinstance(task, WorkflowTask) or not isinstance(broker, ProviderEgressBroker):
-            raise PermissionError("trusted workflow task and broker are required")
-        if (
-            getattr(broker.revalidate, "__self__", None) is not self
-            or getattr(broker.revalidate, "__name__", "") != "revalidate_provider_capability"
-        ):
-            raise PermissionError("broker must use the Core persisted-state revalidator")
+        if not isinstance(task, WorkflowTask):
+            raise PermissionError("trusted persisted workflow task is required")
         plan_id = getattr(task, "_plan_id", None)
         attempt_id = getattr(task, "_attempt_id", None)
         if not isinstance(plan_id, str) or not isinstance(attempt_id, str):
@@ -1721,6 +1769,8 @@ class Core:
         if len(matches) != 1:
             raise PermissionError("provider task is not the exact persisted task")
         self.store.verify_workflow_plan_integrity(plan_id)
+        if not self.authorize_workflow_task_for_plan(plan_id, task):
+            raise PermissionError("full workflow authorization gate denied provider grant")
         self.scope.load()
         scope = self.scope.summary()
         scope_payload = {
@@ -1743,11 +1793,16 @@ class Core:
             self.store.get_workflow_attempt_status(attempt_id) != "running"
         ):
             raise PermissionError("provider workflow attempt is not active")
+        attempts = self.store.list_workflow_attempts(plan_id, limit=1000)
+        if not any(
+            item.get("id") == attempt_id and item.get("task_key") == task.id
+            for item in attempts
+        ):
+            raise PermissionError("provider attempt does not belong to this task")
         events = self.store.list_workflow_events(plan_id, limit=1000)
         if not any(
             event.get("event_type") == "dispatch_started"
             and event.get("attempt_id") == attempt_id
-            and event.get("task_ref") == task.id
             for event in events
         ):
             raise PermissionError("provider dispatch has not crossed the durable gate")
@@ -1796,9 +1851,13 @@ class Core:
         expires = min(now + 30, int(float(approval["expires_at"])))
         if expires <= now:
             raise PermissionError("provider approval expired")
+        epoch_info = self.store.get_workflow_auth_epoch(plan_id)
+        if epoch_info.get("revocation_in_flight"):
+            raise PermissionError("provider approval revocation is in flight")
+        auth_epoch = epoch_info.get("auth_epoch", 1)
         claims = ProviderCapabilityClaims(
-            issuer=broker.authority.issuer,
-            audience=broker.authority.audience,
+            issuer=issuer,
+            audience=audience,
             plan_id=plan_id,
             plan_digest=plan.digest,
             task_id=task.id,
@@ -1819,8 +1878,9 @@ class Core:
             issued_at=now,
             expires_at=expires,
             nonce=create_provider_capability_nonce(),
+            auth_epoch=auth_epoch,
         )
-        return broker.issue_context(claims)
+        return claims
 
     def revalidate_provider_capability(self, claims) -> bool:
         """Revalidate broker claims against persisted V2 state at request time.
@@ -1834,8 +1894,9 @@ class Core:
         import json
         import time
         from urllib.parse import urlsplit
+
         from .provider_authorization import ProviderCapabilityClaims
-        from .workflow import WorkflowPlan, WorkflowTask
+        from .workflow import WorkflowPlan
 
         try:
             if not isinstance(claims, ProviderCapabilityClaims):
@@ -1885,6 +1946,10 @@ class Core:
                 or getattr(manifest, "fingerprint", None) != claims.manifest_fingerprint
             ):
                 return False
+            # The broker may be a separate process from the worker that
+            # originally loaded scope. Reload the persisted file at every
+            # socket-boundary revalidation so revocation/scope edits are visible.
+            self.scope.load()
             scope = self.scope.summary()
             scope_payload = {
                 "enabled": scope["enabled"],
@@ -1921,7 +1986,6 @@ class Core:
                 event for event in events
                 if event.get("event_type") == "dispatch_started"
                 and event.get("attempt_id") == claims.attempt_id
-                and event.get("task_ref") == claims.task_id
             ]
             if len(dispatches) != 1:
                 return False
@@ -1933,6 +1997,10 @@ class Core:
                 and float(item.get("expires_at", 0)) > time.time()
             ]
             if len(approvals) != 1:
+                return False
+            if not self.store.verify_workflow_auth_epoch(
+                claims.plan_id, getattr(claims, "auth_epoch", None)
+            ):
                 return False
             return self.store.has_valid_workflow_approval(
                 claims.plan_id, claims.task_id,
@@ -1959,9 +2027,22 @@ class Core:
             def authorize(task):
                 return self.authorize_workflow_task_for_plan(plan_id, task)
 
+        if dispatch is None:
+            import inspect
+
+            async def dispatch_with_runtime_provider_context(task):
+                # The scheduler invokes dispatch only after the atomic durable
+                # dispatch marker. Bind the runtime identity for trusted
+                # in-plan provider transports; it is never serialized or passed
+                # to child scanner processes.
+                context = self.provider_authorization_context(task)
+                object.__setattr__(task, "_provider_authorization_context", context)
+                result = self.providers.dispatch(task)
+                return await result if inspect.isawaitable(result) else result
+
+            dispatch = dispatch_with_runtime_provider_context
         return WorkflowScheduler(
-            self.store, authorize=authorize,
-            dispatch=dispatch if dispatch is not None else self.providers.dispatch,
+            self.store, authorize=authorize, dispatch=dispatch,
             worker_id=worker_id,
         )
 

@@ -107,7 +107,11 @@ class LLMProvider(Provider):
 
     def plan_step(self, goal, history, catalog, scope_summary, step,
                   max_steps, phase="recon", prior_runs=None,
-                  authorization_context=None):
+                  authorization_context=None, workflow_task=None):
+        if authorization_context is None and workflow_task is not None:
+            authorization_context = getattr(
+                workflow_task, "_provider_authorization_context", None,
+            )
         user = json.dumps({
             "GOAL": goal,
             "CATALOG": _slim_catalog(catalog),

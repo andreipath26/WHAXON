@@ -13,22 +13,31 @@ def _safe_environment() -> dict[str, str]:
         "HOME", "PATH", "LANG", "LC_ALL", "TERM", "DISPLAY", "WAYLAND_DISPLAY",
         "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
     }
+    if os.name == "nt":
+        allowed.update({
+            "APPDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA",
+            "PATHEXT", "PROGRAMDATA", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE",
+            "WINDIR",
+        })
     return {key: value for key, value in os.environ.items() if key in allowed}
 
 
-def run_hardened_entrypoint(module: str, *, app_name: str, argv=None) -> int:
-    """Run a supported standalone UI inside a deny-all-IP transient systemd scope.
+def _has_user_manager() -> bool:
+    """Whether this process can reach a user manager for an OS egress unit."""
+    address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if address.startswith("unix:path="):
+        return os.path.exists(address[len("unix:path="):])
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    return bool(runtime and os.path.exists(os.path.join(runtime, "bus")))
 
-    Failure to find or apply the OS network policy stops startup. The child
-    imports the actual UI entrypoint directly, so an environment marker cannot
-    be spoofed to skip the wrapper.
+
+def run_hardened_entrypoint(module: str, *, app_name: str, argv=None) -> int:
+    """Launch a standalone UI under systemd IP denial when its user manager exists.
+
+    Local/read-only UI commands remain available without systemd. In that case,
+    provider requests still require the dedicated authorization-aware broker and
+    scanner process creation still requires its per-task systemd IP allowlist.
     """
-    systemd_run = shutil.which("systemd-run")
-    if not systemd_run:
-        raise RuntimeError(
-            "standalone WHAXON entrypoints require systemd-run IP filtering; "
-            "start the hardened systemd service instead"
-        )
     arguments = list(sys.argv[1:] if argv is None else argv)
     code = (
         "import sys; "
@@ -36,12 +45,15 @@ def run_hardened_entrypoint(module: str, *, app_name: str, argv=None) -> int:
         f"from {module} import main; "
         "main()"
     )
-    command = [
-        systemd_run, "--user", "--scope", "--wait", "--collect", "--pipe",
-        "--quiet", "--property=IPAddressDeny=any",
-        "--property=IPAddressAllow=localhost", "--",
-        sys.executable, "-c", code,
-    ]
+    systemd_run = shutil.which("systemd-run")
+    if systemd_run and _has_user_manager():
+        command = [
+            systemd_run, "--user", "--scope", "--collect",
+            "--quiet", "--property=IPAddressDeny=any",
+            "--", sys.executable, "-c", code,
+        ]
+    else:
+        command = [sys.executable, "-c", code]
     result = subprocess.run(command, env=_safe_environment(), check=False)
     return int(result.returncode)
 

@@ -53,6 +53,8 @@ services:
     command:
       - whaxon
       - workflow
+      - --data-dir
+      - /data
       - plan
       - serve-requests
       - --poll-interval

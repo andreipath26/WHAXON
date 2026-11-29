@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import os
-import stat
 from dataclasses import replace
 
 import pytest
@@ -44,3 +42,41 @@ def _claims(*, nonce=None, issued_at=1000, expires_at=1010):
 def _expected(claims):
     return claims
 
+
+
+def test_new_nonce_does_not_reset_one_request_per_attempt_budget(tmp_path):
+    from whaxon.core.provider_authorization import ProviderCapabilityClaims
+
+    authority = ProviderCapabilityAuthority(
+        b"test-broker-key-material-at-least-32-bytes",
+        issuer="whaxon-egress-broker",
+        audience="whaxon-provider-proxy",
+    )
+    store = SqliteCapabilityNonceStore(tmp_path / "uses.sqlite")
+    first = _claims()
+    first_token = authority.issue(first)
+    authority.verify(
+        first_token, expected=first, nonce_store=store,
+        revalidate=lambda _claims: True, now=1001,
+    )
+
+    second = replace(first, nonce=create_provider_capability_nonce())
+    assert isinstance(second, ProviderCapabilityClaims)
+    second_token = authority.issue(second)
+    with pytest.raises(PermissionError, match="already used"):
+        authority.verify(
+            second_token, expected=second, nonce_store=store,
+            revalidate=lambda _claims: True, now=1001,
+        )
+
+    # The first token expires at 1010, but the same attempt is still active.
+    # A newly signed token and nonce must not restore the attempt budget.
+    retry_after_expiry = replace(
+        first, nonce=create_provider_capability_nonce(), issued_at=1020, expires_at=1030,
+    )
+    retry_token = authority.issue(retry_after_expiry)
+    with pytest.raises(PermissionError, match="already used"):
+        authority.verify(
+            retry_token, expected=retry_after_expiry, nonce_store=store,
+            revalidate=lambda _claims: True, now=1021,
+        )

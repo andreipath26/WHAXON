@@ -119,6 +119,13 @@ CREATE TABLE IF NOT EXISTS workflow_approvals (
     revoked_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_workflow_approvals_plan ON workflow_approvals(plan_id, task_key);
+CREATE TABLE IF NOT EXISTS workflow_auth_epochs (
+    plan_id TEXT PRIMARY KEY,
+    auth_epoch INTEGER NOT NULL DEFAULT 1,
+    revocation_in_flight INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_auth_epochs_plan ON workflow_auth_epochs(plan_id);
 CREATE TABLE IF NOT EXISTS workflow_rate_limits (
     plan_id TEXT PRIMARY KEY,
     min_spacing_s REAL NOT NULL,
@@ -428,6 +435,11 @@ class JobStore:
                 pass
             c.execute("UPDATE workflow_tasks SET task_key=id WHERE task_key IS NULL")
             c.execute("CREATE TABLE IF NOT EXISTS approvals (run_id TEXT, seq INTEGER, user TEXT, answer TEXT, note TEXT, at REAL, PRIMARY KEY (run_id, seq))")
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS workflow_auth_epochs ("
+                "plan_id TEXT PRIMARY KEY, auth_epoch INTEGER NOT NULL DEFAULT 1, "
+                "revocation_in_flight INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL)"
+            )
         finally: c.close()
     def _conn(self):
         c = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
@@ -1521,7 +1533,19 @@ class JobStore:
         with self._lock:
             c = self._conn()
             try:
-                c.execute("BEGIN IMMEDIATE")
+                c.execute("BEGIN EXCLUSIVE")
+                epoch_row = c.execute(
+                    "SELECT auth_epoch, revocation_in_flight FROM workflow_auth_epochs WHERE plan_id=?",
+                    (plan_id,),
+                ).fetchone()
+                if epoch_row is not None and epoch_row["revocation_in_flight"] != 0:
+                    raise ValueError("approval revocation in flight")
+                if epoch_row is None:
+                    c.execute(
+                        "INSERT INTO workflow_auth_epochs (plan_id, auth_epoch, revocation_in_flight, updated_at) "
+                        "VALUES (?, 1, 0, ?)",
+                        (plan_id, now),
+                    )
                 row = c.execute(
                     "SELECT p.plan_json, p.digest, p.status FROM workflow_plans p "
                     "WHERE p.id=?", (plan_id,),
@@ -1581,6 +1605,82 @@ class JobStore:
             finally:
                 c.close()
 
+    def get_workflow_auth_epoch(self, plan_id: str) -> dict:
+        """Return the current auth epoch metadata for a workflow plan."""
+        with self._lock:
+            c = self._conn()
+            try:
+                c.execute("BEGIN EXCLUSIVE")
+                row = c.execute(
+                    "SELECT auth_epoch, revocation_in_flight, updated_at "
+                    "FROM workflow_auth_epochs WHERE plan_id=?",
+                    (plan_id,),
+                ).fetchone()
+                if row is None:
+                    now = time.time()
+                    c.execute(
+                        "INSERT INTO workflow_auth_epochs (plan_id, auth_epoch, revocation_in_flight, updated_at) "
+                        "VALUES (?, 1, 0, ?)",
+                        (plan_id, now),
+                    )
+                    c.execute("COMMIT")
+                    return {"auth_epoch": 1, "revocation_in_flight": 0, "updated_at": now}
+                c.execute("COMMIT")
+                return {
+                    "auth_epoch": row["auth_epoch"],
+                    "revocation_in_flight": row["revocation_in_flight"],
+                    "updated_at": row["updated_at"],
+                }
+            except Exception:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                raise
+            finally:
+                c.close()
+
+    def verify_workflow_auth_epoch(self, plan_id: str, expected_epoch: int | None = None) -> bool:
+        """Verify under exclusive transaction that no revocation is in flight and epoch matches.
+
+        Fails closed (returns False) if plan is unknown, cancelled, revocation is in flight,
+        or epoch mismatched.
+        """
+        if not isinstance(plan_id, str) or not plan_id:
+            return False
+        with self._lock:
+            c = self._conn()
+            try:
+                c.execute("BEGIN EXCLUSIVE")
+                plan = c.execute("SELECT status FROM workflow_plans WHERE id=?", (plan_id,)).fetchone()
+                if plan is None or plan["status"] == "cancel_requested":
+                    c.execute("COMMIT")
+                    return False
+
+                row = c.execute(
+                    "SELECT auth_epoch, revocation_in_flight FROM workflow_auth_epochs WHERE plan_id=?",
+                    (plan_id,),
+                ).fetchone()
+                if row is None:
+                    current_epoch = 1
+                    revocation_in_flight = 0
+                else:
+                    current_epoch = row["auth_epoch"]
+                    revocation_in_flight = row["revocation_in_flight"]
+
+                if revocation_in_flight != 0:
+                    c.execute("COMMIT")
+                    return False
+                if expected_epoch is not None and expected_epoch != current_epoch:
+                    c.execute("COMMIT")
+                    return False
+                c.execute("COMMIT")
+                return True
+            except Exception:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                return False
+            finally:
+                c.close()
+
     def revoke_workflow_approval(self, plan_id, approval_id, *, actor):
         """Durably revoke a consent record; revocation is non-reversible."""
         if not isinstance(actor, str) or not actor.strip():
@@ -1588,14 +1688,26 @@ class JobStore:
         with self._lock:
             c = self._conn()
             try:
-                c.execute("BEGIN IMMEDIATE")
+                c.execute("BEGIN EXCLUSIVE")
+                now = time.time()
+                c.execute(
+                    "INSERT INTO workflow_auth_epochs (plan_id, auth_epoch, revocation_in_flight, updated_at) "
+                    "VALUES (?, 1, 1, ?) ON CONFLICT(plan_id) DO UPDATE SET "
+                    "revocation_in_flight=1, updated_at=excluded.updated_at",
+                    (plan_id, now),
+                )
                 approval = c.execute(
                     "SELECT task_key FROM workflow_approvals WHERE plan_id=? AND approval_id=?",
                     (plan_id, approval_id),
                 ).fetchone()
                 if approval is None:
+                    c.execute(
+                        "UPDATE workflow_auth_epochs SET revocation_in_flight=0, updated_at=? "
+                        "WHERE plan_id=?",
+                        (now, plan_id),
+                    )
+                    c.execute("COMMIT")
                     raise ValueError(f"unknown workflow approval: {approval_id}")
-                now = time.time()
                 active_task = c.execute(
                     "SELECT task.id FROM workflow_tasks AS task "
                     "JOIN workflow_events AS dispatched "
@@ -1659,6 +1771,17 @@ class JobStore:
                                 "VALUES (?, ?, 'task_cancelled', ?)",
                                 (plan_id, task["id"], now),
                             )
+                    c.execute(
+                        "UPDATE workflow_auth_epochs SET auth_epoch=auth_epoch+1, "
+                        "revocation_in_flight=0, updated_at=? WHERE plan_id=?",
+                        (now, plan_id),
+                    )
+                else:
+                    c.execute(
+                        "UPDATE workflow_auth_epochs SET revocation_in_flight=0, updated_at=? "
+                        "WHERE plan_id=?",
+                        (now, plan_id),
+                    )
                 c.execute("COMMIT")
                 return changed.rowcount > 0
             except Exception:
@@ -1831,23 +1954,42 @@ class JobStore:
         finally:
             c.close()
 
-    def has_valid_workflow_approval(self, plan_id, task_key, *, policy_version="policy.v1"):
+    def has_valid_workflow_approval(
+        self, plan_id, task_key, *, policy_version="policy.v1", _connection=None,
+    ):
         """Validate unrevoked, unexpired consent against current canonical plan."""
         from .workflow import ApprovalBinding, WorkflowPlan
 
-        c = self._conn()
+        c = _connection if _connection is not None else self._conn()
+        own_conn = _connection is None
         try:
+            if own_conn:
+                c.execute("BEGIN")
+            epoch_row = c.execute(
+                "SELECT revocation_in_flight FROM workflow_auth_epochs WHERE plan_id=?",
+                (plan_id,),
+            ).fetchone()
+            if epoch_row is not None and epoch_row["revocation_in_flight"] != 0:
+                if own_conn and c.in_transaction:
+                    c.execute("COMMIT")
+                return False
             row = c.execute(
                 "SELECT digest, plan_json, status FROM workflow_plans WHERE id=?", (plan_id,),
             ).fetchone()
             if row is None or row["status"] == "cancel_requested":
+                if own_conn and c.in_transaction:
+                    c.execute("COMMIT")
                 return False
             try:
                 plan = WorkflowPlan.from_dict(json.loads(row["plan_json"]))
             except (json.JSONDecodeError, TypeError, ValueError, KeyError, OverflowError):
+                if own_conn and c.in_transaction:
+                    c.execute("COMMIT")
                 return False
             task = next((task for task in plan.tasks if task.id == task_key), None)
             if task is None:
+                if own_conn and c.in_transaction:
+                    c.execute("COMMIT")
                 return False
             approvals = c.execute(
                 "SELECT binding_json FROM workflow_approvals "
@@ -1871,13 +2013,22 @@ class JobStore:
                         plan_digest=row["digest"], task=task,
                         policy_version=policy_version, now=time.time(),
                     ):
+                        if own_conn and c.in_transaction:
+                            c.execute("COMMIT")
                         return True
                 except (json.JSONDecodeError, TypeError, ValueError, KeyError, OverflowError):
                     # Corrupt or stale persisted consent is never authorization.
                     continue
+            if own_conn and c.in_transaction:
+                c.execute("COMMIT")
+            return False
+        except Exception:
+            if own_conn and c.in_transaction:
+                c.execute("ROLLBACK")
             return False
         finally:
-            c.close()
+            if own_conn:
+                c.close()
 
     def set_mission_rate_limit(self, mission_id, *, min_spacing_s):
         """Enforce durable spacing across every plan sharing a mission."""
@@ -4413,7 +4564,7 @@ class JobStore:
                     c.execute("COMMIT")
                     return False
                 if approval_required and not self.has_valid_workflow_approval(
-                    plan_id, row["task_key"],
+                    plan_id, row["task_key"], _connection=c,
                 ):
                     c.execute("COMMIT")
                     return False
@@ -4476,6 +4627,13 @@ class JobStore:
         c = self._conn()
         try:
             c.execute("BEGIN")
+            epoch_row = c.execute(
+                "SELECT revocation_in_flight FROM workflow_auth_epochs WHERE plan_id=?",
+                (plan_id,),
+            ).fetchone()
+            if epoch_row is not None and epoch_row["revocation_in_flight"] != 0:
+                c.execute("COMMIT")
+                return "approval_revoked"
             plan = c.execute(
                 "SELECT mission_id, status FROM workflow_plans WHERE id=?", (plan_id,),
             ).fetchone()
@@ -4512,6 +4670,41 @@ class JobStore:
             if c.in_transaction:
                 c.execute("ROLLBACK")
             raise
+        finally:
+            c.close()
+
+    def get_active_attempt_ids_for_plan(self, plan_id: str) -> list[str]:
+        """Return active attempt IDs, task IDs, and job IDs for running tasks in a plan."""
+        from .provider_execution import provider_execution_job_id
+        from .workflow import WorkflowPlan
+        c = self._conn()
+        try:
+            rows = c.execute(
+                "SELECT t.active_attempt_id, t.id, t.task_key, p.plan_json "
+                "FROM workflow_tasks t "
+                "JOIN workflow_plans p ON p.id=t.plan_id "
+                "WHERE t.plan_id=? AND t.status='running'",
+                (plan_id,),
+            ).fetchall()
+            ids = set()
+            for row in rows:
+                if row["active_attempt_id"]:
+                    ids.add(row["active_attempt_id"])
+                if row["id"]:
+                    ids.add(row["id"])
+                try:
+                    plan = WorkflowPlan.from_dict(json.loads(row["plan_json"]))
+                    for task in plan.tasks:
+                        if task.id in (row["id"], row["task_key"]):
+                            if row["active_attempt_id"]:
+                                object.__setattr__(task, "_attempt_id", row["active_attempt_id"])
+                            object.__setattr__(task, "_plan_id", plan_id)
+                            job_id = provider_execution_job_id(task)
+                            if job_id:
+                                ids.add(job_id)
+                except Exception:
+                    pass
+            return sorted(ids)
         finally:
             c.close()
 
