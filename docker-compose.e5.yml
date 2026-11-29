@@ -52,9 +52,9 @@ services:
       - e5-state:/data
     command:
       - whaxon
+      - workflow
       - --data-dir
       - /data
-      - workflow
       - plan
       - serve-requests
       - --poll-interval
