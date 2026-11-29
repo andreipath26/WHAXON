@@ -224,7 +224,7 @@ def test_explicit_scope_pinned_loopback_is_the_only_loopback_allow(monkeypatch):
         )
         hosts_path = hosts_bind.split("=", 1)[1].split(":", 1)[0]
         assert allow_properties == ["--property=IPAddressAllow=127.0.0.1/32"]
-        assert open(hosts_path, encoding="ascii").read() == (
+        assert Path(hosts_path).read_text(encoding="ascii") == (
             "127.0.0.1 loopback.example.test\n"
         )
     finally:
