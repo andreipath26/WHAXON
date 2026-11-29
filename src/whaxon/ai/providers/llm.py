@@ -88,7 +88,16 @@ class LLMProvider(Provider):
         self._tokens_in = 0
         self._tokens_out = 0
 
-    def audit_prompt(self, goal: str) -> dict[str, Any]:
+    def audit_prompt(self, goal: str, authorization_context=None) -> dict[str, Any]:
+        if (
+            getattr(self.backend, "requires_broker_authorization", False)
+            and authorization_context is None
+        ):
+            return {
+                "feasible": False,
+                "reason": "remote AI provider requires persisted disclosure authorization",
+                "extracted": {},
+            }
         ok, reason = self.backend.available()
         if not ok:
             return {"feasible": False, "reason": reason, "extracted": {}}
@@ -97,7 +106,8 @@ class LLMProvider(Provider):
         return {"feasible": True, "reason": "", "extracted": {}}
 
     def plan_step(self, goal, history, catalog, scope_summary, step,
-                  max_steps, phase="recon", prior_runs=None):
+                  max_steps, phase="recon", prior_runs=None,
+                  authorization_context=None):
         user = json.dumps({
             "GOAL": goal,
             "CATALOG": _slim_catalog(catalog),
@@ -119,10 +129,21 @@ class LLMProvider(Provider):
             {"role": "system", "content": self._system},
             {"role": "user", "content": user},
         ]
+        if (
+            getattr(self.backend, "requires_broker_authorization", False)
+            and authorization_context is None
+        ):
+            return Action.ask_human(
+                rationale="remote AI provider denied without persisted disclosure authorization",
+                ai_source=self.name,
+            )
         last_err = ""
         for _attempt in range(self.max_retries + 1):
             try:
-                raw = self.backend.chat(messages)
+                if authorization_context is None:
+                    raw = self.backend.chat(messages)
+                else:
+                    raw = self.backend.chat(messages, authorization_context=authorization_context)
             except BackendError as e:
                 return Action.ask_human(
                     rationale="LLM backend error: %s" % (e,),

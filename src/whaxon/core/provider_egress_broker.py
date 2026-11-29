@@ -1,0 +1,350 @@
+"""Unix-socket provider egress broker.
+
+Provider clients submit signed, one-request capabilities to this process. Only
+this process opens the upstream socket. The broker has no grant endpoint: an
+authorization-aware caller must mint the capability after persisted workflow
+authorization and dispatch-start revalidation.
+"""
+from __future__ import annotations
+
+import http.client
+import ipaddress
+import json
+import socket
+import ssl
+import struct
+import threading
+from dataclasses import asdict
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import Callable
+from urllib.parse import urlsplit
+
+from .provider_authorization import (
+    ProviderCapabilityAuthority,
+    ProviderCapabilityClaims,
+    SqliteCapabilityNonceStore,
+    ProviderAuthorizationContext,
+    provider_request_fingerprint,
+)
+
+
+class ProviderEgressDenied(PermissionError):
+    """The broker refused a request before opening an upstream socket."""
+
+
+def _resolve_public(host: str, port: int, *, allow_loopback: bool = False) -> list[tuple[int, tuple]]:
+    """Resolve once, reject mixed/private answers, and return pinned socket addrs."""
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        addresses = [(socket.AF_INET6 if literal.version == 6 else socket.AF_INET,
+                      (str(literal), port, 0, 0) if literal.version == 6
+                      else (str(literal), port))]
+    else:
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ProviderEgressDenied("provider DNS resolution failed") from exc
+        addresses = [(family, sockaddr) for family, _kind, _proto, _canon, sockaddr in infos]
+    if not addresses:
+        raise ProviderEgressDenied("provider DNS returned no addresses")
+    for _family, sockaddr in addresses:
+        ip = ipaddress.ip_address(sockaddr[0])
+        if not ip.is_global and not (allow_loopback and ip.is_loopback):
+            raise ProviderEgressDenied("provider destination resolved to a non-public address")
+    # Deduplicate while preserving resolver preference.
+    seen = set()
+    unique = []
+    for family, sockaddr in addresses:
+        key = (family, sockaddr)
+        if key not in seen:
+            seen.add(key)
+            unique.append((family, sockaddr))
+    return unique
+
+
+def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], body: bytes,
+                    timeout: float, *, allow_loopback_http: bool = False,
+                    before_connect: Callable[[], bool] | None = None) -> tuple[int, dict[str, str], bytes]:
+    parsed = urlsplit(claims.origin + claims.path)
+    host = parsed.hostname
+    if not host:
+        raise ProviderEgressDenied("provider origin has no host")
+    addresses = _resolve_public(host, claims.port,
+                                allow_loopback=allow_loopback_http and claims.protocol == "http")
+    last_error = None
+    for family, sockaddr in addresses:
+        if before_connect is not None and before_connect() is not True:
+            raise ProviderEgressDenied("provider authorization changed before connect")
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            if before_connect is not None and before_connect() is not True:
+                raise ProviderEgressDenied("provider authorization changed at connect boundary")
+            sock.connect(sockaddr)
+            if claims.protocol == "https":
+                context = ssl.create_default_context()
+                sock = context.wrap_socket(sock, server_hostname=host)
+            conn = http.client.HTTPConnection(host, claims.port, timeout=timeout)
+            conn.sock = sock
+            path = claims.path
+            conn.putrequest(claims.method, path, skip_host=True, skip_accept_encoding=True)
+            conn.putheader("Host", host if claims.port in (80, 443) else f"{host}:{claims.port}")
+            for name, value in headers.items():
+                lowered = name.casefold()
+                if lowered in {"host", "connection", "proxy-authorization", "proxy-connection",
+                               "transfer-encoding", "content-length"}:
+                    continue
+                conn.putheader(name, value)
+            conn.putheader("Content-Length", str(len(body)))
+            conn.endheaders(body if body else None)
+            response = conn.getresponse()
+            data = response.read(16 * 1024 * 1024 + 1)
+            if len(data) > 16 * 1024 * 1024:
+                raise ProviderEgressDenied("provider response exceeds broker limit")
+            result_headers = {k: v for k, v in response.getheaders()}
+            status = response.status
+            conn.close()
+            return status, result_headers, data
+        except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+            last_error = exc
+            try:
+                sock.close()
+            except OSError:
+                pass
+    raise ProviderEgressDenied("provider connection failed") from last_error
+
+
+class _BrokerServer(HTTPServer):
+    address_family = socket.AF_UNIX
+    allow_reuse_address = False
+    daemon_threads = True
+
+    def __init__(self, server_address, RequestHandlerClass, allowed_client_uids):
+        if not hasattr(socket, "SO_PEERCRED"):
+            raise RuntimeError("provider broker requires Unix peer credential support")
+        self.server_bind_address = server_address
+        self.allowed_client_uids = frozenset(allowed_client_uids)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        try:
+            raw = connection.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"),
+            )
+            _pid, uid, _gid = struct.unpack("3i", raw)
+            if uid not in self.allowed_client_uids:
+                raise PermissionError("provider broker peer UID is not authorized")
+            return connection, address
+        except Exception:
+            connection.close()
+            raise
+
+    def server_bind(self):
+        self.socket = socket.socket(self.address_family, self.socket_type)
+        self.server_address = self.server_bind_address
+        self.socket.bind(self.server_address)
+        self.server_activate()
+
+
+class ProviderEgressBroker:
+    """Authenticated Unix-domain HTTP broker that owns upstream sockets."""
+
+    def __init__(
+        self,
+        socket_path: str,
+        *,
+        authority: ProviderCapabilityAuthority,
+        nonce_store: SqliteCapabilityNonceStore,
+        revalidate: Callable[[ProviderCapabilityClaims], bool],
+        allow_loopback_http: bool = False,
+        allowed_client_uids: set[int] | None = None,
+        timeout: float = 30.0,
+    ) -> None:
+        self.socket_path = socket_path
+        self.authority = authority
+        self.nonce_store = nonce_store
+        self.revalidate = revalidate
+        self.allow_loopback_http = allow_loopback_http
+        if allowed_client_uids is None:
+            import os
+            allowed_client_uids = {os.geteuid()}
+        if not allowed_client_uids or any(
+            isinstance(uid, bool) or not isinstance(uid, int) or uid < 0
+            for uid in allowed_client_uids
+        ):
+            raise ValueError("provider broker requires explicit non-negative client UIDs")
+        self.allowed_client_uids = frozenset(allowed_client_uids)
+        self.timeout = timeout
+        self._server = None
+
+    def issue_context(self, claims: ProviderCapabilityClaims) -> ProviderAuthorizationContext:
+        """Sign only a persisted-state-approved, complete request binding."""
+        if not isinstance(claims, ProviderCapabilityClaims):
+            raise TypeError("provider capability claims must be typed")
+        if self.revalidate(claims) is not True:
+            raise ProviderEgressDenied("persisted provider authorization denied grant")
+        token = self.authority.issue(
+            claims, allow_loopback_http=self.allow_loopback_http,
+        )
+        return ProviderAuthorizationContext(
+            capability=token, socket_path=self.socket_path, claims=claims,
+        )
+
+    def _handle(self, payload: dict) -> tuple[int, dict[str, str], bytes]:
+        if not isinstance(payload, dict):
+            raise ProviderEgressDenied("malformed broker request")
+        token = payload.get("capability")
+        url = payload.get("url")
+        method = payload.get("method")
+        headers = payload.get("headers", {})
+        encoded_body = payload.get("body", "")
+        expected_payload = payload.get("expected_claims")
+        if not isinstance(token, str) or not isinstance(url, str) or not isinstance(headers, dict):
+            raise ProviderEgressDenied("broker request is incomplete")
+        if not isinstance(expected_payload, dict):
+            raise ProviderEgressDenied("complete typed provider binding is required")
+        try:
+            expected_claims = ProviderCapabilityClaims(**expected_payload)
+        except (TypeError, ValueError) as exc:
+            raise ProviderEgressDenied("provider binding is malformed") from exc
+        if not isinstance(method, str) or not isinstance(encoded_body, str):
+            raise ProviderEgressDenied("broker request is malformed")
+        try:
+            body = bytes.fromhex(encoded_body)
+            parsed = urlsplit(url)
+            host = parsed.hostname
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            origin_host = f"[{host}]" if host and ":" in host else host
+            origin = f"{parsed.scheme}://{origin_host}" + (
+                f":{port}" if port != (443 if parsed.scheme == "https" else 80) else ""
+            )
+            path = parsed.path or "/"
+            if parsed.query:
+                path += "?" + parsed.query
+        except (ValueError, TypeError) as exc:
+            raise ProviderEgressDenied("provider URL is malformed") from exc
+        if not host or parsed.username is not None or parsed.password is not None or parsed.fragment:
+            raise ProviderEgressDenied("provider URL is invalid")
+        if (expected_claims.origin != origin or expected_claims.method != method
+                or expected_claims.path != path or expected_claims.port != port
+                or expected_claims.protocol != parsed.scheme
+                or provider_request_fingerprint(url, method, headers, body)
+                != expected_claims.request_digest):
+            raise ProviderEgressDenied("provider request differs from complete capability binding")
+        claims = self.authority.verify(
+            token,
+            expected=expected_claims,
+            nonce_store=self.nonce_store,
+            revalidate=self.revalidate,
+            allow_loopback_http=self.allow_loopback_http,
+        )
+        if claims.protocol == "http":
+            try:
+                loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                loopback = host.casefold() == "localhost"
+            if not self.allow_loopback_http or not loopback:
+                raise ProviderEgressDenied("HTTP is restricted to explicit loopback")
+        status, response_headers, response_body = _pinned_request(
+            claims, {str(k): str(v) for k, v in headers.items()}, body, self.timeout,
+            allow_loopback_http=self.allow_loopback_http,
+            before_connect=lambda: self.revalidate(claims) is True,
+        )
+        return status, response_headers, response_body
+
+    def serve_forever(self) -> None:
+        import os
+        try:
+            os.unlink(self.socket_path)
+        except FileNotFoundError:
+            pass
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path != "/v1/forward":
+                    self.send_error(404)
+                    return
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if size <= 0 or size > 20 * 1024 * 1024:
+                        raise ProviderEgressDenied("broker request size is invalid")
+                    payload = json.loads(self.rfile.read(size))
+                    status, headers, body = owner._handle(payload)
+                    self.send_response(status)
+                    for name, value in headers.items():
+                        if name.casefold() not in {"connection", "transfer-encoding",
+                                                   "content-length", "set-cookie"}:
+                            self.send_header(name, value)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (ProviderEgressDenied, PermissionError, ValueError, OSError) as exc:
+                    body = json.dumps({"error": str(exc)}).encode("utf-8")
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            def log_message(self, _format, *_args):
+                return
+
+        self._server = _BrokerServer(
+            self.socket_path, Handler, self.allowed_client_uids,
+        )
+        os.chmod(self.socket_path, 0o660)
+        self._server.serve_forever()
+
+    def shutdown(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+
+
+class ProviderBrokerClient:
+    """Client that sends provider payloads only over a Unix socket."""
+
+    def __init__(self, socket_path: str, *, timeout: float = 60.0) -> None:
+        self.socket_path = socket_path
+        self.timeout = timeout
+
+    def open(self, request, *, authorization_context: ProviderAuthorizationContext):
+        import urllib.error
+        from urllib.response import addinfourl
+        from io import BytesIO
+
+        parsed = urlsplit(request.full_url)
+        body = request.data or b""
+        payload = json.dumps({
+            "capability": authorization_context.capability,
+            "expected_claims": asdict(authorization_context.claims),
+            "url": request.full_url,
+            "method": request.get_method(),
+            "headers": dict(request.header_items()),
+            "body": body.hex(),
+        }).encode("utf-8")
+        conn = http.client.HTTPConnection("localhost", timeout=self.timeout)
+        conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.sock.settimeout(self.timeout)
+        conn.sock.connect(self.socket_path)
+        conn.putrequest("POST", "/v1/forward")
+        conn.putheader("Host", "localhost")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(len(payload)))
+        conn.endheaders(payload)
+        response = conn.getresponse()
+        data = response.read()
+        headers = dict(response.getheaders())
+        if response.status >= 400:
+            raise urllib.error.URLError(
+                "provider egress broker denied request: " + data[:512].decode("utf-8", "replace")
+            )
+        result = addinfourl(BytesIO(data), headers, request.full_url, response.status)
+        result.code = response.status
+        result.msg = response.reason
+        return result

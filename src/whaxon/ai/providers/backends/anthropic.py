@@ -25,7 +25,7 @@ class AnthropicBackend(LLMBackend):
             return False, "ANTHROPIC_API_KEY not set"
         return True, ""
 
-    def chat(self, messages, timeout=60.0):
+    def chat(self, messages, timeout=60.0, authorization_context=None):
         if not self.api_key:
             raise BackendError("ANTHROPIC_API_KEY not set")
         # Anthropic separates system from user/assistant turns
@@ -56,7 +56,7 @@ class AnthropicBackend(LLMBackend):
             method="POST",
         )
         try:
-            with provider_urlopen(req, timeout=timeout) as resp:
+            with provider_urlopen(req, timeout=timeout, authorization_context=authorization_context) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as e:
             raise BackendError("anthropic HTTP %s: %s" % (e.code, e.reason)) from e

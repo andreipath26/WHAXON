@@ -24,7 +24,7 @@ class OpenAIBackend(LLMBackend):
             return False, "OPENAI_API_KEY not set"
         return True, ""
 
-    def chat(self, messages, timeout=60.0):
+    def chat(self, messages, timeout=60.0, authorization_context=None):
         if not self.api_key:
             raise BackendError("OPENAI_API_KEY not set")
         payload = {
@@ -49,7 +49,7 @@ class OpenAIBackend(LLMBackend):
         body = None
         for attempt in range(3):
             try:
-                with provider_urlopen(req, timeout=timeout) as resp:
+                with provider_urlopen(req, timeout=timeout, authorization_context=authorization_context) as resp:
                     body = resp.read().decode("utf-8")
                 last_exc = None
                 break

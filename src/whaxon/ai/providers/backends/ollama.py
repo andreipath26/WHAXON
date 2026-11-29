@@ -13,6 +13,7 @@ DEFAULT_HOST = "http://127.0.0.1:11434"
 
 class OllamaBackend(LLMBackend):
     name = "ollama"
+    requires_broker_authorization = False
 
     def __init__(self, model: str, host: str | None = None, **options) -> None:
         super().__init__(model, **options)

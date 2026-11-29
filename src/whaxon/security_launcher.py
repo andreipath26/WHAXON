@@ -1,0 +1,67 @@
+"""Deny-by-default launchers for standalone Linux user entry points."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+
+
+def _safe_environment() -> dict[str, str]:
+    """Keep only display/terminal basics; never inherit proxy or token variables."""
+    allowed = {
+        "HOME", "PATH", "LANG", "LC_ALL", "TERM", "DISPLAY", "WAYLAND_DISPLAY",
+        "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+    }
+    return {key: value for key, value in os.environ.items() if key in allowed}
+
+
+def run_hardened_entrypoint(module: str, *, app_name: str, argv=None) -> int:
+    """Run a supported standalone UI inside a deny-all-IP transient systemd scope.
+
+    Failure to find or apply the OS network policy stops startup. The child
+    imports the actual UI entrypoint directly, so an environment marker cannot
+    be spoofed to skip the wrapper.
+    """
+    systemd_run = shutil.which("systemd-run")
+    if not systemd_run:
+        raise RuntimeError(
+            "standalone WHAXON entrypoints require systemd-run IP filtering; "
+            "start the hardened systemd service instead"
+        )
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    code = (
+        "import sys; "
+        f"sys.argv = { [app_name, *arguments]!r}; "
+        f"from {module} import main; "
+        "main()"
+    )
+    command = [
+        systemd_run, "--user", "--scope", "--wait", "--collect", "--pipe",
+        "--quiet", "--property=IPAddressDeny=any",
+        "--property=IPAddressAllow=localhost", "--",
+        sys.executable, "-c", code,
+    ]
+    result = subprocess.run(command, env=_safe_environment(), check=False)
+    return int(result.returncode)
+
+
+def _launch(module: str, app_name: str) -> None:
+    try:
+        status = run_hardened_entrypoint(module, app_name=app_name)
+    except (OSError, RuntimeError) as exc:
+        print(f"{app_name}: startup denied: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    raise SystemExit(status)
+
+
+def cli_main() -> None:
+    _launch("whaxon.cli", "whaxon")
+
+
+def tui_main() -> None:
+    _launch("whaxon.interfaces.tui.app", "whaxon-tui")
+
+
+def gui_main() -> None:
+    _launch("whaxon.interfaces.gui.app", "whaxon-gui")
