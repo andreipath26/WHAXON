@@ -158,3 +158,15 @@ def test_ambiguous_hostname_scope_rules_are_rejected(tmp_path, rule):
 
     with pytest.raises(RuntimeError, match="malformed 'in_scope' rule"):
         ScopeManager(path)
+
+
+
+def test_dns_query_identity_allows_canonical_service_labels_under_scope(tmp_path):
+    scope = _scope(
+        tmp_path / "scope.json",
+        ["example.test", "*.example.test"],
+    )
+
+    assert scope.check_for_dns_query("_dmarc.example.test").allowed
+    assert scope.check_for_dns_query("_DMARC.EXAMPLE.TEST.").allowed
+    assert not scope.check_for_dns_query("_dmarc.other.test").allowed
