@@ -246,7 +246,7 @@ class ProviderCapabilityAuthority:
         return f"{payload_segment}.{_b64encode(signature)}"
 
     def verify(
-        self, token: str, *, expected: dict[str, object],
+        self, token: str, *, expected: ProviderCapabilityClaims,
         nonce_store: SqliteCapabilityNonceStore,
         revalidate: Callable[[ProviderCapabilityClaims], bool],
         now: int | None = None,
@@ -272,9 +272,10 @@ class ProviderCapabilityAuthority:
         current = int(time.time()) if now is None else now
         if current < claims.issued_at or current >= claims.expires_at:
             raise ValueError("provider capability is expired or not yet valid")
-        for key, expected_value in expected.items():
-            if getattr(claims, key, object()) != expected_value:
-                raise ValueError(f"provider capability {key} mismatch")
+        if not isinstance(expected, ProviderCapabilityClaims):
+            raise TypeError("expected binding must be ProviderCapabilityClaims")
+        if claims != expected:
+            raise ValueError("provider capability does not match complete expected binding")
         if not callable(revalidate) or revalidate(claims) is not True:
             raise PermissionError("provider capability authorization is no longer valid")
         if not nonce_store.consume(claims.nonce, claims.expires_at, now=current):
@@ -297,10 +298,13 @@ class ProviderAuthorizationContext:
 
     capability: str
     socket_path: str
+    claims: ProviderCapabilityClaims
 
     def __post_init__(self) -> None:
         if not isinstance(self.capability, str) or not self.capability:
             raise ValueError("provider capability is required")
         if not isinstance(self.socket_path, str) or not self.socket_path.startswith("/"):
             raise ValueError("provider broker must use an absolute Unix socket path")
+        if not isinstance(self.claims, ProviderCapabilityClaims):
+            raise ValueError("complete typed provider capability claims are required")
 
