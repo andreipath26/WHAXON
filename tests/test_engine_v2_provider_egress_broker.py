@@ -353,7 +353,7 @@ def test_loopback_health_probe_exemption_rejects_query_body_and_custom_headers(m
         ),
     )
     for request in invalid_requests:
-        with pytest.raises(BackendError, match="requires broker authorization|requires broker"):
+        with pytest.raises(BackendError, match=r"requires broker authorization|requires broker"):
             provider_urlopen(request, allow_loopback_http=True)
 
 
