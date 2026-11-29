@@ -1476,3 +1476,28 @@ jobs:
         run: |
           docker compose -f docker-compose.g01-lab.yml down -v --remove-orphans || true
           sudo rm -rf artifacts/g01
+
+  engine-v2-worker-egress-service-context:
+    name: Engine V2 worker and pinned scanner systemd boundary (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Provision user manager and local Unix DNS resolver
+        run: |
+          set -euo pipefail
+          sudo useradd --system --create-home --home-dir /var/lib/whaxon-user --shell /usr/sbin/nologin whaxon
+          sudo loginctl enable-linger whaxon
+          sudo systemctl start systemd-resolved
+          grep -Eq '^hosts:.*(^|[[:space:]])resolve([[:space:]]|$)' /etc/nsswitch.conf
+          sudo install -D -m 0644 scripts/ci/worker_scope_egress_probe.py /usr/local/libexec/whaxon-worker-egress-probe.py
+          for attempt in $(seq 1 40); do
+            uid="$(id -u whaxon)"
+            if [[ -S "/run/user/$uid/bus" ]]; then
+              break
+            fi
+            sleep 0.25
+          done
+          test -S "/run/user/$(id -u whaxon)/bus"
+      - name: Prove worker service resolution and per-task egress isolation
+        run: sudo /usr/bin/python3 /usr/local/libexec/whaxon-worker-egress-probe.py
