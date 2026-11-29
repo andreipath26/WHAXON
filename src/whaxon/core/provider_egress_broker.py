@@ -13,16 +13,16 @@ import json
 import socket
 import ssl
 import struct
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlsplit
 
 from .provider_authorization import (
     PROVIDER_BROKER_SOCKET,
+    ProviderAuthorizationContext,
     ProviderCapabilityAuthority,
     ProviderCapabilityClaims,
     SqliteCapabilityNonceStore,
-    ProviderAuthorizationContext,
     provider_request_fingerprint,
 )
 
