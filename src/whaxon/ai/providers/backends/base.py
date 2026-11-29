@@ -76,7 +76,7 @@ def provider_urlopen(
             raise BackendError("external provider request requires broker authorization")
         from whaxon.core.provider_egress_broker import ProviderBrokerClient
         return ProviderBrokerClient(authorization_context.socket_path, timeout=timeout).open(
-            request, capability=authorization_context.capability,
+            request, authorization_context=authorization_context,
         )
 
     # Explicit loopback-only HTTP (Ollama) remains direct. The endpoint validator
