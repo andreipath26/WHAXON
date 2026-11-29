@@ -70,3 +70,15 @@ def test_new_nonce_does_not_reset_one_request_per_attempt_budget(tmp_path):
             second_token, expected=second, nonce_store=store,
             revalidate=lambda _claims: True, now=1001,
         )
+
+    # The first token expires at 1010, but the same attempt is still active.
+    # A newly signed token and nonce must not restore the attempt budget.
+    retry_after_expiry = replace(
+        first, nonce=create_provider_capability_nonce(), issued_at=1020, expires_at=1030,
+    )
+    retry_token = authority.issue(retry_after_expiry)
+    with pytest.raises(PermissionError, match="already used"):
+        authority.verify(
+            retry_token, expected=retry_after_expiry, nonce_store=store,
+            revalidate=lambda _claims: True, now=1021,
+        )
