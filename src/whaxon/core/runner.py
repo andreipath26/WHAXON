@@ -908,8 +908,10 @@ class ToolRunner:
         self._bus.publish(JobStarted(job_id=job_id, tool_id=tool_id, target=target, lease_token=lease_token))
         start = time.monotonic()
 
+        sandbox_argv: Sequence[str] = ()
         try:
             argv = self._sandbox_tool_argv(argv, target)
+            sandbox_argv = argv
             env = self._sanitize_tool_environment(env)
             proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -921,6 +923,7 @@ class ToolRunner:
                 start_new_session=(os.name == "posix"),
             )
         except FileNotFoundError as e:
+            self._cleanup_sandbox_hosts(sandbox_argv)
             from .events import CoverageSkipped
             self._bus.publish(CoverageSkipped(
                 job_id=job_id, tool_id=tool_id, target=target,
@@ -928,6 +931,9 @@ class ToolRunner:
                 phase=phase,
             ))
             self._bus.publish(JobFailed(job_id=job_id, error=f"tool not found: {e}", lease_token=lease_token))
+            raise
+        except Exception:
+            self._cleanup_sandbox_hosts(sandbox_argv)
             raise
 
         self._procs[job_id] = proc
@@ -1005,6 +1011,7 @@ class ToolRunner:
             )
         except TimeoutError:
             await self._kill_process_tree(proc)
+            self._cleanup_sandbox_hosts(sandbox_argv)
             from .events import CoverageSkipped
             self._bus.publish(CoverageSkipped(
                 job_id=job_id, tool_id=tool_id, target=target,
@@ -1020,6 +1027,7 @@ class ToolRunner:
             # Killing the process cannot undo requests already sent, so the
             # workflow layer still records the dispatched attempt as uncertain.
             await self._kill_process_tree(proc)
+            self._cleanup_sandbox_hosts(sandbox_argv)
             from .events import CoverageSkipped
             self._bus.publish(CoverageSkipped(
                 job_id=job_id, tool_id=tool_id, target=target,
@@ -1034,6 +1042,7 @@ class ToolRunner:
             await asyncio.sleep(0)
             raise
 
+        self._cleanup_sandbox_hosts(sandbox_argv)
         self._procs.pop(job_id, None)
         self._bus.publish(JobFinished(
             job_id=job_id,
