@@ -293,22 +293,22 @@ def create_provider_capability_nonce() -> str:
 ProviderAuthorizationClaims = ProviderCapabilityClaims
 
 
+PROVIDER_BROKER_SOCKET = "/run/whaxon-egress/provider.sock"
+
+
 @dataclass(frozen=True)
 class ProviderAuthorizationContext:
-    """Runtime-only broker capability; never serialize into workflow task data."""
+    """Runtime-only identifiers; broker derives authorization from its trusted Core IPC."""
 
-    capability: str
-    socket_path: str
-    claims: ProviderCapabilityClaims
+    plan_id: str
+    task_id: str
+    attempt_id: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.capability, str) or not self.capability:
-            raise ValueError("provider capability is required")
-        if not isinstance(self.socket_path, str) or not self.socket_path.startswith("/"):
-            raise ValueError("provider broker must use an absolute Unix socket path")
-        if not isinstance(self.claims, ProviderCapabilityClaims):
-            raise ValueError("complete typed provider capability claims are required")
-
+        for name in ("plan_id", "task_id", "attempt_id"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value or value != value.strip():
+                raise ValueError(f"provider runtime {name} is invalid")
 
 
 def provider_request_fingerprint(url: str, method: str, headers: dict[str, str], body: bytes) -> str:
