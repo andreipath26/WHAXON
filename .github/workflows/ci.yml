@@ -1489,15 +1489,19 @@ jobs:
           sudo useradd --system --create-home --home-dir /var/lib/whaxon-user --shell /usr/sbin/nologin whaxon
           sudo loginctl enable-linger whaxon
           sudo systemctl start systemd-resolved
-          grep -Eq '^hosts:.*(^|[[:space:]])resolve([[:space:]]|$)' /etc/nsswitch.conf
+          # Use the AF_UNIX systemd-resolved NSS module so the constrained
+          # worker can resolve names without opening IP sockets.
+          sudo sed -i -E 's/^hosts:.*/hosts: files resolve dns/' /etc/nsswitch.conf
+          test -S /run/systemd/resolve/io.systemd.Resolve
           sudo install -D -m 0644 scripts/ci/worker_scope_egress_probe.py /usr/local/libexec/whaxon-worker-egress-probe.py
+          uid="$(id -u whaxon)"
+          sudo systemctl start "user-runtime-dir@$uid.service" "user@$uid.service"
           for attempt in $(seq 1 40); do
-            uid="$(id -u whaxon)"
             if [[ -S "/run/user/$uid/bus" ]]; then
               break
             fi
             sleep 0.25
           done
-          test -S "/run/user/$(id -u whaxon)/bus"
+          test -S "/run/user/$uid/bus"
       - name: Prove worker service resolution and per-task egress isolation
         run: sudo /usr/bin/python3 /usr/local/libexec/whaxon-worker-egress-probe.py
