@@ -124,9 +124,18 @@ class CoreAuthorizationIPCServer:
             def log_message(self, _format, *_args):
                 return
 
+        Path(CORE_UID_FILE).write_text(f"{os.geteuid()}\n", encoding="ascii")
+        os.chmod(CORE_UID_FILE, 0o444)
         self._server = _UnixServer(
             self.socket_path, Handler, self.core, self.allowed_client_uids,
         )
+        import grp
+        try:
+            group_id = grp.getgrnam("whaxon-egress").gr_gid
+            os.chown(self.socket_path, os.geteuid(), group_id)
+        except KeyError as exc:
+            self._server.server_close()
+            raise RuntimeError("whaxon-egress group is required for broker IPC") from exc
         os.chmod(self.socket_path, 0o660)
         self._server.serve_forever()
 
