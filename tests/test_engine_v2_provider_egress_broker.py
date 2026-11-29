@@ -355,3 +355,25 @@ def test_loopback_health_probe_exemption_rejects_query_body_and_custom_headers(m
     for request in invalid_requests:
         with pytest.raises(BackendError, match="requires broker authorization|requires broker"):
             provider_urlopen(request, allow_loopback_http=True)
+
+
+def test_loopback_provider_host_with_any_public_dns_answer_is_rejected(monkeypatch):
+    import socket
+
+    from whaxon.core.provider_egress_broker import (
+        ProviderEgressDenied, _resolve_public,
+    )
+
+    calls = []
+
+    def mixed_answers(host, port, *, type):
+        calls.append((host, port, type))
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port)),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", mixed_answers)
+    with pytest.raises(ProviderEgressDenied, match="outside loopback"):
+        _resolve_public("localhost", 11434, allow_loopback=True)
+    assert calls == [("localhost", 11434, socket.SOCK_STREAM)]
