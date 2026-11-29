@@ -6,8 +6,10 @@ import os
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -73,22 +75,23 @@ def test_ollama_backend_allows_loopback_http_but_rejects_remote_http():
         OllamaBackend(model="fixture", host="http://provider.example.test:11434")
 
 
-def test_workflow_worker_has_fail_closed_systemd_egress_filter():
-    from pathlib import Path
+def test_both_provider_capable_services_have_fail_closed_systemd_egress_policy():
+    root = Path(__file__).resolve().parents[1]
+    for name in ("whaxon.service", "whaxon-workflow-worker.service"):
+        unit = (root / name).read_text(encoding="utf-8")
+        assert "IPAddressDeny=any" in unit, name
+        assert "IPAddressAllow=localhost" in unit, name
+        service_section = unit.split("[Service]", 1)[1].split("[", 1)[0]
+        unit_section = unit.split("[Service]", 1)[0]
+        assert "RequiresMountsFor=" not in service_section, name
+        assert "RequiresMountsFor=/var/lib/whaxon" in unit_section, name
 
-    service = Path(__file__).resolve().parents[1] / "whaxon-workflow-worker.service"
-    unit = service.read_text(encoding="utf-8")
-
-    assert "IPAddressDeny=any" in unit
-    assert "IPAddressAllow=localhost" in unit
-
-    guidance = (
-        Path(__file__).resolve().parents[1]
-        / "docs"
-        / "ENGINE_V2_PROVIDER_EGRESS.md"
-    ).read_text(encoding="utf-8")
+    guidance = (root / "docs" / "ENGINE_V2_PROVIDER_EGRESS.md").read_text(encoding="utf-8")
     assert "authorized resolver and target IP" in guidance
     assert "blocked destination" in guidance
+    assert "cryptographically bind" in guidance
+    assert "whaxon.service" in guidance
+    assert "whaxon-workflow-worker.service" in guidance
 
 
 def test_provider_urlopen_disables_proxy_and_redirect_forwarding(monkeypatch):
@@ -128,14 +131,8 @@ def test_provider_urlopen_disables_proxy_and_redirect_forwarding(monkeypatch):
     ) is None
 
 
-def test_worker_egress_policy_and_documented_allowlist_are_ip_literals():
-    from pathlib import Path
-
+def test_documented_provider_allowlist_contains_only_ip_networks():
     root = Path(__file__).resolve().parents[1]
-    unit = (root / "whaxon-workflow-worker.service").read_text(encoding="utf-8")
-    assert "IPAddressDeny=any" in unit
-    assert "IPAddressAllow=localhost" in unit
-
     guide = (root / "docs" / "ENGINE_V2_PROVIDER_EGRESS.md").read_text(encoding="utf-8")
     lines = [line.strip() for line in guide.splitlines() if line.strip().startswith("IPAddressAllow=")]
     assert len(lines) >= 4
@@ -145,23 +142,50 @@ def test_worker_egress_policy_and_documented_allowlist_are_ip_literals():
         ipaddress.ip_network(value, strict=False)
 
 
-def test_systemd_analyze_accepts_workflow_worker_unit_when_available():
+def test_systemd_analyze_verifies_production_units_and_egress_dropins_when_available():
     analyzer = shutil.which("systemd-analyze")
     if analyzer is None:
         pytest.skip("systemd-analyze is not installed")
 
-    from pathlib import Path
+    repo_root = Path(__file__).resolve().parents[1]
+    with tempfile.TemporaryDirectory(prefix="whaxon-systemd-verify-") as temporary:
+        root = Path(temporary)
+        systemd = root / "etc" / "systemd" / "system"
+        systemd.mkdir(parents=True)
 
-    unit = Path(__file__).resolve().parents[1] / "whaxon-workflow-worker.service"
-    result = subprocess.run(
-        [analyzer, "verify", str(unit)], capture_output=True, text=True, timeout=15,
-    )
-    assert result.returncode == 0, result.stderr or result.stdout
+        for name in ("whaxon.service", "whaxon-workflow-worker.service"):
+            unit = (repo_root / name).read_text(encoding="utf-8")
+            if name == "whaxon.service":
+                start = unit.index("ExecStart=")
+                end = unit.index('"whaxon.interfaces.web.server:create_app_factory()"', start)
+                end += len('"whaxon.interfaces.web.server:create_app_factory()"')
+                unit = unit[:start] + "ExecStart=/bin/true" + unit[end:]
+            else:
+                unit = "\n".join(
+                    "ExecStart=/bin/true" if line.startswith("ExecStart=") else line
+                    for line in unit.splitlines()
+                ) + "\n"
+            (systemd / name).write_text(unit, encoding="utf-8")
+            dropin_dir = systemd / (name + ".d")
+            dropin_dir.mkdir()
+            (dropin_dir / "egress.conf").write_text(
+                "[Service]\n"
+                "IPAddressAllow=127.0.0.0/8\n"
+                "IPAddressAllow=::1/128\n"
+                "IPAddressAllow=192.0.2.53/32\n"
+                "IPAddressAllow=198.51.100.24/32\n",
+                encoding="utf-8",
+            )
+
+        result = subprocess.run(
+            [analyzer, "verify", "--root", str(root),
+             "whaxon.service", "whaxon-workflow-worker.service"],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == 0, result.stderr or result.stdout
 
 
-def test_systemd_egress_filter_allows_loopback_and_denies_other_addresses_when_supported():
-    from pathlib import Path
-
+def test_systemd_egress_filter_allows_loopback_and_denies_nonloopback_when_supported():
     if not Path("/run/systemd/system").exists() or shutil.which("systemd-run") is None:
         pytest.skip("systemd system manager is not available")
 
@@ -172,30 +196,53 @@ def test_systemd_egress_filter_allows_loopback_and_denies_other_addresses_when_s
             pytest.skip("rootless test runner has no non-interactive systemd privileges")
         command_prefix = [sudo, "-n"]
 
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(1)
-    port = listener.getsockname()[1]
-    accepted = threading.Event()
+    route_probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        route_probe.connect(("192.0.2.1", 9))
+        nonloopback_ip = route_probe.getsockname()[0]
+    except OSError as exc:
+        pytest.skip(f"no non-loopback route for live cgroup probe: {exc}")
+    finally:
+        route_probe.close()
+    if ipaddress.ip_address(nonloopback_ip).is_loopback:
+        pytest.skip("route probe selected loopback; cannot test IPAddressDeny")
 
-    def accept_local():
-        listener.settimeout(5)
+    def listener_for(address):
+        server = socket.socket()
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((address, 0))
+        server.listen(1)
+        server.settimeout(4)
+        return server
+
+    allowed_server = listener_for("127.0.0.1")
+    denied_server = listener_for(nonloopback_ip)
+    allowed_port = allowed_server.getsockname()[1]
+    denied_port = denied_server.getsockname()[1]
+    accepted = {"loopback": threading.Event(), "nonloopback": threading.Event()}
+
+    def accept_one(server, event):
         try:
-            conn, _ = listener.accept()
+            conn, _ = server.accept()
             conn.close()
-            accepted.set()
+            event.set()
         except OSError:
             pass
         finally:
-            listener.close()
+            server.close()
 
-    thread = threading.Thread(target=accept_local, daemon=True)
-    thread.start()
+    threads = [
+        threading.Thread(target=accept_one, args=(allowed_server, accepted["loopback"]), daemon=True),
+        threading.Thread(target=accept_one, args=(denied_server, accepted["nonloopback"]), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+
     probe = (
         "import errno,socket; "
-        f"s=socket.create_connection(('127.0.0.1',{port}),timeout=2); s.close(); "
+        f"s=socket.create_connection(('127.0.0.1',{allowed_port}),timeout=2); s.close(); "
         "s=socket.socket(); s.settimeout(2); "
-        "\ntry: s.connect(('198.51.100.1',443))\n"
+        f"\ntry: s.connect(({nonloopback_ip!r},{denied_port}))\n"
         "except OSError as e:\n"
         " assert e.errno in (errno.EACCES,errno.EPERM), repr(e)\n"
         "else:\n raise AssertionError('non-loopback egress was not denied')\n"
@@ -209,9 +256,11 @@ def test_systemd_egress_filter_allows_loopback_and_denies_other_addresses_when_s
             shutil.which("python3"), "-c", probe,
         ], capture_output=True, text=True, timeout=20,
     )
-    thread.join(timeout=6)
+    for thread in threads:
+        thread.join(timeout=5)
     assert result.returncode == 0, result.stderr or result.stdout
-    assert accepted.is_set(), "loopback allowlist did not permit the local fixture"
+    assert accepted["loopback"].is_set(), "loopback allowlist did not permit the local fixture"
+    assert not accepted["nonloopback"].is_set(), "blocked non-loopback fixture received a connection"
 
 
 def test_provider_urlopen_rejects_remote_http_before_opening(monkeypatch):
