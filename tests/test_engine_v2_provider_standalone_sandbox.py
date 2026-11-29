@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from whaxon import security_launcher
 
 
@@ -142,6 +144,7 @@ def test_runner_uses_pinned_hosts_in_worker_runtime_directory(tmp_path, monkeypa
 
 def test_provider_store_outage_fails_before_upstream_socket(tmp_path, monkeypatch):
     import sqlite3
+    from types import SimpleNamespace
 
     import whaxon.core.provider_egress_broker as broker_module
     from whaxon.core.provider_egress_broker import ProviderEgressBroker
