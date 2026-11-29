@@ -28,6 +28,7 @@ def _claims(*, nonce=None, issued_at=1000, expires_at=1010):
         manifest_fingerprint="b" * 64,
         target="https://target.example.test/",
         target_digest="c" * 64,
+        request_digest="e" * 64,
         scope_digest="d" * 64,
         origin="https://api.example.test",
         method="POST",
