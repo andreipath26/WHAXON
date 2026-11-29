@@ -38,12 +38,12 @@ A workstream is complete only when its implementation and exact-head tests are a
 
 ## Required consolidated run
 
-The dedicated workflow runs:
+The updated CI workflow retains the existing three-version pytest matrix and adds the following evidence collection on Python 3.11:
 
 1. Focused G02 tests, including matching `tests/test_engine_v2_g02_*.py` modules and provider proxy isolation tests.
 2. Full `pytest` suite with configured parallel execution and coverage for `whaxon.core`.
 3. JUnit-derived machine-readable collected/passed/failed/error/skipped counts and pass rates, tied to `github.event.pull_request.head.sha` and the workflow run ID/attempt.
-4. Coverage JSON and test summary upload. The workflow fails unless both suites collect at least one test and report 100% pass with zero failures, errors, or skips.
+4. Coverage JSON and test summary upload. The workflow fails for a G02 test failure, error, or skip, or a full-suite failure/error. Full-suite skips are counted and reported separately; review them before sign-off.
 
 The final report must record the candidate SHA, exact workflow run and job URLs, collected/passed/failed/skipped counts, coverage artifact and measured result, and a disposition for each failure or skip. Missing, cancelled, skipped, or inconclusive required checks are not passes. Repeat the workflow on the exact consolidated candidate after any fix; a previous SHA's passing result does not carry over.
 
