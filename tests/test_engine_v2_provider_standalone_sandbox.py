@@ -24,6 +24,7 @@ def test_standalone_launcher_applies_deny_all_ip_policy_and_scrubs_environment(m
         "whaxon.cli", app_name="whaxon", argv=["--version"],
     ) == 0
     assert "--scope" in captured["command"]
+    assert "--wait" not in captured["command"]
     assert "--pipe" not in captured["command"]
     assert "--property=IPAddressDeny=any" in captured["command"]
     assert not any("IPAddressAllow=" in arg for arg in captured["command"])
@@ -67,3 +68,18 @@ def test_standalone_launcher_propagates_systemd_filter_failure(monkeypatch):
     assert security_launcher.run_hardened_entrypoint(
         "whaxon.cli", app_name="whaxon",
     ) == 1
+
+
+def test_windows_launcher_keeps_required_system_environment(monkeypatch):
+    monkeypatch.setattr(security_launcher.os, "name", "nt")
+    monkeypatch.setenv("SYSTEMROOT", r"C:\\Windows")
+    monkeypatch.setenv("WINDIR", r"C:\\Windows")
+    monkeypatch.setenv("COMSPEC", r"C:\\Windows\\System32\\cmd.exe")
+    monkeypatch.setenv("HTTP_PROXY", "http://attacker.invalid:8080")
+
+    environment = security_launcher._safe_environment()
+
+    assert environment["SYSTEMROOT"] == r"C:\\Windows"
+    assert environment["WINDIR"] == r"C:\\Windows"
+    assert environment["COMSPEC"] == r"C:\\Windows\\System32\\cmd.exe"
+    assert "HTTP_PROXY" not in environment
