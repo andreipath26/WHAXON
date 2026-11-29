@@ -152,8 +152,15 @@ class ProviderEgressBroker:
         method = payload.get("method")
         headers = payload.get("headers", {})
         encoded_body = payload.get("body", "")
+        expected_payload = payload.get("expected_claims")
         if not isinstance(token, str) or not isinstance(url, str) or not isinstance(headers, dict):
             raise ProviderEgressDenied("broker request is incomplete")
+        if not isinstance(expected_payload, dict):
+            raise ProviderEgressDenied("complete typed provider binding is required")
+        try:
+            expected_claims = ProviderCapabilityClaims(**expected_payload)
+        except (TypeError, ValueError) as exc:
+            raise ProviderEgressDenied("provider binding is malformed") from exc
         if not isinstance(method, str) or not isinstance(encoded_body, str):
             raise ProviderEgressDenied("broker request is malformed")
         try:
@@ -172,10 +179,13 @@ class ProviderEgressBroker:
             raise ProviderEgressDenied("provider URL is malformed") from exc
         if not host or parsed.username is not None or parsed.password is not None or parsed.fragment:
             raise ProviderEgressDenied("provider URL is invalid")
+        if (expected_claims.origin != origin or expected_claims.method != method
+                or expected_claims.path != path or expected_claims.port != port
+                or expected_claims.protocol != parsed.scheme):
+            raise ProviderEgressDenied("provider request differs from complete capability binding")
         claims = self.authority.verify(
             token,
-            expected={"origin": origin, "method": method, "path": path,
-                      "port": port, "protocol": parsed.scheme},
+            expected=expected_claims,
             nonce_store=self.nonce_store,
             revalidate=self.revalidate,
             allow_loopback_http=self.allow_loopback_http,
@@ -247,7 +257,7 @@ class ProviderBrokerClient:
         self.socket_path = socket_path
         self.timeout = timeout
 
-    def open(self, request, *, capability: str):
+    def open(self, request, *, authorization_context: ProviderAuthorizationContext):
         import urllib.error
         from urllib.response import addinfourl
         from io import BytesIO
@@ -255,7 +265,8 @@ class ProviderBrokerClient:
         parsed = urlsplit(request.full_url)
         body = request.data or b""
         payload = json.dumps({
-            "capability": capability,
+            "capability": authorization_context.capability,
+            "expected_claims": asdict(authorization_context.claims),
             "url": request.full_url,
             "method": request.get_method(),
             "headers": dict(request.header_items()),
