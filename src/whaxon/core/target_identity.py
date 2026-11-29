@@ -48,6 +48,11 @@ def _canonical_hostname(value: str) -> str:
     return ascii_host
 
 
+def _canonical_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    mapped = address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) else None
+    return mapped.compressed if mapped is not None else address.compressed
+
+
 def normalize_target(raw: object) -> tuple[str, str]:
     """Return canonical (host, kind): kind is host, ip, or url.
 
@@ -79,7 +84,7 @@ def normalize_target(raw: object) -> tuple[str, str]:
             except ValueError:
                 host = _canonical_hostname(host)
                 return (host, "url") if host else ("", "url")
-            return address.compressed, "url"
+            return _canonical_ip(address), "url"
         except (ValueError, UnicodeError):
             return "", "url"
 
@@ -99,7 +104,7 @@ def normalize_target(raw: object) -> tuple[str, str]:
             address = ipaddress.ip_address(literal)
             if address.version != 6 or "%" in literal:
                 return "", "host"
-            return address.compressed, "ip"
+            return _canonical_ip(address), "ip"
         except ValueError:
             return "", "host"
 
