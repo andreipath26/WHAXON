@@ -60,9 +60,9 @@ dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5", "mypy>=1.10", "build>=1
 # The loader in whaxon.adapters.registry discovers them at import time.
 
 [project.scripts]
-whaxon = "whaxon.cli:main"
-whaxon-tui = "whaxon.interfaces.tui.app:main"
-whaxon-gui = "whaxon.interfaces.gui.app:main"
+whaxon = "whaxon.security_launcher:cli_main"
+whaxon-tui = "whaxon.security_launcher:tui_main"
+whaxon-gui = "whaxon.security_launcher:gui_main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/whaxon"]
