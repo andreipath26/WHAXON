@@ -1183,7 +1183,9 @@ jobs:
           PYTHON_BIN="$(command -v python)"
           # Run every scanner in a fresh network namespace containing only lo.
           # The fixture and all provider child processes share this namespace.
-          sudo env "PATH=$PATH" WHAXON_EGRESS_ISOLATED=1 unshare --net -- /bin/bash -ceu '
+          sudo install -d -m 0700 -o root -g root /run/whaxon-ci-runtime
+          sudo env "PATH=$PATH" WHAXON_CORE_RUNTIME_DIR=/run/whaxon-ci-runtime \
+            WHAXON_EGRESS_ISOLATED=1 unshare --net -- /bin/bash -ceu '
             ip link set lo up
             exec "$1" tests/smoke_external_tools.py
           ' _ "$PYTHON_BIN"
