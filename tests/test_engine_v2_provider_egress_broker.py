@@ -327,3 +327,31 @@ def test_broker_rejects_request_body_or_header_drift_before_upstream(tmp_path):
         upstream.shutdown()
         upstream.server_close()
         upstream_thread.join(timeout=2)
+
+
+def test_loopback_health_probe_exemption_rejects_query_body_and_custom_headers(monkeypatch):
+    from urllib.request import Request
+
+    from whaxon.ai.providers.backends.base import BackendError, provider_urlopen
+
+    def forbidden_socket(*_args, **_kwargs):
+        raise AssertionError("non-health loopback requests must not create a socket")
+
+    monkeypatch.setattr("socket.socket", forbidden_socket)
+    invalid_requests = (
+        Request("http://127.0.0.1:11434/api/tags?exfil=1", method="GET"),
+        Request("http://127.0.0.1:11434/api/tags", data=b"prompt", method="GET"),
+        Request(
+            "http://127.0.0.1:11434/api/tags",
+            headers={"Authorization": "Bearer secret"},
+            method="GET",
+        ),
+        Request(
+            "http://127.0.0.1:11434/api/tags",
+            headers={"X-Private": "secret"},
+            method="GET",
+        ),
+    )
+    for request in invalid_requests:
+        with pytest.raises(BackendError, match="requires broker authorization|requires broker"):
+            provider_urlopen(request, allow_loopback_http=True)
