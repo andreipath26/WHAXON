@@ -30,6 +30,10 @@ RestrictNamespaces=true
 LockPersonality=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
+# Block worker and scanner egress by default. Operators must add the exact
+# authorized target and resolver IP ranges in a systemd drop-in before scans.
+IPAddressDeny=any
+IPAddressAllow=localhost
 
 [Install]
 WantedBy=multi-user.target
