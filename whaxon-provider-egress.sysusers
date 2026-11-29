@@ -1,0 +1,4 @@
+# Dedicated unprivileged identity for the authorization-aware egress broker.
+g whaxon-egress
+u whaxon-egress - "WHAXON provider egress broker" /var/lib/whaxon-egress
+m whaxon whaxon-egress
