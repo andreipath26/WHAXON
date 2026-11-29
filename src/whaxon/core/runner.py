@@ -18,7 +18,7 @@ from .events import (
     JobOutput,
     JobStarted,
 )
-from .scope import OutOfScopeError
+from .scope import OutOfScopeError, ScopeMatch
 
 
 class _NullVulnDB:
@@ -33,7 +33,7 @@ class ToolRunner:
     def __init__(self, bus: EventBus, catalog=None, scope=None, route_resolver=None, vulndb=None) -> None:
         self._bus = bus
         self._catalog = catalog
-        self._scope = scope  # optional ScopeManager
+        self._scope = scope  # required by every network execution entry point
         self._route_resolver = route_resolver  # optional callable(target_host) -> Route | None
         self._vulndb = vulndb  # optional VulnDB, used to resolve severity from CVSS
         self._session_lookup = None
@@ -62,13 +62,23 @@ class ToolRunner:
         """Bind persisted session metadata used for dispatch-time authorization."""
         self._session_lookup = lookup
 
-    def _check_execution_scope(self, target: str):
+    def _check_execution_scope(self, target: str) -> ScopeMatch:
+        """Resolve authorization through the shared V2 execution scope gate.
+
+        Compatibility with the legacy generic check method is deliberately
+        excluded here: it does not bind DNS resolution to an execution
+        destination. Missing services, storage failures, and malformed
+        decisions all fail closed before side effects.
+        """
         if self._scope is None:
-            return None
+            raise RuntimeError("execution authorization service is unavailable")
         checker = getattr(self._scope, "check_for_execution", None)
-        if callable(checker):
-            return checker(target)
-        return self._scope.check(target)
+        if not callable(checker):
+            raise RuntimeError("V2 execution authorization service is unavailable")
+        decision = checker(target)
+        if not isinstance(decision, ScopeMatch) or type(decision.allowed) is not bool:
+            raise RuntimeError("V2 execution authorization returned an invalid decision")
+        return decision
 
     @staticmethod
     def _session_host(value: object) -> str:
@@ -97,10 +107,9 @@ class ToolRunner:
         host = self._session_host(value)
         if not host:
             raise ValueError(f"cannot authorize Metasploit session: {source} host is missing")
-        if self._scope is not None:
-            match = self._check_execution_scope(host)
-            if not match.allowed:
-                raise OutOfScopeError(host, match.reason, match.matched_rule)
+        match = self._check_execution_scope(host)
+        if match.allowed is not True:
+            raise OutOfScopeError(host, match.reason, match.matched_rule)
         return host
 
     def _authorize_pivot_route(
@@ -295,12 +304,12 @@ class ToolRunner:
     ) -> str:
         """High-level: run a catalog tool against a target.
 
-        If a scope is bound and the target is out of scope, raises
-        OutOfScopeError unless allow_out_of_scope=True.
+        V2 scope authorization is mandatory. A missing/unavailable service
+        blocks execution. Out-of-scope targets raise OutOfScopeError unless an
+        explicit, auditable override is provided.
         """
-        if self._scope is not None:
-            match = self._check_execution_scope(target)
-            hard_deny = getattr(match, "overridable", True) is False
+        match = self._check_execution_scope(target)
+        hard_deny = match.overridable is False
             if not match.allowed and (hard_deny or not allow_out_of_scope):
                 from .events import CoverageSkipped
                 jid = job_id or uuid.uuid4().hex[:12]
@@ -362,29 +371,30 @@ class ToolRunner:
         # Re-authorize immediately before process creation. This catches an
         # engagement scope tightened while route discovery or argv preparation
         # was in progress; the initial check above remains the early gate.
-        if self._scope is not None:
-            final_match = self._check_execution_scope(target)
-            if not final_match.allowed:
-                if not allow_out_of_scope:
-                    from .events import CoverageSkipped
-                    jid = job_id or uuid.uuid4().hex[:12]
-                    self._bus.publish(CoverageSkipped(
-                        job_id=jid, tool_id=tool_id, target=target,
-                        kind="scope_blocked",
-                        detail=final_match.reason or "out of scope",
-                        phase=phase,
-                    ))
-                    raise OutOfScopeError(
-                        target, final_match.reason, final_match.matched_rule
-                    )
-                from .override_log import log_override
-                scope_path = getattr(self._scope, "path", None)
-                if scope_path is None or not log_override(
-                    scope_path.parent, tool_id, target
-                ):
-                    raise RuntimeError(
-                        "scope override could not be audited; refusing out-of-scope execution"
-                    )
+        final_match = self._check_execution_scope(target)
+        if final_match.allowed is not True:
+            hard_deny = final_match.overridable is False
+            if hard_deny or not allow_out_of_scope:
+                from .events import CoverageSkipped
+                jid = job_id or uuid.uuid4().hex[:12]
+                self._bus.publish(CoverageSkipped(
+                    job_id=jid, tool_id=tool_id, target=target,
+                    kind="scope_blocked",
+                    detail=final_match.reason or "out of scope",
+                    phase=phase,
+                ))
+                raise OutOfScopeError(
+                    target, final_match.reason, final_match.matched_rule,
+                    overridable=not hard_deny,
+                )
+            from .override_log import log_override
+            scope_path = getattr(self._scope, "path", None)
+            if scope_path is None or not log_override(
+                scope_path.parent, tool_id, target
+            ):
+                raise RuntimeError(
+                    "scope override could not be audited; refusing out-of-scope execution"
+                )
 
         try:
             argv = self.build_argv(tool_id, effective_target, extra_args=extra_args, outfile=outfile)
@@ -485,10 +495,9 @@ class ToolRunner:
             or any(ch in command for ch in "\r\n\0")
         ):
             return "[error] invalid SMB session identity or command"
-        if self._scope is not None:
-            match = self._check_execution_scope(host)
-            if not match.allowed:
-                raise OutOfScopeError(host, match.reason, match.matched_rule)
+        match = self._check_execution_scope(host)
+        if match.allowed is not True:
+            raise OutOfScopeError(host, match.reason, match.matched_rule)
         password = _os.environ.get("WHAXON_SMB_PASS", "")
         if not password:
             return "[error] WHAXON_SMB_PASS not set"
@@ -562,10 +571,9 @@ class ToolRunner:
             or any(ch in str(session_id) for ch in "\r\n\0")
         ):
             return "[error] invalid WMI session identity"
-        if self._scope is not None:
-            match = self._check_execution_scope(host)
-            if not match.allowed:
-                raise OutOfScopeError(host, match.reason, match.matched_rule)
+        match = self._check_execution_scope(host)
+        if match.allowed is not True:
+            raise OutOfScopeError(host, match.reason, match.matched_rule)
         password = _os.environ.get("WHAXON_WMI_PASS") or _os.environ.get("WHAXON_SMB_PASS", "")
         if not password:
             return "[error] WHAXON_WMI_PASS not set (and WHAXON_SMB_PASS empty)"
@@ -624,10 +632,9 @@ class ToolRunner:
             if tail.isdigit():
                 user_host, port = head, tail
         host = user_host.split("@", 1)[-1]
-        if self._scope is not None:
-            match = self._check_execution_scope(host)
-            if not match.allowed:
-                raise OutOfScopeError(host, match.reason, match.matched_rule)
+        match = self._check_execution_scope(host)
+        if match.allowed is not True:
+            raise OutOfScopeError(host, match.reason, match.matched_rule)
         argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new"]
         if port:
             argv += ["-p", port]
