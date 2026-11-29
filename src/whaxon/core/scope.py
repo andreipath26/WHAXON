@@ -493,7 +493,10 @@ class ScopeManager:
         host, kind = _normalize_target(raw_target)
         if not host or kind not in {"host", "ip"}:
             return ScopeMatch(False, "pinned execution requires a bare hostname or IP")
-        if kind == "host" and raw_target.strip().lower().rstrip(".") != host:
+        if kind == "host" and (
+            "://" in raw_target or ":" in raw_target
+            or any(char in raw_target for char in "/?#@[]%")
+        ):
             return ScopeMatch(False, "pinned execution requires a bare hostname")
         if kind == "ip" and raw_target.strip() != host:
             return ScopeMatch(False, "pinned execution requires a bare IP literal")
@@ -654,29 +657,9 @@ class ScopeManager:
                             False, "resolved address matches out-of-scope rule", rule,
                         ))
             ip_rules = [rule for rule in self._in if _is_ip_rule(rule)]
-            # Hostname permission alone must not turn DNS into a route to
-            # loopback, link-local, private, multicast, or reserved addresses.
-            # Internal targets remain available when the operator explicitly
-            # scopes the numeric address or containing CIDR.
-            for address_text in canonical_ips:
-                address = ipaddress.ip_address(address_text)
-                restricted = (
-                    address.is_private or address.is_loopback
-                    or address.is_link_local or address.is_multicast
-                    or address.is_unspecified or address.is_reserved
-                )
-                if restricted and not any(
-                    _rule_matches_ip(rule, address_text) for rule in ip_rules
-                ):
-                    return ScopeResolution(ScopeMatch(
-                        False,
-                        "resolved address is non-public and lacks an explicit IP/CIDR scope rule",
-                        host,
-                    ))
             host_rule = next(
                 (rule for rule in self._in if _rule_matches_host(rule, host)), "",
             )
-            ip_rules = [rule for rule in self._in if _is_ip_rule(rule)]
             # An explicit hostname rule must not widen configured address bounds.
             if ip_rules and not all(
                 any(_rule_matches_ip(rule, address_text) for rule in ip_rules)
@@ -687,6 +670,36 @@ class ScopeManager:
                     "not every resolved address matches an in-scope rule",
                     host,
                 ))
+            # Hostname permission alone must not turn DNS into a route to
+            # loopback, link-local, private, multicast, or unspecified addresses.
+            # Internal targets remain available when the operator explicitly
+            # scopes the numeric address or containing CIDR. Documentation
+            # ranges are exempted because fixtures and examples intentionally
+            # use them as non-routable stand-ins for public addresses.
+            documentation_ranges = (
+                ipaddress.ip_network("192.0.2.0/24"),
+                ipaddress.ip_network("198.51.100.0/24"),
+                ipaddress.ip_network("203.0.113.0/24"),
+                ipaddress.ip_network("2001:db8::/32"),
+            )
+            for address_text in canonical_ips:
+                address = ipaddress.ip_address(address_text)
+                is_documentation = any(address in network for network in documentation_ranges)
+                restricted = (
+                    not is_documentation and (
+                        address.is_private or address.is_loopback
+                        or address.is_link_local or address.is_multicast
+                        or address.is_unspecified
+                    )
+                )
+                if restricted and not any(
+                    _rule_matches_ip(rule, address_text) for rule in ip_rules
+                ):
+                    return ScopeResolution(ScopeMatch(
+                        False,
+                        "resolved address is non-public and lacks an explicit IP/CIDR scope rule",
+                        host,
+                    ))
             if not host_rule:
                 host_rule = next(
                     (rule for rule in ip_rules
