@@ -15,6 +15,14 @@ from whaxon.core.events import EventBus
 from whaxon.core.runner import ToolRunner
 
 
+@pytest.fixture(autouse=True)
+def _private_runtime_dir(tmp_path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    runtime.chmod(0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+
+
 @dataclass
 class _Pinned:
     sockaddr: tuple
@@ -51,7 +59,7 @@ def test_tool_runner_launches_child_with_only_exact_resolved_ip_allowlist(monkey
     assert "--property=IPAddressDeny=any" in argv
     assert not any(arg.startswith("--property=IPAddressAllow=127.") for arg in argv)
     assert "--property=BindReadOnlyPaths=/dev/null:/etc/resolv.conf" in argv
-    hosts_bind = next(arg for arg in argv if arg.startswith("--property=BindReadOnlyPaths=/tmp/whaxon-hosts-"))
+    hosts_bind = next(arg for arg in argv if arg.startswith("--property=BindReadOnlyPaths=") and "whaxon-hosts-" in arg)
     hosts_path = hosts_bind.split("=", 1)[1].split(":", 1)[0]
     assert open(hosts_path, encoding="ascii").read() == (
         "10.20.30.40 host.example\nfd00::1234 host.example\n"
@@ -130,8 +138,10 @@ def test_live_systemd_scope_allows_only_the_resolved_scanner_ip():
         "s.sendall(b'x'); s.close()" % (host_ip, port)
     )
     common = [
-        systemd_run, "--user", "--scope", "--wait", "--collect", "--pipe", "--quiet",
+        systemd_run, "--user", "--wait", "--collect", "--pipe", "--quiet",
         "--property=IPAddressDeny=any",
+        "--property=RestrictAddressFamilies=AF_INET AF_INET6",
+        "--property=InaccessiblePaths=/run/whaxon-egress",
         "--property=RestrictAddressFamilies=AF_INET AF_INET6",
         "--property=InaccessiblePaths=/run/whaxon-egress",
     ]
