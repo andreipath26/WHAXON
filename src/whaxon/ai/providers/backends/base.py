@@ -51,13 +51,6 @@ def validate_provider_endpoint(host: str, *, allow_loopback_http: bool = False) 
     return host.rstrip("/")
 
 
-class _RejectProviderRedirect:
-    """Prevent authenticated provider POSTs from crossing configured origins."""
-
-    def redirect_request(self, request, fp, code, msg, headers, newurl):
-        return None
-
-
 def provider_urlopen(request, *, timeout: float = 60.0):
     """Open a provider request without ambient proxies or cross-origin redirects.
 
