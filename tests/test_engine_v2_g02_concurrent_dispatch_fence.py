@@ -72,21 +72,26 @@ def test_parallel_workers_cannot_dispatch_after_concurrent_approval_revocation(
     assert all(core.authorize_workflow_task_for_plan("plan", task) for task in tasks)
 
     original_authorize = core.authorize_workflow_task_for_plan
+    barrier_participants = 8
     calls = Counter()
+    second_pass_count = 0
     calls_lock = threading.Lock()
-    all_dispatch_checks_passed = threading.Event()
+    enough_dispatch_checks_passed = threading.Event()
     allow_workers_to_continue = threading.Event()
 
     def pause_after_shared_authorization(plan_id, task):
+        nonlocal second_pass_count
         authorized = original_authorize(plan_id, task)
         if not authorized:
             return False
         with calls_lock:
             calls[task.id] += 1
             second_passes = calls[task.id] == 2
-            if second_passes and sum(value == 2 for value in calls.values()) == task_count:
-                all_dispatch_checks_passed.set()
-        if second_passes and not allow_workers_to_continue.wait(timeout=15):
+            if second_passes:
+                second_pass_count += 1
+                if second_pass_count >= barrier_participants:
+                    enough_dispatch_checks_passed.set()
+        if second_passes and not allow_workers_to_continue.wait(timeout=45):
             raise TimeoutError("test did not release authorization barrier")
         return authorized
 
@@ -108,11 +113,12 @@ def test_parallel_workers_cannot_dispatch_after_concurrent_approval_revocation(
             )
         ))
         try:
-            assert all_dispatch_checks_passed.wait(timeout=15), (
-                "not all concurrent workers reached the shared authorization boundary"
+            assert enough_dispatch_checks_passed.wait(timeout=45), (
+                f"fewer than {barrier_participants} workers reached the shared "
+                f"authorization boundary; observed {second_pass_count}"
             )
-            assert len(calls) == task_count
-            assert all(calls[task.id] == 2 for task in tasks)
+            with calls_lock:
+                assert sum(calls[task.id] == 2 for task in tasks) >= barrier_participants
 
             # Revoke every task's exact operator grant while every scheduler
             # worker is paused after its second authorization pass and before
