@@ -26,13 +26,12 @@ def _has_user_manager() -> bool:
 
 
 def run_hardened_entrypoint(module: str, *, app_name: str, argv=None) -> int:
-    """Run a supported standalone UI inside a deny-all-IP transient systemd scope.
+    """Launch a standalone UI under systemd IP denial when its user manager exists.
 
-    Failure to find or apply the OS network policy stops startup. The child
-    imports the actual UI entrypoint directly, so an environment marker cannot
-    be spoofed to skip the wrapper.
+    Local/read-only UI commands remain available without systemd. In that case,
+    provider requests still require the dedicated authorization-aware broker and
+    scanner process creation still requires its per-task systemd IP allowlist.
     """
-    systemd_run = shutil.which("systemd-run")
     arguments = list(sys.argv[1:] if argv is None else argv)
     code = (
         "import sys; "
@@ -40,12 +39,15 @@ def run_hardened_entrypoint(module: str, *, app_name: str, argv=None) -> int:
         f"from {module} import main; "
         "main()"
     )
-    command = [
-        systemd_run, "--user", "--scope", "--wait", "--collect", "--pipe",
-        "--quiet", "--property=IPAddressDeny=any",
-        "--",
-        sys.executable, "-c", code,
-    ]
+    systemd_run = shutil.which("systemd-run")
+    if systemd_run and _has_user_manager():
+        command = [
+            systemd_run, "--user", "--scope", "--wait", "--collect",
+            "--quiet", "--property=IPAddressDeny=any",
+            "--", sys.executable, "-c", code,
+        ]
+    else:
+        command = [sys.executable, "-c", code]
     result = subprocess.run(command, env=_safe_environment(), check=False)
     return int(result.returncode)
 
