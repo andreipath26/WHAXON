@@ -123,3 +123,74 @@ def test_e4_audit_refuses_ambiguous_unconfigured_alternatives():
     second = _Provider("trusted.second")
     with pytest.raises(ValueError, match="ambiguous bound capability"):
         BoundProviderRouter((first, second))
+
+
+def test_e4_resolve_task_enforces_input_schema_contract():
+    manifest = CapabilityManifest(
+        "network.services.discover", "trusted.schema", "v1", ("local_process",),
+        permissions=("network.scan",), impact="moderate",
+        input_schema={"type": "object", "required": ["port_range"]},
+    )
+    provider = _Provider("trusted.schema")
+    provider.manifest = manifest
+    router = BoundProviderRouter((provider,))
+
+    # Missing required port_range input
+    invalid_task = WorkflowTask(
+        "scan", "network.services.discover", "192.0.2.10",
+        inputs={}, permissions=("network.scan",), impact="moderate",
+    )
+    with pytest.raises(CapabilityUnavailable, match="task inputs violate the selected provider contract"):
+        router.resolve_task(invalid_task)
+
+    # Valid input succeeds
+    valid_task = WorkflowTask(
+        "scan", "network.services.discover", "192.0.2.10",
+        inputs={"port_range": "1-1024"}, permissions=("network.scan",), impact="moderate",
+    )
+    resolution = router.resolve_task(valid_task)
+    assert resolution.manifest.fingerprint == manifest.fingerprint
+
+
+def test_e4_dispatch_rejects_identity_mismatch_and_contract_violation():
+    import asyncio
+
+    manifest = CapabilityManifest(
+        "network.services.discover", "trusted.identity", "v1", ("local_process",),
+        permissions=("network.scan",), impact="moderate",
+        output_schema={"type": "object", "required": ["provider_id", "status"]},
+    )
+    provider = _Provider("trusted.identity")
+    provider.manifest = manifest
+
+    router = BoundProviderRouter((provider,))
+    task = WorkflowTask(
+        "scan", "network.services.discover", "192.0.2.10",
+        permissions=("network.scan",), impact="moderate",
+    )
+
+    # Injected identity mismatch
+    async def bad_identity_dispatch(_task):
+        return {
+            "provider_id": "spoofed.provider",
+            "provider_version": manifest.provider_version,
+            "manifest_fingerprint": manifest.fingerprint,
+        }
+
+    provider.dispatch = bad_identity_dispatch
+    with pytest.raises(RuntimeError, match="provider result identity does not match resolved manifest"):
+        asyncio.run(router.dispatch(task))
+
+    # Injected output contract schema violation
+    async def bad_schema_dispatch(_task):
+        return {
+            "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
+            "manifest_fingerprint": manifest.fingerprint,
+            # missing required "status" field
+        }
+
+    provider.dispatch = bad_schema_dispatch
+    with pytest.raises(RuntimeError, match="provider result violates its declared output contract"):
+        asyncio.run(router.dispatch(task))
+
