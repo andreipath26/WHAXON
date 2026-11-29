@@ -6,7 +6,7 @@ import os
 import urllib.error
 import urllib.request
 
-from .base import BackendError, LLMBackend
+from .base import BackendError, LLMBackend, validate_provider_endpoint
 
 DEFAULT_HOST = "http://127.0.0.1:11434"
 
@@ -16,7 +16,7 @@ class OllamaBackend(LLMBackend):
 
     def __init__(self, model: str, host: str | None = None, **options) -> None:
         super().__init__(model, **options)
-        self.host = (host or os.environ.get("WHAXON_OLLAMA_HOST") or DEFAULT_HOST).rstrip("/")
+        self.host = validate_provider_endpoint((host or os.environ.get("WHAXON_OLLAMA_HOST") or DEFAULT_HOST), allow_loopback_http=True)
 
     def chat(self, messages, timeout=180.0):
         payload = {
