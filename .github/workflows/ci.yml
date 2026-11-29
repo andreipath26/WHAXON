@@ -1486,15 +1486,20 @@ jobs:
       - name: Provision user manager and local Unix DNS resolver
         run: |
           set -euo pipefail
+          uid=0
+          trap 'rc=$?; echo "egress probe provisioning failed at: ${BASH_COMMAND}"; sudo systemctl --no-pager status systemd-resolved "user-runtime-dir@${uid}.service" "user@${uid}.service" || true; sudo journalctl -u systemd-resolved -u "user-runtime-dir@${uid}.service" -u "user@${uid}.service" --no-pager -n 80 || true; exit "$rc"' ERR
+          sudo apt-get update
+          sudo apt-get install -y libnss-resolve
           sudo useradd --system --create-home --home-dir /var/lib/whaxon-user --shell /usr/sbin/nologin whaxon
+          uid="$(id -u whaxon)"
           sudo loginctl enable-linger whaxon
           sudo systemctl start systemd-resolved
           # Use the AF_UNIX systemd-resolved NSS module so the constrained
           # worker can resolve names without opening IP sockets.
           sudo sed -i -E 's/^hosts:.*/hosts: files resolve dns/' /etc/nsswitch.conf
           test -S /run/systemd/resolve/io.systemd.Resolve
+          getent ahosts example.com
           sudo install -D -m 0644 scripts/ci/worker_scope_egress_probe.py /usr/local/libexec/whaxon-worker-egress-probe.py
-          uid="$(id -u whaxon)"
           sudo systemctl start "user-runtime-dir@$uid.service" "user@$uid.service"
           for attempt in $(seq 1 40); do
             if [[ -S "/run/user/$uid/bus" ]]; then
