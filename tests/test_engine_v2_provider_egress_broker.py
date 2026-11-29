@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request
@@ -79,11 +80,11 @@ def test_provider_request_is_served_by_unix_socket_broker(tmp_path):
         issuer="test-broker",
         audience="provider-egress",
     )
-    token = authority.issue(claims, allow_loopback_http=True)
     broker = ProviderEgressBroker(
         str(tmp_path / "egress.sock"),
         authority=authority,
         nonce_store=SqliteCapabilityNonceStore(tmp_path / "nonces.sqlite"),
+        grant_resolver=lambda *_args: claims,
         revalidate=lambda current: current == claims,
         allow_loopback_http=True,
     )
@@ -101,10 +102,8 @@ def test_provider_request_is_served_by_unix_socket_broker(tmp_path):
             headers={"Content-type": "application/json"},
             method="POST",
         )
-        context = ProviderAuthorizationContext(
-            capability=token, socket_path=str(tmp_path / "egress.sock"), claims=claims,
-        )
-        with ProviderBrokerClient(str(tmp_path / "egress.sock")).open(
+        context = ProviderAuthorizationContext("plan", "task", "attempt")
+        with ProviderBrokerClient(str(tmp_path / "egress.sock"), expected_broker_uid=os.getuid()).open(
             req, authorization_context=context,
         ) as response:
             response_body = response.read()
@@ -138,6 +137,7 @@ def test_revoked_provider_capability_never_opens_upstream_socket(tmp_path):
         str(tmp_path / "revoked.sock"),
         authority=authority,
         nonce_store=SqliteCapabilityNonceStore(tmp_path / "revoked-nonces.sqlite"),
+        grant_resolver=lambda *_args: claims,
         revalidate=lambda _current: False,
         allow_loopback_http=True,
     )
@@ -150,11 +150,9 @@ def test_revoked_provider_capability_never_opens_upstream_socket(tmp_path):
                 break
             time.sleep(0.01)
         req = Request(origin + claims.path, data=body, method="POST")
-        context = ProviderAuthorizationContext(
-            capability=token, socket_path=str(tmp_path / "revoked.sock"), claims=claims,
-        )
+        context = ProviderAuthorizationContext("plan", "task", "attempt")
         with pytest.raises(Exception, match="denied"):
-            ProviderBrokerClient(str(tmp_path / "revoked.sock")).open(
+            ProviderBrokerClient(str(tmp_path / "revoked.sock"), expected_broker_uid=os.getuid()).open(
                 req, authorization_context=context,
             )
         assert _StubProviderHandler.hits == 0
@@ -205,6 +203,7 @@ def test_revocation_observed_at_connect_boundary(tmp_path, monkeypatch):
         str(tmp_path / "boundary.sock"),
         authority=authority,
         nonce_store=SqliteCapabilityNonceStore(tmp_path / "boundary-nonces.sqlite"),
+        grant_resolver=lambda *_args: claims,
         revalidate=revalidate,
         allow_loopback_http=True,
     )
@@ -217,11 +216,9 @@ def test_revocation_observed_at_connect_boundary(tmp_path, monkeypatch):
                 break
             time.sleep(0.01)
         request = Request(origin + claims.path, data=body, method="POST")
-        context = ProviderAuthorizationContext(
-            capability=token, socket_path=str(tmp_path / "boundary.sock"), claims=claims,
-        )
+        context = ProviderAuthorizationContext("plan", "task", "attempt")
         with pytest.raises(Exception, match="denied"):
-            ProviderBrokerClient(str(tmp_path / "boundary.sock")).open(
+            ProviderBrokerClient(str(tmp_path / "boundary.sock"), expected_broker_uid=os.getuid()).open(
                 request, authorization_context=context,
             )
         assert len(checks) == 3
@@ -254,6 +251,7 @@ def test_unix_broker_rejects_unapproved_peer_uid(tmp_path):
         str(tmp_path / "peer.sock"),
         authority=authority,
         nonce_store=SqliteCapabilityNonceStore(tmp_path / "peer-nonces.sqlite"),
+        grant_resolver=lambda *_args: claims,
         revalidate=lambda _claims: True,
         allow_loopback_http=True,
         allowed_client_uids={os.getuid() + 1},
@@ -267,11 +265,9 @@ def test_unix_broker_rejects_unapproved_peer_uid(tmp_path):
                 break
             time.sleep(0.01)
         request = Request(origin + claims.path, data=body, method="POST")
-        context = ProviderAuthorizationContext(
-            capability=token, socket_path=str(tmp_path / "peer.sock"), claims=claims,
-        )
+        context = ProviderAuthorizationContext("plan", "task", "attempt")
         with pytest.raises(Exception):
-            ProviderBrokerClient(str(tmp_path / "peer.sock")).open(
+            ProviderBrokerClient(str(tmp_path / "peer.sock"), expected_broker_uid=os.getuid()).open(
                 request, authorization_context=context,
             )
         assert _StubProviderHandler.hits == 0
@@ -303,6 +299,7 @@ def test_broker_rejects_request_body_or_header_drift_before_upstream(tmp_path):
         str(tmp_path / "drift.sock"),
         authority=authority,
         nonce_store=SqliteCapabilityNonceStore(tmp_path / "drift-nonces.sqlite"),
+        grant_resolver=lambda *_args: claims,
         revalidate=lambda current: current == claims,
         allow_loopback_http=True,
     )
@@ -314,15 +311,13 @@ def test_broker_rejects_request_body_or_header_drift_before_upstream(tmp_path):
             if (tmp_path / "drift.sock").exists():
                 break
             time.sleep(0.01)
-        context = ProviderAuthorizationContext(
-            capability=token, socket_path=str(tmp_path / "drift.sock"), claims=claims,
-        )
+        context = ProviderAuthorizationContext("plan", "task", "attempt")
         for request in (
             Request(origin + claims.path, data=b"modified", headers=authorized_headers, method="POST"),
             Request(origin + claims.path, data=authorized_body, headers={"X-Other": "value"}, method="POST"),
         ):
             with pytest.raises(Exception, match="denied"):
-                ProviderBrokerClient(str(tmp_path / "drift.sock")).open(
+                ProviderBrokerClient(str(tmp_path / "drift.sock"), expected_broker_uid=os.getuid()).open(
                     request, authorization_context=context,
                 )
         assert _StubProviderHandler.hits == 0
