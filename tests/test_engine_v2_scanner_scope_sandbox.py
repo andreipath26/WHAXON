@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import ipaddress
-import os
 import shutil
 import socket
 import subprocess
 import sys
 import threading
+import time
+import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -61,7 +63,7 @@ def test_tool_runner_launches_child_with_only_exact_resolved_ip_allowlist(monkey
     assert "--property=BindReadOnlyPaths=/dev/null:/etc/resolv.conf" in argv
     hosts_bind = next(arg for arg in argv if arg.startswith("--property=BindReadOnlyPaths=") and "whaxon-hosts-" in arg)
     hosts_path = hosts_bind.split("=", 1)[1].split(":", 1)[0]
-    assert open(hosts_path, encoding="ascii").read() == (
+    assert Path(hosts_path).read_text(encoding="ascii") == (
         "10.20.30.40 host.example\nfd00::1234 host.example\n"
     )
     assert "--property=IPAddressAllow=10.20.30.40/32" in argv
@@ -146,7 +148,7 @@ def test_live_systemd_scope_allows_only_the_resolved_scanner_ip():
         "--property=InaccessiblePaths=/run/whaxon-egress",
     ]
     allowed = subprocess.run(
-        common + [f"--property=IPAddressAllow={host_ip}/32", "--", sys.executable, "-c", probe],
+        [*common, f"--property=IPAddressAllow={host_ip}/32", "--", sys.executable, "-c", probe],
         capture_output=True, timeout=15, check=False,
     )
     if allowed.returncode != 0:
@@ -158,7 +160,7 @@ def test_live_systemd_scope_allows_only_the_resolved_scanner_ip():
     # A second connection to the same non-loopback listener must be denied
     # when the task's exact pin is absent from the transient scope.
     denied = subprocess.run(
-        common + ["--", sys.executable, "-c", probe],
+        [*common, "--", sys.executable, "-c", probe],
         capture_output=True, timeout=15, check=False,
     )
     time.sleep(0.3)
@@ -231,8 +233,6 @@ def test_explicit_scope_pinned_loopback_is_the_only_loopback_allow(monkeypatch):
 
 
 def test_worker_service_denies_direct_network_and_configures_user_manager():
-    from pathlib import Path
-
     unit = Path("whaxon-workflow-worker.service").read_text(encoding="utf-8")
     assert "IPAddressDeny=any" in unit
     assert "RestrictAddressFamilies=AF_UNIX" in unit
