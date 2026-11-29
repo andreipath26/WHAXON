@@ -12,8 +12,8 @@ import uuid
 import pytest
 
 from whaxon.ai.providers.backends.base import validate_provider_endpoint
-from whaxon.ai.providers.backends.openai import OpenAIBackend
 from whaxon.ai.providers.backends.ollama import OllamaBackend
+from whaxon.ai.providers.backends.openai import OpenAIBackend
 
 
 @pytest.mark.parametrize(
@@ -202,10 +202,11 @@ def test_systemd_egress_filter_allows_loopback_and_denies_other_addresses_when_s
     )
     unit_name = "whaxon-g02-egress-" + uuid.uuid4().hex[:12]
     result = subprocess.run(
-        command_prefix + [
-            shutil.which("systemd-run"), "--quiet", "--wait", "--pipe", "--collect",
-            "--unit=" + unit_name, "-p", "IPAddressDeny=any", "-p",
-            "IPAddressAllow=localhost", "--", shutil.which("python3"), "-c", probe,
+        [
+            *command_prefix, shutil.which("systemd-run"), "--quiet", "--wait",
+            "--pipe", "--collect", "--unit=" + unit_name, "-p",
+            "IPAddressDeny=any", "-p", "IPAddressAllow=localhost", "--",
+            shutil.which("python3"), "-c", probe,
         ], capture_output=True, text=True, timeout=20,
     )
     thread.join(timeout=6)
