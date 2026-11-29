@@ -23,8 +23,18 @@ services:
       WHAXON_DATA: /data
       HOME: /tmp
       WHAXON_V2_EXTERNAL_WORKER: "1"
+      WHAXON_ALLOW_INSECURE_HTTP: "1"
       WHAXON_AUTH_USER: ${WHAXON_AUTH_USER:?Set a non-default WHAXON_AUTH_USER}
       WHAXON_AUTH_PASS: ${WHAXON_AUTH_PASS:?Set a strong unique WHAXON_AUTH_PASS}
+    command:
+      - gunicorn
+      - --bind
+      - 0.0.0.0:5001
+      - --workers
+      - "2"
+      - --access-logfile
+      - "-"
+      - "whaxon.interfaces.web.server:create_app_factory(host='0.0.0.0')"
     volumes:
       - e5-state:/data
     ports:
