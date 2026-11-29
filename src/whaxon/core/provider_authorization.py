@@ -289,3 +289,18 @@ def create_provider_capability_nonce() -> str:
 
 # Backward-compatible spelling used by early capability callers.
 ProviderAuthorizationClaims = ProviderCapabilityClaims
+
+
+@dataclass(frozen=True)
+class ProviderAuthorizationContext:
+    """Runtime-only broker capability; never serialize into workflow task data."""
+
+    capability: str
+    socket_path: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.capability, str) or not self.capability:
+            raise ValueError("provider capability is required")
+        if not isinstance(self.socket_path, str) or not self.socket_path.startswith("/"):
+            raise ValueError("provider broker must use an absolute Unix socket path")
+
