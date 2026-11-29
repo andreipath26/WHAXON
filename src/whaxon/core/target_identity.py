@@ -113,7 +113,7 @@ def normalize_target(raw: object) -> tuple[str, str]:
         return "", "host"
     try:
         address = ipaddress.ip_address(candidate)
-        return address.compressed, "ip"
+        return _canonical_ip(address), "ip"
     except ValueError:
         pass
 
