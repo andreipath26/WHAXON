@@ -1502,8 +1502,7 @@ jobs:
           getent ahosts example.com
           sudo install -D -m 0644 scripts/ci/worker_scope_egress_probe.py /usr/local/libexec/whaxon-worker-egress-probe.py
           sudo systemctl start "user-runtime-dir@$uid.service" "user@$uid.service"
-          sudo -u whaxon env XDG_RUNTIME_DIR="/run/user/$uid" \
-            systemctl --user start dbus.socket
+          sudo systemctl --machine=whaxon@.host --user start dbus.socket
           for attempt in $(seq 1 40); do
             if [[ -S "/run/user/$uid/bus" ]]; then
               break
