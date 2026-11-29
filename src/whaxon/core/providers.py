@@ -65,18 +65,24 @@ _PROVIDER_ENVIRONMENT_KEYS = frozenset({
 })
 
 
-def _provider_process_environment() -> dict[str, str]:
+def _provider_process_environment(*, isolated_home: str | None = None) -> dict[str, str]:
     """Build a minimal environment for a catalog scanner subprocess.
 
-    This prevents ambient proxy routing and secret/configuration leakage. It
-    does not sandbox network syscalls: deployment still needs an OS/container
-    egress policy that permits only the approved target and required services.
+    This prevents ambient proxy routing and secret/configuration leakage. A
+    caller may provide a fresh private HOME for tools that require one; the
+    caller owns its creation and cleanup. This does not sandbox network
+    syscalls: deployment still needs an OS/container egress policy.
     """
-    return {
+    environment = {
         key: value
         for key, value in os.environ.items()
         if key.upper() in _PROVIDER_ENVIRONMENT_KEYS
     }
+    if isolated_home is not None:
+        if not isinstance(isolated_home, str) or not isolated_home:
+            raise ValueError("isolated provider home must be a non-empty path")
+        environment["HOME"] = isolated_home
+    return environment
 
 
 _HOST_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
@@ -457,14 +463,20 @@ class CatalogAdapterProvider:
             job_id, binding_manifest or expected,
         )
         timeout_s = min(float(task.timeout_s), expected.timeout_s)
-        returned_id = await self.runner.run_tool(
-            tool_id=tool_id,
-            target=task.target,
-            job_id=job_id,
-            timeout_s=timeout_s,
-            env=_provider_process_environment(),
-            phase="workflow",
-        )
+        # Give tools a private empty HOME instead of inheriting user config or
+        # credentials from the server account. Keep it alive through process
+        # exit and output collection.
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="whaxon-provider-home-") as isolated_home:
+            returned_id = await self.runner.run_tool(
+                tool_id=tool_id,
+                target=task.target,
+                job_id=job_id,
+                timeout_s=timeout_s,
+                env=_provider_process_environment(isolated_home=isolated_home),
+                phase="workflow",
+            )
         if returned_id != job_id:
             raise RuntimeError("provider runner returned a mismatched execution identity")
         # EventBus persistence is scheduled onto the bound Core event loop.
