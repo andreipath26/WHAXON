@@ -1705,10 +1705,15 @@ class Core:
             or self.store.get_workflow_attempt_status(attempt_id) != "running"
         ):
             raise PermissionError("workflow attempt is not active")
+        attempts = self.store.list_workflow_attempts(plan_id, limit=1000)
+        if not any(
+            row.get("id") == attempt_id and row.get("task_key") == task.id
+            for row in attempts
+        ):
+            raise PermissionError("workflow attempt does not belong to this task")
         if not any(
             event.get("event_type") == "dispatch_started"
             and event.get("attempt_id") == attempt_id
-            and event.get("task_ref") == task.id
             for event in self.store.list_workflow_events(plan_id, limit=1000)
         ):
             raise PermissionError("durable dispatch has not started")
