@@ -10,6 +10,12 @@ import pytest
 from whaxon.core.catalog import Tool
 from whaxon.core.events import EventBus
 from whaxon.core.runner import ToolRunner
+from whaxon.core.scope import ScopeMatch
+
+
+class _AllowV2Scope:
+    def check_for_execution(self, target):
+        return ScopeMatch(True, "test authorization", "test")
 
 
 class _FakeCatalog:
@@ -33,7 +39,7 @@ def test_runner_rejects_wrong_session_type() -> None:
          'transport': 'msf_session', 'command': 'sysinfo',
          'required_session_type': 'meterpreter'},
     ])
-    r = ToolRunner(EventBus(), catalog=cat)
+    r = ToolRunner(EventBus(), catalog=cat, scope=_AllowV2Scope())
     r.bind_session_lookup(lambda sid: {"id": sid, "host": "127.0.0.1", "status": "open"})
     fake = MagicMock()
     fake.is_up.return_value = True
@@ -48,7 +54,7 @@ def test_runner_allows_matching_session_type() -> None:
          'transport': 'msf_session', 'command': 'sysinfo',
          'required_session_type': 'meterpreter'},
     ])
-    r = ToolRunner(EventBus(), catalog=cat)
+    r = ToolRunner(EventBus(), catalog=cat, scope=_AllowV2Scope())
     r.bind_session_lookup(lambda sid: {"id": sid, "host": "127.0.0.1", "status": "open"})
     fake = MagicMock()
     fake.is_up.return_value = True
@@ -65,7 +71,7 @@ def test_runner_no_hint_allows_any_session_type() -> None:
         {'id': 'msf_getuid', 'category': 'session',
          'transport': 'msf_session', 'command': 'getuid'},
     ])
-    r = ToolRunner(EventBus(), catalog=cat)
+    r = ToolRunner(EventBus(), catalog=cat, scope=_AllowV2Scope())
     r.bind_session_lookup(lambda sid: {"id": sid, "host": "127.0.0.1", "status": "open"})
     fake = MagicMock()
     fake.is_up.return_value = True

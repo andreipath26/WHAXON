@@ -9,6 +9,7 @@ run without an explicit decorator.
 from __future__ import annotations
 
 import asyncio
+import shlex
 import sys
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from whaxon.core.events import (
     JobStarted,
 )
 from whaxon.core.runner import ToolRunner
-from whaxon.core.scope import OutOfScopeError
+from whaxon.core.scope import OutOfScopeError, ScopeMatch
 
 # ---------------------------------------------------------------- helpers
 
@@ -35,10 +36,20 @@ def _catalog(tools):
     return cat
 
 
+class _AllowScope:
+    """Test fixture implementing the same V2 execution authorization contract."""
+    path = Path("/tmp/whaxon-test-scope/scope.json")
+
+    def check_for_execution(self, target):
+        return ScopeMatch(True, "test fixture authorization", "test-fixture")
+
+
 def _runner(tools=None, scope=None):
     bus = EventBus()
     cat = _catalog(tools or [])
-    runner = ToolRunner(bus, catalog=cat, scope=scope)
+    runner = ToolRunner(
+        bus, catalog=cat, scope=scope if scope is not None else _AllowScope(),
+    )
     return runner, bus, cat
 
 
@@ -145,14 +156,9 @@ async def test_run_tool_captures_stderr():
 
 async def test_run_tool_out_of_scope_raises():
     """With a scope bound, out-of-scope targets raise before spawn."""
-    class FakeMatch:
-        allowed = False
-        reason = "no matching rule"
-        matched_rule = ""
-
     class FakeScope:
-        def check(self, target):
-            return FakeMatch()
+        def check_for_execution(self, target):
+            return ScopeMatch(False, "no matching rule", "")
 
     tool = Tool(id="echo", name="Echo", category="test",
                 binary="/bin/echo", args="{target}")
@@ -167,16 +173,11 @@ async def test_run_tool_out_of_scope_raises():
 
 
 async def test_run_tool_out_of_scope_allowed_override(tmp_path):
-    class FakeMatch:
-        allowed = False
-        reason = "no matching rule"
-        matched_rule = ""
-
     class FakeScope:
         path = tmp_path / "scope.json"
 
-        def check(self, target):
-            return FakeMatch()
+        def check_for_execution(self, target):
+            return ScopeMatch(False, "no matching rule", "")
 
     tool = Tool(id="echo", name="Echo", category="test",
                 binary="/bin/echo", args="{target}")
@@ -356,14 +357,14 @@ async def test_timeout_kills_descendant_processes(tmp_path):
             os.kill(child_pid, 0)
 
 async def test_run_handles_single_output_line_larger_than_stream_limit():
-    runner, bus, _ = _runner(tools=[])
-    rec = _Recorder(bus)
-    await runner.run(
-        "test-output",
-        argv=[sys.executable, "-c", "print('x' * 200000, end='')"],
-        target="127.0.0.1",
-        timeout_s=5,
+    tool = Tool(
+        id="test-output", name="Test output", category="test",
+        binary=sys.executable,
+        args="-c " + shlex.quote("print('x' * 200000, end='')"),
     )
+    runner, bus, _ = _runner(tools=[tool])
+    rec = _Recorder(bus)
+    await runner.run_tool("test-output", "127.0.0.1", timeout_s=5)
     output = [event.line for event in rec.events["output"]]
     assert len(output) == 1
     assert "[line truncated]" in output[0]
@@ -373,14 +374,14 @@ async def test_run_handles_single_output_line_larger_than_stream_limit():
 
 
 async def test_run_caps_excessive_subprocess_output():
-    runner, bus, _ = _runner(tools=[])
-    rec = _Recorder(bus)
-    await runner.run(
-        "test-output",
-        argv=[sys.executable, "-c", "print('x\\n' * 6000, end='')"],
-        target="127.0.0.1",
-        timeout_s=5,
+    tool = Tool(
+        id="test-output", name="Test output", category="test",
+        binary=sys.executable,
+        args="-c " + shlex.quote("print('x\\n' * 6000, end='')"),
     )
+    runner, bus, _ = _runner(tools=[tool])
+    rec = _Recorder(bus)
+    await runner.run_tool("test-output", "127.0.0.1", timeout_s=5)
     output = [event.line for event in rec.events["output"]]
     assert len(output) == 5001
     assert "output truncated" in output[-1]
@@ -569,12 +570,8 @@ def test_build_argv_rejects_positional_alternate_target(extra_args):
 async def test_msf_session_dispatch_rechecks_persisted_scope_before_rpc():
     from whaxon.core.catalog import Tool
     class DenyScope:
-        def check(self, target):
-            class Match:
-                allowed = False
-                reason = "not in engagement"
-                matched_rule = ""
-            return Match()
+        def check_for_execution(self, target):
+            return ScopeMatch(False, "not in engagement", "")
 
     tool = Tool(
         id="session_test", name="Session test", category="session",

@@ -126,7 +126,8 @@ EXPECTED_EXTERNAL_SINKS = Counter(
         ("core/runner.py", "_run_smb_session", "_asyncio.create_subprocess_exec"): 1,
         ("core/runner.py", "_run_wmi_session", "_asyncio.create_subprocess_exec"): 1,
         ("core/runner.py", "_run_ssh_session", "_asyncio.create_subprocess_exec"): 1,
-        ("core/runner.py", "run", "asyncio.create_subprocess_exec"): 1,
+        # Private process primitive called only after run_tool's V2 scope gate.
+        ("core/runner.py", "_run_process", "asyncio.create_subprocess_exec"): 1,
         ("core/scope.py", "check", "socket.getaddrinfo"): 1,
         ("core/scope.py", "resolve_for_execution", "socket.getaddrinfo"): 1,
         ("core/headers_v2.py", "_headers_worker", "connection.request"): 1,

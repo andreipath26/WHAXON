@@ -8,6 +8,7 @@ import pytest
 
 from whaxon.core.events import EventBus
 from whaxon.core.runner import ToolRunner
+from whaxon.core.scope import ScopeMatch
 
 
 class _FakeCatalog:
@@ -34,9 +35,17 @@ def _ssh_catalog():
     ])
 
 
+class _AllowV2Scope:
+    def check_for_execution(self, target):
+        return ScopeMatch(True, "test authorization", "test")
+
+
 def _runner(catalog, scope=None):
     bus = EventBus()
-    r = ToolRunner(bus, catalog=catalog, scope=scope)
+    r = ToolRunner(
+        bus, catalog=catalog,
+        scope=scope if scope is not None else _AllowV2Scope(),
+    )
     return r, bus
 
 
@@ -48,10 +57,8 @@ def test_ssh_session_requires_ssh_prefix() -> None:
 
 def test_ssh_session_rejects_out_of_scope_host() -> None:
     class _Scope:
-        def check(self, target):
-            from types import SimpleNamespace
-            return SimpleNamespace(allowed=False, reason="outside",
-                                   matched_rule="default")
+        def check_for_execution(self, target):
+            return ScopeMatch(False, "outside", "default")
     r, _ = _runner(_ssh_catalog(), scope=_Scope())
     with pytest.raises(Exception, match="outside"):
         asyncio.run(r.run_in_session("ssh_cmd", "ssh:user@10.0.0.5"))
