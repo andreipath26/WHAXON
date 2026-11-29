@@ -33,6 +33,7 @@ def validate_provider_endpoint(host: str, *, allow_loopback_http: bool = False) 
         or not parsed.netloc
         or parsed.username is not None
         or parsed.password is not None
+        or parsed.netloc.endswith(":")
         or parsed.path not in {"", "/"}
         or parsed.query
         or parsed.fragment
