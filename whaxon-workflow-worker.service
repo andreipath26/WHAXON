@@ -33,6 +33,7 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX
 LockPersonality=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
