@@ -33,7 +33,7 @@ class OllamaBackend(LLMBackend):
             method="POST",
         )
         try:
-            with provider_urlopen(req, timeout=timeout) as resp:
+            with provider_urlopen(req, timeout=timeout, allow_loopback_http=True) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as e:
             raise BackendError("ollama HTTP %s: %s" % (e.code, e.reason)) from e
@@ -54,7 +54,7 @@ class OllamaBackend(LLMBackend):
     def available(self):
         try:
             req = urllib.request.Request(self.host + "/api/tags", method="GET")
-            with provider_urlopen(req, timeout=2.0) as resp:
+            with provider_urlopen(req, timeout=2.0, allow_loopback_http=True) as resp:
                 body = resp.read().decode("utf-8")
             obj = json.loads(body)
             names = [m.get("name", "") for m in obj.get("models", [])]
