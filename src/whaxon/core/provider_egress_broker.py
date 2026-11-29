@@ -181,6 +181,19 @@ class ProviderEgressBroker:
         self.timeout = timeout
         self._server = None
 
+    def issue_context(self, claims: ProviderCapabilityClaims) -> ProviderAuthorizationContext:
+        """Sign only a persisted-state-approved, complete request binding."""
+        if not isinstance(claims, ProviderCapabilityClaims):
+            raise TypeError("provider capability claims must be typed")
+        if self.revalidate(claims) is not True:
+            raise ProviderEgressDenied("persisted provider authorization denied grant")
+        token = self.authority.issue(
+            claims, allow_loopback_http=self.allow_loopback_http,
+        )
+        return ProviderAuthorizationContext(
+            capability=token, socket_path=self.socket_path, claims=claims,
+        )
+
     def _handle(self, payload: dict) -> tuple[int, dict[str, str], bytes]:
         if not isinstance(payload, dict):
             raise ProviderEgressDenied("malformed broker request")
