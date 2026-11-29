@@ -97,7 +97,8 @@ class LLMProvider(Provider):
         return {"feasible": True, "reason": "", "extracted": {}}
 
     def plan_step(self, goal, history, catalog, scope_summary, step,
-                  max_steps, phase="recon", prior_runs=None):
+                  max_steps, phase="recon", prior_runs=None,
+                  authorization_context=None):
         user = json.dumps({
             "GOAL": goal,
             "CATALOG": _slim_catalog(catalog),
@@ -122,7 +123,7 @@ class LLMProvider(Provider):
         last_err = ""
         for _attempt in range(self.max_retries + 1):
             try:
-                raw = self.backend.chat(messages)
+                if authorization_context is None:\n                    raw = self.backend.chat(messages)\n                else:\n                    raw = self.backend.chat(messages, authorization_context=authorization_context)
             except BackendError as e:
                 return Action.ask_human(
                     rationale="LLM backend error: %s" % (e,),
