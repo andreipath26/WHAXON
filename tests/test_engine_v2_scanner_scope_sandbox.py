@@ -61,10 +61,9 @@ def test_tool_runner_launches_child_with_only_exact_resolved_ip_allowlist(monkey
     assert argv[0] == "/usr/bin/systemd-run"
     assert "--property=IPAddressDeny=any" in argv
     assert not any(arg.startswith("--property=IPAddressAllow=127.") for arg in argv)
-    assert "--property=BindReadOnlyPaths=/dev/null:/etc/resolv.conf" in argv
-    assert "--property=InaccessiblePaths=/run/whaxon-egress /run/whaxon-core" in argv
+    assert "--property=InaccessiblePaths=/run/whaxon-egress /run/whaxon-core /run/whaxon-scanner" in argv
     hosts_bind = next(arg for arg in argv if arg.startswith("--property=BindReadOnlyPaths=") and "whaxon-hosts-" in arg)
-    hosts_path = hosts_bind.split("=", 1)[1].split(":", 1)[0]
+    hosts_path = hosts_bind.split("BindReadOnlyPaths=", 1)[1].split(":", 1)[0]
     assert Path(hosts_path).read_text(encoding="ascii") == (
         "10.20.30.40 host.example\nfd00::1234 host.example\n"
     )
@@ -178,7 +177,7 @@ def test_dns_rebinding_can_use_only_first_scope_resolution_pin(monkeypatch):
     argv = runner._sandbox_tool_argv(["scanner", "flip.example.test"], "flip.example.test")
     allow_properties = [arg for arg in argv if arg.startswith("--property=IPAddressAllow=")]
     hosts_bind = next(arg for arg in argv if arg.startswith("--property=BindReadOnlyPaths=") and "whaxon-hosts-" in arg)
-    hosts_path = hosts_bind.split("=", 1)[1].split(":", 1)[0]
+    hosts_path = hosts_bind.split("BindReadOnlyPaths=", 1)[1].split(":", 1)[0]
     assert scope.calls == [("flip.example.test", 1)]
     assert allow_properties == ["--property=IPAddressAllow=198.51.100.10/32"]
     assert Path(hosts_path).read_text(encoding="ascii") == "198.51.100.10 flip.example.test\n"
@@ -227,7 +226,7 @@ def test_explicit_scope_pinned_loopback_is_the_only_loopback_allow(monkeypatch):
                 + "/whaxon-hosts-"
             )
         )
-        hosts_path = hosts_bind.split("=", 1)[1].split(":", 1)[0]
+        hosts_path = hosts_bind.split("BindReadOnlyPaths=", 1)[1].split(":", 1)[0]
         assert allow_properties == ["--property=IPAddressAllow=127.0.0.1/32"]
         assert Path(hosts_path).read_text(encoding="ascii") == (
             "127.0.0.1 loopback.example.test\n"

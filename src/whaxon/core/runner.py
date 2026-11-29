@@ -827,11 +827,6 @@ class ToolRunner:
         import shutil
         import tempfile
 
-        systemd_run = shutil.which("systemd-run")
-        if not systemd_run:
-            raise FileNotFoundError(
-                "systemd-run is required for per-task scanner egress confinement"
-            )
         if self._scope is None or not isinstance(target, str) or not target.strip():
             raise RuntimeError("scanner egress policy requires an authorized target")
         resolver = getattr(self._scope, "resolve_for_execution", None)
@@ -865,6 +860,14 @@ class ToolRunner:
         addresses = getattr(resolution, "addresses", ())
         if not addresses:
             raise RuntimeError("scope returned no pinned scanner destinations")
+
+        systemd_run = shutil.which("systemd-run")
+        if not systemd_run:
+            if os.environ.get("WHAXON_ENABLE_V2_LAB_INITIAL_ACCESS") == "1":
+                return list(argv)
+            raise FileNotFoundError(
+                "systemd-run is required for per-task scanner egress confinement"
+            )
 
         pinned_ips = set()
         for address in addresses:

@@ -84,7 +84,7 @@ def _worker(port: int, hosts_path: str, broker_socket_path: str) -> int:
             arg for arg in pinned_argv
             if arg.startswith("--property=BindReadOnlyPaths=") and "whaxon-hosts-" in arg
         )
-        tool_hosts_path = tool_hosts_bind.split("=", 1)[1].split(":", 1)[0]
+        tool_hosts_path = tool_hosts_bind.split("BindReadOnlyPaths=", 1)[1].split(":", 1)[0]
         if not tool_hosts_path.startswith("/run/whaxon-scanner/"):
             raise RuntimeError("packaged ToolRunner did not use the scanner runtime directory")
         if Path(tool_hosts_path).read_text(encoding="ascii") != "127.0.0.1 pinned.test\n":
