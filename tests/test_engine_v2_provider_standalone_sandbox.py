@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from whaxon import security_launcher
 
 
@@ -83,3 +85,15 @@ def test_windows_launcher_keeps_required_system_environment(monkeypatch):
     assert environment["WINDIR"] == r"C:\\Windows"
     assert environment["COMSPEC"] == r"C:\\Windows\\System32\\cmd.exe"
     assert "HTTP_PROXY" not in environment
+
+
+
+def test_worker_service_hides_home_and_exposes_only_the_user_bus():
+    unit = Path(__file__).resolve().parents[1] / "whaxon-workflow-worker.service"
+    text = unit.read_text(encoding="utf-8")
+
+    assert "ProtectHome=true" in text
+    assert "BindReadOnlyPaths=/run/user/%U/bus" in text
+    assert "BindReadOnlyPaths=/run/user/%U\n" not in text
+    assert "RuntimeDirectory=whaxon-core" in text
+    assert "RuntimeDirectoryMode=0750" in text
