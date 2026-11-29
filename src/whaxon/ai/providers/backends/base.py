@@ -68,10 +68,12 @@ def provider_urlopen(
     parsed = urlsplit(request.full_url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
     validate_provider_endpoint(origin, allow_loopback_http=allow_loopback_http)
-    if parsed.scheme == "https":
-        # External provider sockets belong to the authorization-aware broker.
-        # Missing context fails before opening either local or external sockets.
-        from whaxon.core.provider_authorization import ProviderAuthorizationContext
+    from whaxon.core.provider_authorization import ProviderAuthorizationContext
+    if parsed.scheme == "https" or (
+        parsed.scheme == "http" and authorization_context is not None
+    ):
+        # Provider HTTP traffic is sent to the broker when workflow-bound.
+        # Only an explicitly loopback Ollama call may use HTTP.
         if not isinstance(authorization_context, ProviderAuthorizationContext):
             raise BackendError("external provider request requires broker authorization")
         from whaxon.core.provider_egress_broker import ProviderBrokerClient
@@ -79,7 +81,7 @@ def provider_urlopen(
             request, authorization_context=authorization_context,
         )
 
-    # Explicit loopback-only HTTP (Ollama) remains direct. The endpoint validator
+    # Explicit loopback-only HTTP (Ollama) without a workflow context remains direct.
     # rejects non-loopback hosts before this point; systemd units must still
     # constrain this path at the OS boundary.
     from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
