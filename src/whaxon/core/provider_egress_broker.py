@@ -12,6 +12,7 @@ import ipaddress
 import json
 import socket
 import ssl
+import struct
 import threading
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -119,9 +120,26 @@ class _BrokerServer(HTTPServer):
     allow_reuse_address = False
     daemon_threads = True
 
-    def __init__(self, server_address, RequestHandlerClass):
+    def __init__(self, server_address, RequestHandlerClass, allowed_client_uids):
+        if not hasattr(socket, "SO_PEERCRED"):
+            raise RuntimeError("provider broker requires Unix peer credential support")
         self.server_bind_address = server_address
+        self.allowed_client_uids = frozenset(allowed_client_uids)
         super().__init__(server_address, RequestHandlerClass)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        try:
+            raw = connection.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"),
+            )
+            _pid, uid, _gid = struct.unpack("3i", raw)
+            if uid not in self.allowed_client_uids:
+                raise PermissionError("provider broker peer UID is not authorized")
+            return connection, address
+        except Exception:
+            connection.close()
+            raise
 
     def server_bind(self):
         self.socket = socket.socket(self.address_family, self.socket_type)
@@ -141,6 +159,7 @@ class ProviderEgressBroker:
         nonce_store: SqliteCapabilityNonceStore,
         revalidate: Callable[[ProviderCapabilityClaims], bool],
         allow_loopback_http: bool = False,
+        allowed_client_uids: set[int] | None = None,
         timeout: float = 30.0,
     ) -> None:
         self.socket_path = socket_path
@@ -148,6 +167,15 @@ class ProviderEgressBroker:
         self.nonce_store = nonce_store
         self.revalidate = revalidate
         self.allow_loopback_http = allow_loopback_http
+        if allowed_client_uids is None:
+            import os
+            allowed_client_uids = {os.geteuid()}
+        if not allowed_client_uids or any(
+            isinstance(uid, bool) or not isinstance(uid, int) or uid < 0
+            for uid in allowed_client_uids
+        ):
+            raise ValueError("provider broker requires explicit non-negative client UIDs")
+        self.allowed_client_uids = frozenset(allowed_client_uids)
         self.timeout = timeout
         self._server = None
 
@@ -251,7 +279,9 @@ class ProviderEgressBroker:
             def log_message(self, _format, *_args):
                 return
 
-        self._server = _BrokerServer(self.socket_path, Handler)
+        self._server = _BrokerServer(
+            self.socket_path, Handler, self.allowed_client_uids,
+        )
         os.chmod(self.socket_path, 0o660)
         self._server.serve_forever()
 
