@@ -1748,6 +1748,8 @@ class Core:
         if len(matches) != 1:
             raise PermissionError("provider task is not the exact persisted task")
         self.store.verify_workflow_plan_integrity(plan_id)
+        if not self.authorize_workflow_task_for_plan(plan_id, task):
+            raise PermissionError("full workflow authorization gate denied provider grant")
         self.scope.load()
         scope = self.scope.summary()
         scope_payload = {
