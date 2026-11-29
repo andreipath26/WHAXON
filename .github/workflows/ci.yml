@@ -1569,7 +1569,7 @@ jobs:
           test -S /run/systemd/resolve/io.systemd.Resolve
           getent ahosts example.com
           sudo install -D -m 0644 scripts/ci/worker_scope_egress_probe.py /usr/local/libexec/whaxon-worker-egress-probe.py
-          sudo install -d -o whaxon -g whaxon -m 0750 /run/whaxon-core /run/whaxon-scanner
+          sudo install -d -o whaxon -g whaxon -m 0750 /run/whaxon-core /run/whaxon-scanner /run/whaxon-egress
           # Keep pam_systemd's canonical XDG_RUNTIME_DIR for the user manager.
           # Only this dedicated account receives the custom bus socket configuration.
           home="$(getent passwd whaxon | cut -d: -f6)"

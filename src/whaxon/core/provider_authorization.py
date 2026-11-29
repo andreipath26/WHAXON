@@ -175,8 +175,33 @@ class ProviderCapabilityClaims:
 class SqliteCapabilityNonceStore:
     """Persistent one-use nonce consumer; SQLite errors fail closed."""
 
-    def __init__(self, database_path: str | os.PathLike[str]) -> None:
+    def __init__(
+        self, database_path: str | os.PathLike[str], *, retention_ttl_seconds: int = 86400,
+    ) -> None:
         self.path = Path(database_path)
+        self.retention_ttl_seconds = retention_ttl_seconds
+
+    def prune_stale_request_uses(
+        self, retention_ttl_seconds: int | None = None, now: int | None = None,
+    ) -> int:
+        """Prune expired request-uses whose parent authorization window has closed."""
+        current = int(time.time()) if now is None else now
+        ttl = self.retention_ttl_seconds if retention_ttl_seconds is None else retention_ttl_seconds
+        cutoff = current - ttl
+        connection = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
+        try:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS provider_attempt_request_uses "
+                "(attempt_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)"
+            )
+            cursor = connection.execute(
+                "DELETE FROM provider_attempt_request_uses WHERE expires_at<=?", (cutoff,),
+            )
+            return cursor.rowcount
+        except sqlite3.Error:
+            return 0
+        finally:
+            connection.close()
 
     def consume(
         self, nonce: str, expires_at: int, *, now: int | None = None,
@@ -202,6 +227,10 @@ class SqliteCapabilityNonceStore:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 "DELETE FROM provider_capability_nonces WHERE expires_at<=?", (current,),
+            )
+            connection.execute(
+                "DELETE FROM provider_attempt_request_uses WHERE expires_at<=?",
+                (current - self.retention_ttl_seconds,),
             )
             # Attempt-use rows outlive short-lived capabilities. Expiring a
             # token must not reset the aggregate one-request budget while its

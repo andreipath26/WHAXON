@@ -3952,6 +3952,49 @@ class JobStore:
         finally:
             c.close()
 
+    def get_workflow_evidence_seal_status(self, job_id):
+        """Return seal metadata and tamper-evident validity for a job."""
+        c = self._conn()
+        try:
+            c.execute("BEGIN")
+            row = c.execute(
+                "SELECT s.attempt_id, s.digest, s.sealed_at, a.status, a.result_json, "
+                "t.target, t.capability_id, p.digest AS plan_digest "
+                "FROM workflow_evidence_seals s "
+                "JOIN task_attempts a ON a.id=s.attempt_id "
+                "JOIN workflow_tasks t ON t.id=a.task_id "
+                "JOIN workflow_plans p ON p.id=t.plan_id "
+                "WHERE s.job_id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return {
+                    "sealed": False,
+                    "verified": False,
+                    "status": "unsealed",
+                    "expected_digest": None,
+                    "calculated_digest": None,
+                    "sealed_at": None,
+                }
+            expected_digest = row["digest"]
+            current_digest = _workflow_evidence_digest(
+                c, attempt_id=row["attempt_id"], job_id=job_id,
+                target=row["target"], capability_id=row["capability_id"],
+                plan_digest=row["plan_digest"],
+            )
+            is_valid = bool(current_digest and current_digest == expected_digest)
+            status = "verified" if is_valid else "tampered"
+            return {
+                "sealed": True,
+                "verified": is_valid,
+                "status": status,
+                "expected_digest": expected_digest,
+                "calculated_digest": current_digest,
+                "sealed_at": row["sealed_at"],
+            }
+        finally:
+            c.close()
+
     def get_workflow_resource_summary(self, plan_id):
         """Durable, evidence-based utilization; no invented CPU or provider costs."""
         c = self._conn()

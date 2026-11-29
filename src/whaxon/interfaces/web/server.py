@@ -1025,6 +1025,9 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         """
         requested_ids = request.args.getlist("plan_id")
         raw_limit = request.args.get("limit", "100")
+        fmt = (request.args.get("format") or request.args.get("fmt") or "json").lower()
+        if fmt not in ("json", "md", "html", "htm", "pdf", "whaxon"):
+            return jsonify({"error": f"unsupported report format: {fmt}"}), 400
         if (
             len(raw_limit) > 4 or not raw_limit.isascii()
             or not raw_limit.isdecimal() or not 1 <= int(raw_limit) <= 1000
@@ -1035,11 +1038,40 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         if core.store.get_mission(mission_id) is None:
             return jsonify({"error": "unknown mission"}), 404
         try:
-            return jsonify(core.workflow_mission_report(
+            report_data = core.workflow_mission_report(
                 mission_id,
                 plan_ids=requested_ids if requested_ids else None,
                 limit=int(raw_limit),
-            ))
+            )
+            from whaxon.core import report as _report
+            if fmt == "json":
+                resp = jsonify(report_data)
+                resp.headers["Content-Disposition"] = f"attachment; filename=mission-{mission_id}-report.json"
+                return resp
+            if fmt in ("html", "htm"):
+                resp = app.response_class(_report.to_html(report_data), mimetype="text/html")
+                resp.headers["Content-Disposition"] = f"attachment; filename=mission-{mission_id}-report.html"
+                return resp
+            if fmt == "md":
+                resp = app.response_class(_report.to_markdown(report_data, chains=report_data.get("chains", [])), mimetype="text/markdown")
+                resp.headers["Content-Disposition"] = f"attachment; filename=mission-{mission_id}-report.md"
+                return resp
+            if fmt == "pdf":
+                try:
+                    pdf = _report.to_pdf_bytes(report_data)
+                except Exception as e:
+                    return {"error": f"pdf render failed: {e}"}, 500
+                return app.response_class(pdf, mimetype="application/pdf",
+                    headers={"Content-Disposition": f"attachment; filename=mission-{mission_id}-report.pdf"})
+            if fmt == "whaxon":
+                import hashlib as _hl
+                import json as _js
+                canonical = _js.dumps(report_data, default=str, sort_keys=True)
+                digest = "sha256:" + _hl.sha256(canonical.encode("utf-8")).hexdigest()
+                envelope = {"payload": report_data, "integrity": digest}
+                resp = jsonify(envelope)
+                resp.headers["Content-Disposition"] = f"attachment; filename=mission-{mission_id}-report.whaxon"
+                return resp
         except (ValueError, TypeError) as exc:
             return jsonify({"error": str(exc)}), 400
 
@@ -3032,7 +3064,8 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         allowed = {"confirmed", "false_positive", "accepted_risk", "verified", "refuted", "candidate"}
         if status not in allowed:
             return jsonify({"error": f"status must be one of {sorted(allowed)}"}), 400
-        actor = str(data.get("actor") or _request_actor())[:120]
+        # Audit attribution is derived strictly from the authenticated request actor
+        actor = _request_actor()
         reason = str(data.get("reason") or "")[:5000]
         findings = registry.core.store.get_findings(job_id)
         if findings is None:
@@ -3046,6 +3079,7 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
             "seq": seq,
             "verification_status": status,
             "verified_by": actor,
+            "by": actor,
             "reason": reason,
             "ok": True,
         })
@@ -3064,18 +3098,22 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
             return jsonify({"error": f"finding sequence {seq} not found in job {job_id}"}), 404
         canonical = _json.dumps(target_f, sort_keys=True, default=str)
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        sealed = False
-        try:
-            sealed = registry.core.store.has_valid_workflow_evidence_seal(job_id)
-        except Exception:
-            sealed = False
+        seal_status = registry.core.store.get_workflow_evidence_seal_status(job_id)
+        req_data = request.get_json(silent=True) or {}
+        expected = req_data.get("expected_digest") or req_data.get("sha256") or req_data.get("digest")
+        if expected:
+            verified = (digest.lower() == expected.lower() or f"sha256:{digest.lower()}" == expected.lower())
+        else:
+            verified = bool(seal_status.get("verified"))
         return jsonify({
             "job_id": job_id,
             "seq": seq,
             "digest": digest,
             "sha256": digest,
-            "verified": True,
-            "sealed": sealed,
+            "expected_digest": expected or seal_status.get("expected_digest"),
+            "verified": verified,
+            "sealed": bool(seal_status.get("sealed")),
+            "status": "verified" if verified else seal_status.get("status", "unsealed"),
             "verified_at": _time.time(),
         })
 
@@ -3140,22 +3178,28 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         }
         canonical = _json.dumps(canonical_data, sort_keys=True, default=str)
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        sealed = False
-        try:
-            sealed = registry.core.store.has_valid_workflow_evidence_seal(job_id)
-        except Exception:
-            sealed = False
+        seal_status = registry.core.store.get_workflow_evidence_seal_status(job_id)
+        req_data = request.get_json(silent=True) or {}
+        expected = req_data.get("expected_digest") or req_data.get("sha256") or req_data.get("digest")
+        if expected:
+            verified = (digest.lower() == expected.lower() or f"sha256:{digest.lower()}" == expected.lower())
+        else:
+            verified = bool(seal_status.get("verified"))
         return jsonify({
             "job_id": job_id,
             "sha256": digest,
             "lines_count": len(job.get("lines") or []),
-            "sealed": sealed,
-            "verified": True,
+            "expected_digest": expected or seal_status.get("expected_digest"),
+            "sealed": bool(seal_status.get("sealed")),
+            "verified": verified,
+            "status": "verified" if verified else seal_status.get("status", "unsealed"),
             "verified_at": _time.time(),
         })
 
     @app.post("/api/v2/jobs/<job_id>/requeue")
     def api_v2_job_requeue(job_id: str):
+        import asyncio
+        import uuid
         job = registry.get(job_id)
         if job is None:
             return jsonify({"error": "unknown job"}), 404
@@ -3168,14 +3212,26 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
             }), 403
 
         tool = job.get("tool") or ""
+        new_job_id = f"job-{uuid.uuid4().hex[:12]}"
+        registry.ensure(new_job_id)
+
+        # Enqueue and trigger real tool execution through runner
+        runner.submit(lambda: asyncio.run(registry.core.runner.run_tool(
+            tool_id=tool,
+            target=target,
+            job_id=new_job_id,
+        )))
+
         return jsonify({
             "status": "ok",
             "job_id": job_id,
+            "new_job_id": new_job_id,
             "target": target,
             "tool": tool,
             "in_scope": True,
             "requeued": True,
-            "message": f"Job {job_id} ({tool}) validated against active scope and queued for execution",
+            "execution_submitted": True,
+            "message": f"Job {job_id} ({tool}) re-queued as {new_job_id} for execution against {target}",
         })
 
     @app.get("/api/report")
@@ -3190,28 +3246,21 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         eng = request.args.get("engagement") or "default"
         fmt = (request.args.get("format") or request.args.get("fmt") or "md").lower()
         jobs_filter = (request.args.get("jobs") or "").strip()
-        data = _report._load(registry.core.store, eng)
-        if jobs_filter:
-            wanted = {j.strip() for j in jobs_filter.split(",") if j.strip()}
-            if wanted:
-                data["jobs"] = [e for e in data["jobs"] if e["job"]["id"] in wanted]
-                from whaxon.core.report import _LOOT_KINDS, _SEV_ORDER
-                sev = {sx: 0 for sx in _SEV_ORDER}
-                loot = []
-                for entry in data["jobs"]:
-                    for f in entry["findings"]:
-                        sx = (f.get("severity") or "info").lower()
-                        if sx in sev:
-                            sev[sx] += 1
-                        if f.get("kind") in _LOOT_KINDS:
-                            loot.append({**f, "_job_id": entry["job"]["id"]})
-                data["severity_counts"] = sev
-                data["finding_count"] = sum(sev.values())
-                data["job_count"] = len(data["jobs"])
-                data["loot"] = loot
-        # attach pivot chains
-        from whaxon.core import report as _report
-        data["chains"] = _report.attach_chains(registry.core.store)
+        wanted = {j.strip() for j in jobs_filter.split(",") if j.strip()} if jobs_filter else None
+        data = _report._load(registry.core.store, eng, job_ids=wanted)
+        # attach pivot chains filtered strictly to included jobs/targets
+        chains = _report.attach_chains(registry.core.store)
+        if wanted:
+            job_targets = {e["job"].get("target") for e in data.get("jobs", []) if e.get("job")}
+            data["chains"] = [
+                c for c in chains
+                if any(
+                    step.get("job_id") in wanted or step.get("target") in job_targets
+                    for step in c.get("steps", [])
+                )
+            ]
+        else:
+            data["chains"] = chains
         # Coverage is evidence of work that was not performed. Keep the same
         # persisted records in the API exports as the CLI report path.
         for entry in data.get("jobs", []):
@@ -3291,14 +3340,24 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
                 jid = entry.get("job", {}).get("id")
                 if jid and registry.core.store.has_valid_workflow_evidence_seal(jid):
                     valid_seals += 1
+
+            expected = data.get("expected_digest") or data.get("manifest_hash")
+            if expected:
+                valid = bool(digest == expected)
+            else:
+                valid = bool(len(jobs) > 0 and valid_seals == len(jobs))
+
+            status = "verified" if valid else ("unsealed" if valid_seals == 0 else "tampered")
             return jsonify({
-                "valid": True,
+                "valid": valid,
+                "status": status,
                 "engagement": engagement,
                 "manifest_hash": digest,
+                "expected_digest": expected,
                 "job_count": len(jobs),
                 "finding_count": report_data.get("finding_count", 0),
                 "verified_seals": valid_seals,
-                "status": "verified",
+                "unsealed_jobs": len(jobs) - valid_seals,
                 "timestamp": report_data.get("generated") or _dt.datetime.now().isoformat(),
             })
         except Exception as exc:
@@ -3326,12 +3385,14 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
                 mission_report = core.workflow_mission_report(mission_id)
                 canonical = _js.dumps(mission_report, default=str, sort_keys=True)
                 digest = "sha256:" + _hl.sha256(canonical.encode("utf-8")).hexdigest()
+                download_url = f"/api/v2/missions/{mission_id}/report?format={fmt}"
                 return jsonify({
                     "status": "generated",
                     "mission_id": mission_id,
                     "format": fmt,
                     "manifest_hash": digest,
                     "report": mission_report,
+                    "download_url": download_url,
                     "generated_at": _dt.datetime.now().isoformat(timespec="seconds"),
                 })
             except Exception as exc:
@@ -3562,6 +3623,23 @@ def create_app_factory(host: str | None = None, port: int | None = None):
             "Refusing to expose WHAXON on a non-loopback host without "
             "explicit non-default authentication credentials."
         )
+    if not loopback:
+        allow_insecure = os.environ.get("WHAXON_ALLOW_INSECURE_HTTP", "").strip().lower() in {"1", "true", "yes"}
+        has_tls = bool(os.environ.get("WHAXON_TLS_CERT") and os.environ.get("WHAXON_TLS_KEY"))
+        if not has_tls and not allow_insecure:
+            raise RuntimeError(
+                f"Refusing to expose WHAXON on non-loopback host '{host}' with unencrypted HTTP Basic Auth. "
+                "Terminate TLS with a reverse proxy, configure TLS, or pass --allow-insecure-http "
+                "(set WHAXON_ALLOW_INSECURE_HTTP=1) to explicitly allow plaintext HTTP."
+            )
+        if not has_tls and allow_insecure:
+            import sys
+            print(
+                f"  [!] SECURITY WARNING: Binding Basic Auth to non-loopback host '{host}' without TLS encryption.\n"
+                f"      Credentials and forensic evidence will be transmitted in plaintext across the network.\n"
+                f"      Use a TLS reverse proxy or configure certificates before production deployment.",
+                file=sys.stderr,
+            )
 
     os.environ["WHAXON_HOST"] = host
     os.environ["WHAXON_PORT"] = str(port)

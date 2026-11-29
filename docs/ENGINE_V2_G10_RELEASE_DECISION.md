@@ -1,8 +1,8 @@
 # Current Engine V2 release decision — 2026-11-29
 
-**Decision:** **READY FOR SOLO-v1.0** (HOLD lifted for solo operator workflows)  
-**Release Readiness:** Phases 1–7 complete. All 7 core operator UI pages (Dashboard, Scope & Targets, Run & Orchestration, Approvals, Findings, Job Execution History, Reports) are 100% wired directly to live V2 backend APIs. Zero mock data, dummy charts, or illustrative markers remain active. Deterministic SQLite storage, outbox transactional persistence, SHA-256 evidence seals, and air-gapped execution verified. CLI end-to-end smoke workflow verified cleanly. Multi-tenant SaaS / PTaaS / BAS features cleanly gated and deferred.  
-**Current main code head:** `112bb93e` (Phases 1–7 fully merged).
+**Decision:** **HOLD — NOT READY TO DEPLOY (Unconfirmed)**  
+**Release Readiness:** Engine V2 remains on strict HOLD. While Phases 1–7 and core wiring are implemented, pre-release audit remediation, scanner-boundary qualification, and deferred external qualification checks (controlled real-target testing, independent security review, manual accessibility verification, and production-like deployment drills) remain open and uncompleted.  
+**Current main code head:** `a9372420` (Under active remediation).
 
 The authoritative current table is [the deployment ledger](ENGINE_V2_E6_DEPLOYMENT_GATE_LEDGER.md); all dated status sections below this point are historical snapshots and remain for traceability only.
 

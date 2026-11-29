@@ -135,18 +135,17 @@ def _verify_integrity(args: list[str]) -> None:
         "lines": [(ln.get("stream"), ln.get("text")) for ln in (job.get("lines") or [])],
     }
     digest = hashlib.sha256(json.dumps(canonical_data, sort_keys=True, default=str).encode("utf-8")).hexdigest()
-    sealed = False
-    try:
-        sealed = core.store.has_valid_workflow_evidence_seal(job_id)
-    except Exception:
-        sealed = False
+    seal_status = core.store.get_workflow_evidence_seal_status(job_id)
+    verified = bool(seal_status.get("verified"))
 
     print(json.dumps({
         "job_id": job_id,
         "sha256": digest,
         "lines_count": len(job.get("lines") or []),
-        "sealed": sealed,
-        "verified": True,
+        "expected_digest": seal_status.get("expected_digest"),
+        "sealed": bool(seal_status.get("sealed")),
+        "verified": verified,
+        "status": "verified" if verified else seal_status.get("status", "unsealed"),
     }, indent=2))
 
 
@@ -180,13 +179,26 @@ def _requeue(args: list[str]) -> None:
         print(f"error: target '{target}' is not in active authorized scope", file=sys.stderr)
         sys.exit(1)
 
+    import asyncio
+    import uuid
+    tool = job.get("tool") or ""
+    new_job_id = f"job-{uuid.uuid4().hex[:12]}"
+    core.store.create(new_job_id)
+    asyncio.run(core.runner.run_tool(
+        tool_id=tool,
+        target=target,
+        job_id=new_job_id,
+    ))
+
     print(json.dumps({
         "status": "ok",
         "job_id": job_id,
+        "new_job_id": new_job_id,
         "target": target,
-        "tool": job.get("tool"),
+        "tool": tool,
         "in_scope": True,
         "requeued": True,
+        "execution_submitted": True,
     }, indent=2))
 
 

@@ -43,14 +43,17 @@ Both services fail closed with `IPAddressDeny=any`. A blocked destination outsid
 The workflow worker is restricted to AF_UNIX and denies IP traffic. Hostname resolution
 therefore requires the host NSS configuration to provide the local systemd-resolved
 Unix socket (the `resolve` NSS module); if that trusted Unix resolver is unavailable,
-DNS resolution fails closed. The worker launches each scanner task in a transient
-`systemd-run --user --service-type=exec` service. Enable lingering for the `whaxon`
-account. The worker keeps `ProtectHome=true` and uses `/run/whaxon-core` only for the
-user-manager bus. It does not expose any `/run/user` directory. Per-task pinned hosts
-files live under `/run/whaxon-scanner` and are bind-mounted into scanner children.
+DNS resolution fails closed. The worker launches each scanner task in a privileged/system-scoped
+transient `systemd-run --system` unit or dedicated network namespace confinement. Because
+per-user systemd instances (`systemd-run --user`) cannot enforce cgroup `IPAddressDeny=any` /
+`IPAddressAllow=` filters, scanner execution requires system-level transient units or active
+network namespace isolation; if the environment lacks the privileges or kernel features to enforce
+IP-level filtering, execution fails closed immediately. The worker keeps `ProtectHome=true` and
+uses `/run/whaxon-core` only for the protected IPC bus. It does not expose any `/run/user` directory.
+Per-task pinned hosts files live under `/run/whaxon-scanner` and are bind-mounted into scanner children.
 Each child masks `/run/whaxon-core`, `/run/whaxon-egress`, and `/run/whaxon-scanner`, so it cannot reach the
-user-manager bus or provider broker. If either runtime directory, user manager, or
-cgroup IP filter is unavailable, scanner dispatch fails closed.
+IPC bus or provider broker. If either runtime directory or IP filter enforcement is unavailable,
+scanner dispatch fails closed.
 
 ## Per-task scanner policy
 
@@ -63,10 +66,12 @@ only when that exact loopback address is returned by the V2 authorization resolv
 Redirects or secondary requests to an unpinned host/IP cannot connect.
 
 While systemd `IPAddressAllow` filters addresses at the OS network boundary, port-level
-isolation is strictly enforced in the tool and execution adapters (`src/whaxon/core/port_filter.py`).
-The runner extracts explicit ports from the authorized target and command-line arguments (e.g. `-p`,
+isolation is strictly enforced both at the network boundary and in the execution adapters
+(`src/whaxon/core/port_filter.py`). The runner requires explicit allowed port sets per task/scope
+rule and extracts explicit ports from the authorized target and command-line arguments (e.g. `-p`,
 `--port`, `-u`, `--url`), rejecting unauthorized port expansion, mismatching port arguments, or
-arbitrary port scanning outside the approved target port tuple before process execution.
+arbitrary port scanning outside the approved target port tuple before process execution. Default catalog
+tools (such as Nmap) are pinned to explicit approved ports rather than unbounded default top-port scans.
 
 
 The scanner child service is restricted to AF_INET/AF_INET6, cannot open AF_UNIX

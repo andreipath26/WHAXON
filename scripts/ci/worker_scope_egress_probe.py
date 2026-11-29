@@ -24,7 +24,7 @@ def _scanner_command(
         "--unit=whaxon-egress-probe-" + uuid.uuid4().hex + ".service",
         "--property=IPAddressDeny=any",
         "--property=RestrictAddressFamilies=AF_INET AF_INET6",
-        "--property=InaccessiblePaths=/run/whaxon-egress /run/whaxon-core /run/whaxon-scanner",
+        "--property=InaccessiblePaths=-/run/whaxon-egress -/run/whaxon-core -/run/whaxon-scanner",
         f"--property=BindReadOnlyPaths={hosts_path}:/etc/hosts",
         "--property=BindReadOnlyPaths=/dev/null:/etc/resolv.conf",
     ]
@@ -78,10 +78,10 @@ def _worker(port: int, hosts_path: str, broker_socket_path: str) -> int:
     runner = ToolRunner(EventBus(), scope=PinnedScope())
     pinned_argv = runner._sandbox_tool_argv(
         [
-            sys.executable, __file__, "--connect", "pinned.test", str(port),
+            sys.executable, __file__, "-p", "1", "--connect", "pinned.test", str(port),
             broker_socket_path,
         ],
-        "pinned.test",
+        "pinned.test:1",
     )
     try:
         tool_hosts_bind = next(
@@ -168,12 +168,16 @@ def _orchestrate() -> int:
     if not bus_path.exists():
         raise SystemExit("whaxon bus at /run/whaxon-core/bus did not become ready")
 
+    egress_runtime = Path("/run/whaxon-egress")
     core_runtime.mkdir(mode=0o750, parents=True, exist_ok=True)
     scanner_runtime.mkdir(mode=0o750, parents=True, exist_ok=True)
+    egress_runtime.mkdir(mode=0o750, parents=True, exist_ok=True)
     os.chown(core_runtime, uid, account.pw_gid)
     os.chown(scanner_runtime, uid, account.pw_gid)
+    os.chown(egress_runtime, uid, account.pw_gid)
     os.chmod(core_runtime, 0o750)
     os.chmod(scanner_runtime, 0o750)
+    os.chmod(egress_runtime, 0o750)
     fd, hosts_path = tempfile.mkstemp(
         prefix="whaxon-hosts-probe-", dir=scanner_runtime,
     )
@@ -254,6 +258,7 @@ def _orchestrate() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("-p", "--port", type=int, default=None)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--worker", nargs=3, metavar=("PORT", "HOSTS", "BROKER"))
     modes.add_argument("--connect", nargs=4, metavar=("HOST", "PORT", "BUS", "HOSTS"))

@@ -39,7 +39,7 @@ USER whaxon
 EXPOSE 5001
 
 CMD ["gunicorn", \
-     "--bind", "0.0.0.0:5001", \
+     "--bind", "127.0.0.1:5001", \
      "--workers", "2", \
      "--access-logfile", "-", \
-     "whaxon.interfaces.web.server:create_app_factory(host='0.0.0.0')"]
+     "whaxon.interfaces.web.server:create_app_factory(host='127.0.0.1')"]

@@ -84,7 +84,7 @@ class CoreAuthorizationIPCServer:
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 try:
-                    if self.path not in {"/v1/derive", "/v1/revalidate"}:
+                    if self.path not in {"/v1/derive", "/v1/revalidate", "/v1/terminate", "/v1/revoke"}:
                         self.send_error(404)
                         return
                     size = int(self.headers.get("Content-Length", "0"))
@@ -105,6 +105,14 @@ class CoreAuthorizationIPCServer:
                             task, request, payload["issuer"], payload["audience"],
                         )
                         result = asdict(claims)
+                    elif self.path in {"/v1/terminate", "/v1/revoke"}:
+                        from .provider_egress_broker import ProviderEgressBroker
+                        closed = 0
+                        for k in ("plan_id", "approval_id", "task_id", "epoch_id"):
+                            val = payload.get(k)
+                            if val and isinstance(val, str):
+                                closed += ProviderEgressBroker.terminate_all_connections(val)
+                        result = {"status": "terminated", "closed_sockets": closed}
                     else:
                         claims = ProviderCapabilityClaims(**payload["claims"])
                         result = {"valid": owner.core.revalidate_provider_capability(claims)}
@@ -214,3 +222,13 @@ class CoreAuthorizationIPCClient:
 
     def revalidate(self, claims: ProviderCapabilityClaims) -> bool:
         return self._post("/v1/revalidate", {"claims": asdict(claims)}).get("valid") is True
+
+    def revoke(
+        self, *, plan_id: str = "", approval_id: str = "", task_id: str = "", epoch_id: str = "",
+    ) -> dict:
+        payload = {
+            "plan_id": plan_id, "approval_id": approval_id,
+            "task_id": task_id, "epoch_id": epoch_id,
+        }
+        return self._post("/v1/revoke", payload)
+

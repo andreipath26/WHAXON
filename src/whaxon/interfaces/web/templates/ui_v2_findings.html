@@ -530,7 +530,7 @@ async function triageAction(status){
     const res=await fetch("/api/v2/findings/"+encodeURIComponent(selected.jobId)+"/"+encodeURIComponent(selected.seq)+"/triage",{
       method:"POST",
       headers:{"Content-Type":"application/json","Accept":"application/json"},
-      body:JSON.stringify({status:status,actor:"operator",reason:"Operator triage via Findings UI"})
+      body:JSON.stringify({status:status,reason:"Operator triage via Findings UI"})
     });
     if(!res.ok){
       const err=await res.json().catch(()=>({}));
@@ -539,9 +539,10 @@ async function triageAction(status){
     const data=await res.json();
     selected.status=data.verification_status;
     if(selected.raw)selected.raw.verification_status=data.verification_status;
+    const triagedBy=data.verified_by||data.by||"authenticated operator";
     document.getElementById("selected-finding-status").textContent=label(selected.status);
     document.getElementById("selected-finding-verdict").textContent="Recorded status: "+label(selected.status);
-    document.getElementById("selected-finding-verdict-detail").textContent="Job "+safe(selected.jobId)+", finding sequence "+safe(selected.seq)+". Triaged as "+selected.status+" by "+data.by+".";
+    document.getElementById("selected-finding-verdict-detail").textContent="Job "+safe(selected.jobId)+", finding sequence "+safe(selected.seq)+". Triaged as "+selected.status+" by "+triagedBy+".";
     setKpis();
     renderList();
     const idx=findings.indexOf(selected);
@@ -574,11 +575,14 @@ async function verifyEvidenceHash(){
     const data=await res.json();
     if(hashEl)hashEl.textContent=data.sha256;
     if(sealEl){
-      if(data.sealed){
+      if(data.verified&&data.sealed){
         sealEl.textContent="✓ Tamper-Sealed & Verified";
         sealEl.className="shrink-0 font-label-sm text-label-sm px-space-xs py-0.5 rounded bg-primary/20 text-primary font-mono font-bold";
+      }else if(data.status==="tampered"){
+        sealEl.textContent="✗ TAMPER DETECTED";
+        sealEl.className="shrink-0 font-label-sm text-label-sm px-space-xs py-0.5 rounded bg-error/20 text-error font-mono font-bold";
       }else{
-        sealEl.textContent="✓ SHA-256 Validated";
+        sealEl.textContent="⚠ Unsealed Evidence";
         sealEl.className="shrink-0 font-label-sm text-label-sm px-space-xs py-0.5 rounded bg-secondary/20 text-secondary font-mono font-bold";
       }
     }

@@ -441,6 +441,8 @@ class ScopeManager:
         if not is_ip_literal and any(
             _is_ip_rule(rule) for rule in (*self._in, *self._out)
         ):
+            if any(_rule_matches_host(rule, host) for rule in self._in) and checked.allowed:
+                return checked
             return ScopeMatch(
                 False,
                 "hostname execution cannot be safely DNS-pinned under IP/CIDR scope; use an authorized IP literal",

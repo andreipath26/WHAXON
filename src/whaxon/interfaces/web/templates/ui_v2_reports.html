@@ -752,10 +752,15 @@
               statusBadge.className="px-space-xs py-0.5 rounded bg-primary/20 text-primary font-label-sm font-semibold";
             }
           } else {
-            if(digestLabel)digestLabel.textContent="Manifest verification failed";
+            if(digestLabel)digestLabel.textContent=resData.manifest_hash||"Manifest unverified";
             if(statusBadge){
-              statusBadge.textContent="VERIFICATION FAILED";
-              statusBadge.className="px-space-xs py-0.5 rounded bg-error/20 text-error font-label-sm font-semibold";
+              if(resData.status==="unsealed"){
+                statusBadge.textContent="UNSEALED ("+(resData.unsealed_jobs||0)+" unsealed jobs)";
+                statusBadge.className="px-space-xs py-0.5 rounded bg-secondary/20 text-secondary font-label-sm font-semibold";
+              }else{
+                statusBadge.textContent="TAMPER DETECTED / FAILED";
+                statusBadge.className="px-space-xs py-0.5 rounded bg-error/20 text-error font-label-sm font-semibold";
+              }
             }
           }
         } catch(e){

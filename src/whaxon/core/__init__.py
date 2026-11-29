@@ -235,11 +235,21 @@ class Core:
             plan_id, approval_id, actor=actor,
         )
         if revoked:
-            from .provider_egress_broker import ProviderEgressBroker
+            from .provider_authorization import PROVIDER_BROKER_SOCKET
+            from .provider_egress_broker import ProviderBrokerClient, ProviderEgressBroker
             ProviderEgressBroker.terminate_all_connections(plan_id)
+            ProviderEgressBroker.terminate_all_connections(approval_id)
+            if Path(PROVIDER_BROKER_SOCKET).exists():
+                try:
+                    ProviderBrokerClient(PROVIDER_BROKER_SOCKET).terminate(
+                        plan_id=plan_id, approval_id=approval_id,
+                    )
+                except Exception:
+                    pass
             if hasattr(self, "_provider_egress_broker") and self._provider_egress_broker:
                 try:
                     self._provider_egress_broker.terminate_connections(plan_id)
+                    self._provider_egress_broker.terminate_connections(approval_id)
                 except Exception:
                     pass
             active_ids = self.store.get_active_attempt_ids_for_plan(plan_id)

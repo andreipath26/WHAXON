@@ -193,11 +193,13 @@ def _target_type(target: str) -> str:
 
 def _catalog_version(tool) -> str:
     """Version the tool identity and argv contract, not its availability."""
+    scope_mode = "pinned_network" if getattr(tool, "id", "") in _PINNED_TARGET_SCANNERS else "network"
     fields = {
         key: getattr(tool, key, "") for key in (
             "id", "binary", "args", "transport", "outfile_flag", "command",
         )
     }
+    fields["scope_mode"] = scope_mode
     digest = hashlib.sha256(
         json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:16]

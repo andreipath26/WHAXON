@@ -72,7 +72,9 @@ class ToolRunner:
         """
         if self._scope is None:
             raise RuntimeError("execution authorization service is unavailable")
-        checker = getattr(self._scope, "check_for_execution", None)
+        checker = getattr(self._scope, "check_for_pinned_execution", None) or getattr(
+            self._scope, "check_for_execution", None
+        )
         if not callable(checker):
             raise RuntimeError("V2 execution authorization service is unavailable")
         decision = checker(target)
@@ -863,8 +865,6 @@ class ToolRunner:
 
         systemd_run = shutil.which("systemd-run")
         if not systemd_run:
-            if os.environ.get("WHAXON_ENABLE_V2_LAB_INITIAL_ACCESS") == "1":
-                return list(argv)
             raise FileNotFoundError(
                 "systemd-run is required for per-task scanner egress confinement"
             )
@@ -918,11 +918,11 @@ class ToolRunner:
             raise
 
         command = [
-            systemd_run, "--user", "--wait", "--collect", "--pipe",
+            systemd_run, "--system", "--wait", "--collect", "--pipe",
             "--quiet", "--unit=whaxon-scan-" + uuid.uuid4().hex + ".service",
             "--property=IPAddressDeny=any",
             "--property=RestrictAddressFamilies=AF_INET AF_INET6",
-            "--property=InaccessiblePaths=/run/whaxon-egress /run/whaxon-core /run/whaxon-scanner",
+            "--property=InaccessiblePaths=-/run/whaxon-egress -/run/whaxon-core -/run/whaxon-scanner",
             f"--property=BindReadOnlyPaths={hosts_path}:/etc/hosts",
             "--property=BindReadOnlyPaths=/dev/null:/etc/resolv.conf",
         ]

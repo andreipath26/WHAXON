@@ -140,4 +140,9 @@ def validate_execution_port_tuple(
     if allowed_set:
         return next(iter(sorted(allowed_set)))
 
+    if not target_port and not argv_ports:
+        raise PortIsolationViolation(
+            "explicit target port or approved allowed_ports required for network isolation"
+        )
+
     return 1

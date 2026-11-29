@@ -15,9 +15,9 @@ import ssl
 import struct
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from email.message import Message
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
 from urllib.parse import urlsplit
 
@@ -98,14 +98,19 @@ def _pinned_request(
     host = parsed.hostname
     if not host:
         raise ProviderEgressDenied("provider origin has no host")
+    start_time = time.monotonic()
+    total_deadline = start_time + timeout
     addresses = _resolve_public(host, claims.port,
                                 allow_loopback=allow_loopback_http and claims.protocol == "http")
     last_error: OSError | ssl.SSLError | http.client.HTTPException | None = None
     for family, sockaddr in addresses:
+        rem_time = total_deadline - time.monotonic()
+        if rem_time <= 0:
+            raise ProviderEgressDenied("provider request exceeded wall-clock deadline before connect")
         if before_connect is not None and before_connect() is not True:
             raise ProviderEgressDenied("provider authorization changed before connect")
         sock = socket.socket(family, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
+        sock.settimeout(max(0.1, rem_time))
         if on_socket_created is not None:
             on_socket_created(sock)
         request_started = False
@@ -116,7 +121,7 @@ def _pinned_request(
             if claims.protocol == "https":
                 context = ssl.create_default_context()
                 sock = context.wrap_socket(sock, server_hostname=host)
-            conn = http.client.HTTPConnection(host, claims.port, timeout=timeout)
+            conn = http.client.HTTPConnection(host, claims.port, timeout=max(0.1, total_deadline - time.monotonic()))
             conn.sock = sock
             path = claims.path
             conn.putrequest(claims.method, path, skip_host=True, skip_accept_encoding=True)
@@ -140,9 +145,23 @@ def _pinned_request(
             request_started = True
             conn.endheaders(body if body else None)
             response = conn.getresponse()
-            data = response.read(16 * 1024 * 1024 + 1)
-            if len(data) > 16 * 1024 * 1024:
-                raise ProviderEgressDenied("provider response exceeds broker limit")
+            max_response_bytes = 16 * 1024 * 1024
+            chunks = []
+            received_bytes = 0
+            chunk_size = 64 * 1024
+            while True:
+                rem = total_deadline - time.monotonic()
+                if rem <= 0:
+                    raise ProviderEgressDenied("provider response exceeded wall-clock deadline")
+                sock.settimeout(max(0.1, rem))
+                chunk = response.read(min(chunk_size, max_response_bytes - received_bytes + 1))
+                if not chunk:
+                    break
+                received_bytes += len(chunk)
+                if received_bytes > max_response_bytes:
+                    raise ProviderEgressDenied("provider response exceeds broker limit")
+                chunks.append(chunk)
+            data = b"".join(chunks)
             result_headers = {k: v for k, v in response.getheaders()}
             status = response.status
             if before_connect is not None and before_connect() is not True:
@@ -171,17 +190,37 @@ def _pinned_request(
     raise ProviderEgressDenied("provider connection failed") from last_error
 
 
-class _BrokerServer(HTTPServer):
+class _BrokerServer(ThreadingHTTPServer):
     address_family = socket.AF_UNIX
     allow_reuse_address = False
     daemon_threads = True
 
-    def __init__(self, server_address, RequestHandlerClass, allowed_client_uids):
+    def __init__(self, server_address, RequestHandlerClass, allowed_client_uids, max_concurrency: int = 64):
         if not hasattr(socket, "SO_PEERCRED"):
             raise RuntimeError("provider broker requires Unix peer credential support")
         self.server_bind_address = server_address
         self.allowed_client_uids = frozenset(allowed_client_uids)
+        self.semaphore = threading.Semaphore(max_concurrency)
         super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address):
+        if not self.semaphore.acquire(blocking=False):
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.semaphore.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.semaphore.release()
 
     def get_request(self):
         connection, address = super().get_request()
@@ -244,22 +283,32 @@ class ProviderEgressBroker:
         self._lock = threading.Lock()
         type(self)._instances.append(self)
 
-    def register_socket(self, plan_id: str, sock: socket.socket) -> None:
+    def register_socket(self, keys: Sequence[str] | str, sock: socket.socket) -> None:
+        key_list = [keys] if isinstance(keys, str) else list(keys)
         with self._lock:
-            self._active_sockets.setdefault(plan_id, set()).add(sock)
+            for k in key_list:
+                if k:
+                    self._active_sockets.setdefault(k, set()).add(sock)
 
-    def unregister_socket(self, plan_id: str, sock: socket.socket) -> None:
+    def unregister_socket(self, keys: Sequence[str] | str, sock: socket.socket) -> None:
+        key_list = [keys] if isinstance(keys, str) else list(keys)
         with self._lock:
-            sockets = self._active_sockets.get(plan_id)
-            if sockets is not None:
-                sockets.discard(sock)
-                if not sockets:
-                    self._active_sockets.pop(plan_id, None)
+            for k in key_list:
+                sockets = self._active_sockets.get(k)
+                if sockets is not None:
+                    sockets.discard(sock)
+                    if not sockets:
+                        self._active_sockets.pop(k, None)
 
-    def terminate_connections(self, plan_id: str) -> int:
-        """Immediately and forcibly close all active upstream sockets for a plan."""
+    def terminate_connections(self, key: str) -> int:
+        """Immediately and forcibly close all active upstream sockets for a key (plan, approval, task)."""
         with self._lock:
-            sockets = list(self._active_sockets.pop(plan_id, set()))
+            sockets = list(self._active_sockets.pop(key, set()))
+            for other_key, sock_set in list(self._active_sockets.items()):
+                for s in sockets:
+                    sock_set.discard(s)
+                if not sock_set:
+                    self._active_sockets.pop(other_key, None)
         closed = 0
         for sock in sockets:
             try:
@@ -274,12 +323,12 @@ class ProviderEgressBroker:
         return closed
 
     @classmethod
-    def terminate_all_connections(cls, plan_id: str) -> int:
+    def terminate_all_connections(cls, key: str) -> int:
         """Terminate connections across all active broker instances."""
         total = 0
         for instance in list(cls._instances):
             try:
-                total += instance.terminate_connections(plan_id)
+                total += instance.terminate_connections(key)
             except Exception:
                 pass
         return total
@@ -353,12 +402,13 @@ class ProviderEgressBroker:
                 loopback = host.casefold() == "localhost"
             if not self.allow_loopback_http or not loopback:
                 raise ProviderEgressDenied("HTTP is restricted to explicit loopback")
+        sock_keys = [claims.plan_id, claims.approval_id, claims.task_id]
         status, response_headers, response_body = _pinned_request(
             claims, {str(k): str(v) for k, v in headers.items()}, body, self.timeout,
             allow_loopback_http=self.allow_loopback_http,
             before_connect=lambda: self.revalidate(claims) is True,
-            on_socket_created=lambda s: self.register_socket(claims.plan_id, s),
-            on_socket_closed=lambda s: self.unregister_socket(claims.plan_id, s),
+            on_socket_created=lambda s: self.register_socket(sock_keys, s),
+            on_socket_closed=lambda s: self.unregister_socket(sock_keys, s),
         )
         return status, response_headers, response_body
 
@@ -372,6 +422,34 @@ class ProviderEgressBroker:
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
+                if self.path in {"/v1/terminate", "/v1/revoke"}:
+                    try:
+                        size = int(self.headers.get("Content-Length", "0"))
+                        payload = json.loads(self.rfile.read(size)) if size > 0 else {}
+                        keys = []
+                        for field in ("plan_id", "approval_id", "task_id", "epoch_id", "key"):
+                            val = payload.get(field)
+                            if val and isinstance(val, str):
+                                keys.append(val)
+                        closed = 0
+                        for k in keys:
+                            closed += owner.terminate_connections(k)
+                        body = json.dumps({"status": "terminated", "closed_sockets": closed}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    except Exception as exc:
+                        body = json.dumps({"error": str(exc)}).encode("utf-8")
+                        self.send_response(500)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+
                 if self.path != "/v1/forward":
                     self.send_error(404)
                     return
@@ -481,3 +559,34 @@ class ProviderBrokerClient:
             return result
         except (ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected) as exc:
             raise PermissionError("provider broker connection rejected by peer") from exc
+
+    def terminate(
+        self, *, plan_id: str = "", approval_id: str = "", task_id: str = "", epoch_id: str = "",
+    ) -> bool:
+        """Send termination command to provider broker over Unix socket."""
+        payload = json.dumps({
+            "plan_id": plan_id,
+            "approval_id": approval_id,
+            "task_id": task_id,
+            "epoch_id": epoch_id,
+        }).encode("utf-8")
+        conn = http.client.HTTPConnection("localhost", timeout=self.timeout)
+        conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.sock.settimeout(self.timeout)
+        try:
+            conn.sock.connect(self.socket_path)
+            conn.putrequest("POST", "/v1/terminate")
+            conn.putheader("Host", "localhost")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(len(payload)))
+            conn.endheaders(payload)
+            response = conn.getresponse()
+            response.read()
+            return response.status == 200
+        except Exception:
+            return False
+        finally:
+            try:
+                conn.sock.close()
+            except OSError:
+                pass
