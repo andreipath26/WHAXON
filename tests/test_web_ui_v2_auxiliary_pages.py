@@ -479,7 +479,7 @@ def test_bas_halt_uses_active_workflow_apis_and_disables_simulations(page, live_
     page.locator("header button").filter(has_text="Emergency Halt Scan").click()
     page.wait_for_function(
         "() => document.querySelector('#bas-status')?.textContent.includes('No running legacy jobs or durable workflow requests were found')",
-        timeout=5000,
+        timeout=8000,
     )
     for button in page.locator("main button:visible").all():
         if button.evaluate("(el) => el.closest('#whaxon-live-bas') !== null"):

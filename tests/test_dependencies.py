@@ -74,6 +74,7 @@ def test_external_version_probe_is_opt_in_and_bounded(tmp_path, monkeypatch):
     executable.chmod(0o755)
     monkeypatch.setattr(dependencies.shutil, "which", lambda _binary: str(executable))
     monkeypatch.setattr(dependencies.subprocess, "run", fake_run)
+    monkeypatch.setenv("PATH", str(tmp_path))
 
     detected = dependencies.collect_dependency_report(
         data_dir=tmp_path, include_optional=False, verify_external=False

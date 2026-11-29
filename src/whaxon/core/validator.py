@@ -484,20 +484,22 @@ class Validator:
         inconclusive proof returns "inconclusive"; proving absence requires a
         separate remediation check and cannot be inferred from one replay.
         """
-        self.last_payload = None
-        if finding.kind in self.OBSERVATION_KINDS:
-            status, reason = self._validate_observation(
-                finding, target_url, revalidation=True,
-            )
-        else:
-            status, reason = self.validate(finding, target_url=target_url)
+        try:
+            if finding.kind in self.OBSERVATION_KINDS:
+                status, reason = self._validate_observation(
+                    finding, target_url, revalidation=True,
+                )
+            else:
+                status, reason = self.validate(finding, target_url=target_url)
+        except Exception as exc:
+            return "inconclusive", f"revalidation failed safely: {exc}"
         if status == "verified":
             return "still_vulnerable", f"replay still verifies: {reason}"
         if status == "refuted":
             return "fixed", f"replay no longer verifies: {reason}"
         if status == "candidate":
             return "inconclusive", f"replay was inconclusive: {reason}"
-        return "candidate", f"unexpected revalidation status: {status}"
+        return "inconclusive", f"unexpected revalidation status ({status}): {reason}"
 
     @staticmethod
     def _fetch(

@@ -274,6 +274,29 @@ class ScopeManager:
                 f"scope config at {self.path} is unreadable ({e}). "
                 f"Fix or delete it to continue."
             ) from e
+        self._enabled, self._engagement, self._in, self._out, self._notes = (
+            self._validate_policy(raw)
+        )
+
+        # A /0 rule is valid CIDR syntax but effectively authorizes the whole
+        # address family. Keep explicit operator intent possible, while making
+        # this high-blast-radius configuration visible at load time.
+        broad_rules = []
+        for rule in self._in:
+            try:
+                if ipaddress.ip_network(rule, strict=False).prefixlen == 0:
+                    broad_rules.append(rule)
+            except ValueError:
+                continue
+        if self._enabled and broad_rules:
+            logging.getLogger(__name__).warning(
+                "scope config %s includes global network rule(s) %s; "
+                "this effectively permits every address in that family",
+                self.path,
+                ", ".join(broad_rules),
+            )
+
+    def _validate_policy(self, raw: object) -> tuple[bool, str, list[str], list[str], str]:
         if not isinstance(raw, dict):
             raise RuntimeError(
                 f"scope config at {self.path} must contain a JSON object"
@@ -313,31 +336,13 @@ class ScopeManager:
                 "expected strings"
             )
 
-        self._enabled = enabled
-        self._engagement = engagement
-        self._in = _rules("in_scope")
-        self._out = _rules("out_of_scope")
-        self._notes = notes
+        return enabled, engagement, _rules("in_scope"), _rules("out_of_scope"), notes
 
-        # A /0 rule is valid CIDR syntax but effectively authorizes the whole
-        # address family. Keep explicit operator intent possible, while making
-        # this high-blast-radius configuration visible at load time.
-        broad_rules = []
-        for rule in self._in:
-            try:
-                if ipaddress.ip_network(rule, strict=False).prefixlen == 0:
-                    broad_rules.append(rule)
-            except ValueError:
-                continue
-        if self._enabled and broad_rules:
-            logging.getLogger(__name__).warning(
-                "scope config %s includes global network rule(s) %s; "
-                "this effectively permits every address in that family",
-                self.path,
-                ", ".join(broad_rules),
-            )
 
     def save(self, data: dict) -> None:
+        # Validate the entire serialized candidate before audit or disk mutation.
+        content = json.dumps(data, indent=2, allow_nan=False)
+        self._validate_policy(json.loads(content))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Record the scope-edit attempt before replacing the policy. A missing
         # audit record must never leave a new authorization policy active.
@@ -346,7 +351,7 @@ class ScopeManager:
             raise RuntimeError(
                 "scope policy was not changed because its audit record could not be written"
             )
-        _atomic_write(self.path, json.dumps(data, indent=2))
+        _atomic_write(self.path, content)
         self.load()
 
     # ---- properties ----
