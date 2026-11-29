@@ -6,14 +6,12 @@ import json
 import os
 import socket
 import struct
-import threading
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.request import Request
 
 from .provider_authorization import ProviderCapabilityClaims
-from .workflow import WorkflowPlan
 
 
 CORE_AUTH_SOCKET = "/run/whaxon-core/provider-auth.sock"
