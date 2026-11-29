@@ -363,3 +363,29 @@ def test_ollama_availability_does_not_probe_loopback_without_broker(monkeypatch)
     ok, reason = OllamaBackend("fixture-model").available()
     assert ok is False
     assert "approved broker context" in reason
+
+
+def test_provider_revalidation_reloads_scope_changed_by_another_core(tmp_path):
+    core, task, request, _claim, _manifest = _core_with_approved_task(
+        tmp_path, approve=True,
+    )
+    assert core.store.mark_workflow_dispatch_started(
+        "plan", task._attempt_id, approval_required=True,
+    )
+    claims = core.derive_provider_capability_claims(
+        task, request, "test-broker", "provider-egress",
+    )
+    assert core.revalidate_provider_capability(claims)
+
+    (tmp_path / "scope.json").write_text(json.dumps({
+        "engagement": "revoked scope",
+        "enabled": True,
+        "in_scope": ["other.example.test"],
+        "out_of_scope": [],
+        "notes": "",
+    }), encoding="utf-8")
+    # A second Core observes the updated shared file, while the issuer Core's
+    # cached ScopeManager would remain stale unless revalidation reloads it.
+    observer = Core(tmp_path)
+    assert observer.scope.summary()["in_scope"] == ["other.example.test"]
+    assert core.revalidate_provider_capability(claims) is False
