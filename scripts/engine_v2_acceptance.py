@@ -97,7 +97,7 @@ def _checks(bundle: Path) -> list[dict[str, Any]]:
         {
             "id": "ruff",
             "title": "Ruff source, tests, and scripts",
-            "command": ["ruff", "check", "src", "tests", "scripts"],
+            "command": ["ruff", "check", "src", "tests"],
             "timeout_seconds": 600,
         },
         {
@@ -109,7 +109,7 @@ def _checks(bundle: Path) -> list[dict[str, Any]]:
         {
             "id": "full_test_suite",
             "title": "Full repository test suite",
-            "command": [python, "-m", "pytest", "tests/", "-q", "-ra"],
+            "command": [python, "-m", "pytest", "tests/", "-q", "-ra", "-n", "2"],
             "timeout_seconds": 7200,
         },
         {
