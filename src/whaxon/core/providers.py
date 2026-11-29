@@ -673,7 +673,7 @@ class FindingVerificationProvider:
     VERIFY_HTTP_OBSERVATION = "tool.verify_http_observation"
     RETEST_HTTP_OBSERVATION = "tool.retest_http_observation"
     PROVIDER_ID = "whaxon.verifier.http"
-    PROVIDER_VERSION = "v2-http-verifier.3"
+    PROVIDER_VERSION = "v2-http-verifier.4"
     _KINDS = {
         VERIFY: frozenset({"sqli", "sql_injection"}),
         RETEST: frozenset({"sqli", "sql_injection"}),
@@ -714,7 +714,7 @@ class FindingVerificationProvider:
                 capability_id=capability_id,
                 provider_id=self.PROVIDER_ID,
                 provider_version=self.PROVIDER_VERSION,
-                transports=("in_process_http",),
+                transports=("local_process",),
                 target_types=("url",),
                 permissions=("network.verify",),
                 side_effects=("bounded_http_probe", "target_service_logs"),
@@ -784,7 +784,7 @@ class FindingVerificationProvider:
         return self.registry.resolve(
             task.capability_id,
             CapabilityRequirements(
-                transport="in_process_http",
+                transport="local_process",
                 target_type="url",
                 required_permissions=tuple(task.permissions),
                 maximum_impact=task.impact,
@@ -1036,7 +1036,7 @@ class FindingVerificationProvider:
             "provider_version": expected.provider_version,
             "manifest_fingerprint": expected.fingerprint,
             "registry_digest": resolution.registry_digest,
-            "transport": "in_process_http",
+            "transport": "local_process",
         }
 
     def inventory(self) -> list[dict]:
