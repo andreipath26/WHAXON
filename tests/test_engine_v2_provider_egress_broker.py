@@ -245,7 +245,6 @@ def test_unix_broker_rejects_unapproved_peer_uid(tmp_path):
         issuer="test-broker",
         audience="provider-egress",
     )
-    token = authority.issue(claims, allow_loopback_http=True)
     broker = ProviderEgressBroker(
         str(tmp_path / "peer.sock"),
         authority=authority,
@@ -293,7 +292,6 @@ def test_broker_rejects_request_body_or_header_drift_before_upstream(tmp_path):
         issuer="test-broker",
         audience="provider-egress",
     )
-    token = authority.issue(claims, allow_loopback_http=True)
     broker = ProviderEgressBroker(
         str(tmp_path / "drift.sock"),
         authority=authority,
