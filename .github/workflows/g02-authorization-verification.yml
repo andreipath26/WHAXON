@@ -1,0 +1,169 @@
+name: Engine V2 G02 consolidated verification
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/g02-authorization-verification.yml"
+      - "src/whaxon/core/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "docs/ENGINE_V2_G02_VERIFICATION_2026-11-29.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g02-verification-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  full-pytest-coverage:
+    name: Full pytest and coverage (exact PR head)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out exact candidate commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install project and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" pytest-cov
+
+      - name: Run focused G02 tests and full pytest with coverage
+        id: test
+        env:
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set +e
+          python -m pytest tests/test_engine_v2_g02_*.py tests/test_engine_v2_provider_proxy_isolation.py --junitxml=g02-focused-junit.xml
+          focused_status=$?
+          python -m pytest --junitxml=g02-full-junit.xml --cov=whaxon.core --cov-report=term-missing --cov-report=json:g02-coverage.json
+          full_status=$?
+          echo "focused_exit=$focused_status" >> "$GITHUB_OUTPUT"
+          echo "full_exit=$full_status" >> "$GITHUB_OUTPUT"
+          if [ "$focused_status" -ne 0 ] || [ "$full_status" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Create machine-readable result summary
+        if: always()
+        env:
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
+          FOCUSED_EXIT: ${{ steps.test.outputs.focused_exit }}
+          FULL_EXIT: ${{ steps.test.outputs.full_exit }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          def summarize(path):
+              report = Path(path)
+              result = {
+                  "junit_file": path,
+                  "junit_available": report.is_file(),
+                  "collected": 0,
+                  "passed": 0,
+                  "failed": 0,
+                  "errors": 0,
+                  "skipped": 0,
+              }
+              if report.is_file():
+                  root = ET.parse(report).getroot()
+                  cases = root.findall(".//testcase")
+                  result["collected"] = len(cases)
+                  result["failed"] = sum(
+                      child.tag == "failure"
+                      for case in cases for child in list(case)
+                  )
+                  result["errors"] = sum(
+                      child.tag == "error"
+                      for case in cases for child in list(case)
+                  )
+                  result["skipped"] = sum(
+                      child.tag == "skipped"
+                      for case in cases for child in list(case)
+                  )
+                  result["passed"] = (
+                      result["collected"] - result["failed"]
+                      - result["errors"] - result["skipped"]
+                  )
+              result["pass_rate_percent"] = (
+                  round(100 * result["passed"] / result["collected"], 2)
+                  if result["collected"] else None
+              )
+              return result
+
+          focused = summarize("g02-focused-junit.xml")
+          full = summarize("g02-full-junit.xml")
+          result = {
+              "candidate_sha": os.environ["CANDIDATE_SHA"],
+              "workflow_run_id": os.environ["WORKFLOW_RUN_ID"],
+              "workflow_run_attempt": int(os.environ["WORKFLOW_RUN_ATTEMPT"]),
+              "focused_exit": os.environ.get("FOCUSED_EXIT"),
+              "full_exit": os.environ.get("FULL_EXIT"),
+              "focused_g02": focused,
+              "full_pytest": full,
+              "all_collected_tests_passed": (
+                  os.environ.get("FOCUSED_EXIT") == "0"
+                  and os.environ.get("FULL_EXIT") == "0"
+                  and focused["junit_available"]
+                  and full["junit_available"]
+                  and focused["collected"] > 0
+                  and full["collected"] > 0
+                  and all(
+                      suite["failed"] == 0
+                      and suite["errors"] == 0
+                      and suite["skipped"] == 0
+                      for suite in (focused, full)
+                  )
+              ),
+          }
+          Path("g02-test-summary.json").write_text(
+              json.dumps(result, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          print(json.dumps(result, indent=2, sort_keys=True))
+          PY
+
+      - name: Enforce complete pass rate
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path("g02-test-summary.json")
+          if not path.is_file():
+              raise SystemExit("machine-readable G02 test summary is missing")
+          result = json.loads(path.read_text(encoding="utf-8"))
+          if not result["all_collected_tests_passed"]:
+              raise SystemExit("G02 verification requires 100% pass rate and zero skips")
+          PY
+
+      - name: Upload exact-head test and coverage evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: g02-verification-${{ github.event.pull_request.head.sha }}-run-${{ github.run_id }}
+          path: |
+            g02-focused-junit.xml
+            g02-full-junit.xml
+            g02-coverage.json
+            g02-test-summary.json
+          if-no-files-found: warn
+          retention-days: 90
