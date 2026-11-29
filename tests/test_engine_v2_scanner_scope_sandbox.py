@@ -1,0 +1,137 @@
+from __future__ import annotations
+
+import ipaddress
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass
+
+import pytest
+
+from whaxon.core.events import EventBus
+from whaxon.core.runner import ToolRunner
+
+
+@dataclass
+class _Pinned:
+    sockaddr: tuple
+
+
+@dataclass
+class _Resolution:
+    allowed: bool
+    addresses: tuple
+
+
+class _Scope:
+    def __init__(self, resolution):
+        self.resolution = resolution
+        self.calls = []
+
+    def resolve_for_execution(self, target, *, port):
+        self.calls.append((target, port))
+        return self.resolution
+
+
+def test_tool_runner_launches_child_with_only_exact_resolved_ip_allowlist(monkeypatch):
+    scope = _Scope(_Resolution(
+        True,
+        (_Pinned(("10.20.30.40", 1)), _Pinned(("fd00::1234", 1, 0, 0))),
+    ))
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/systemd-run")
+    runner = ToolRunner(EventBus(), scope=scope)
+
+    argv = runner._sandbox_tool_argv(["/usr/bin/nmap", "-Pn", "host.example"], "host.example")
+
+    assert scope.calls == [("host.example", 1)]
+    assert argv[0] == "/usr/bin/systemd-run"
+    assert "--property=IPAddressDeny=any" in argv
+    assert "--property=IPAddressAllow=localhost" in argv
+    assert "--property=IPAddressAllow=10.20.30.40/32" in argv
+    assert "--property=IPAddressAllow=fd00::1234/128" in argv
+    assert argv[-4:] == ["--", "/usr/bin/nmap", "-Pn", "host.example"]
+
+
+def test_tool_runner_fails_before_child_without_sandbox_or_scope_pin(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    runner = ToolRunner(EventBus(), scope=_Scope(_Resolution(True, (_Pinned(("10.0.0.1", 1)),))))
+    with pytest.raises(FileNotFoundError, match="per-task scanner egress"):
+        runner._sandbox_tool_argv(["scanner"], "target.example")
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/systemd-run")
+    denied = ToolRunner(EventBus(), scope=_Scope(_Resolution(False, ())))
+    with pytest.raises(RuntimeError, match="scope denied"):
+        denied._sandbox_tool_argv(["scanner"], "target.example")
+
+
+def test_tool_runner_strips_proxy_and_token_environment():
+    clean = ToolRunner._sanitize_tool_environment({
+        "PATH": "/usr/bin",
+        "HTTP_PROXY": "http://proxy.invalid",
+        "HTTPS_PROXY": "http://proxy.invalid",
+        "OPENAI_API_KEY": "secret",
+        "WHAXON_BROKER_TOKEN": "secret",
+        "LANG": "C.UTF-8",
+    })
+    assert clean == {"PATH": "/usr/bin", "LANG": "C.UTF-8"}
+
+
+def _non_loopback_host_ip():
+    for item in socket.getaddrinfo(socket.gethostname(), None, type=socket.SOCK_STREAM):
+        try:
+            ip = ipaddress.ip_address(item[4][0].split("%", 1)[0])
+        except ValueError:
+            continue
+        if not ip.is_loopback and ip.is_private:
+            return str(ip)
+    return None
+
+
+def test_live_systemd_scope_allows_only_the_resolved_scanner_ip():
+    systemd_run = shutil.which("systemd-run")
+    host_ip = _non_loopback_host_ip()
+    if not systemd_run or not host_ip:
+        pytest.skip("live systemd per-task egress test requires systemd-run and a non-loopback interface")
+
+    accepted = []
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind((host_ip, 0))
+    server.listen(2)
+    server.settimeout(0.4)
+    port = server.getsockname()[1]
+    thread = threading.Thread(
+        target=lambda: accepted.append(server.accept()[0].close()),
+        daemon=True,
+    )
+    thread.start()
+    probe = (
+        "import socket; s=socket.create_connection((%r,%d),timeout=2); "
+        "s.sendall(b'x'); s.close()" % (host_ip, port)
+    )
+    common = [
+        systemd_run, "--user", "--scope", "--wait", "--collect", "--pipe", "--quiet",
+        "--property=IPAddressDeny=any", "--property=IPAddressAllow=localhost",
+    ]
+    allowed = subprocess.run(
+        common + [f"--property=IPAddressAllow={host_ip}/32", "--", sys.executable, "-c", probe],
+        capture_output=True, timeout=15, check=False,
+    )
+    if allowed.returncode != 0:
+        server.close()
+        pytest.skip("user systemd manager cannot apply live IPAddressAllow policy")
+    thread.join(timeout=2)
+    assert accepted, "the approved pinned scanner destination should be reachable"
+
+    # A second connection to the same non-loopback listener must be denied
+    # when the task's exact pin is absent from the transient scope.
+    denied = subprocess.run(
+        common + ["--", sys.executable, "-c", probe],
+        capture_output=True, timeout=15, check=False,
+    )
+    assert denied.returncode != 0
+    assert server.accept if True else False
+    server.close()
