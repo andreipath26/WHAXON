@@ -880,6 +880,8 @@ class ToolRunner:
         command = [
             systemd_run, "--user", "--scope", "--wait", "--collect", "--pipe",
             "--quiet", "--property=IPAddressDeny=any",
+            "--property=RestrictAddressFamilies=AF_INET AF_INET6",
+            "--property=InaccessiblePaths=/run/whaxon-egress",
             f"--property=BindReadOnlyPaths={hosts_path}:/etc/hosts",
             "--property=BindReadOnlyPaths=/dev/null:/etc/resolv.conf",
         ]
