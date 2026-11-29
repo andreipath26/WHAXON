@@ -8,29 +8,33 @@ import pwd
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
+from pathlib import Path
 
 
-def _scanner_command(port: int, *, allow_loopback: bool) -> list[str]:
+def _scanner_command(host: str, port: int, hosts_path: str, *, allow_loopback: bool) -> list[str]:
     command = [
         "systemd-run", "--user", "--wait", "--collect", "--pipe", "--quiet",
         "--unit=whaxon-egress-probe-" + uuid.uuid4().hex + ".service",
         "--property=IPAddressDeny=any",
         "--property=RestrictAddressFamilies=AF_INET AF_INET6",
         "--property=InaccessiblePaths=/run/whaxon-egress",
+        f"--property=BindReadOnlyPaths={hosts_path}:/etc/hosts",
+        "--property=BindReadOnlyPaths=/dev/null:/etc/resolv.conf",
     ]
     if allow_loopback:
         command.append("--property=IPAddressAllow=127.0.0.1/32")
     return [
         *command, "--", sys.executable, __file__,
-        "--connect", str(port),
+        "--connect", host, str(port),
     ]
 
 
-def _worker(port: int) -> int:
-    # The production worker is restricted to AF_UNIX. Hostname resolution must
+def _worker(port: int, hosts_path: str) -> int:
+    # Production worker is restricted to AF_UNIX. Hostname resolution must
     # therefore use the local systemd-resolved NSS socket, never IP DNS.
     socket.getaddrinfo("example.com", 443, type=socket.SOCK_STREAM)
     direct = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -44,23 +48,31 @@ def _worker(port: int) -> int:
     finally:
         direct.close()
 
-    allowed = subprocess.run(
-        _scanner_command(port, allow_loopback=True),
+    pinned = subprocess.run(
+        _scanner_command("pinned.test", port, hosts_path, allow_loopback=True),
         capture_output=True, text=True, timeout=30,
     )
-    if allowed.returncode:
-        raise RuntimeError("pinned child service failed: " + allowed.stderr)
-    denied = subprocess.run(
-        _scanner_command(port, allow_loopback=False),
+    if pinned.returncode:
+        raise RuntimeError("pinned child service failed: " + pinned.stderr)
+
+    unmapped = subprocess.run(
+        _scanner_command("unmapped.invalid", port, hosts_path, allow_loopback=True),
         capture_output=True, text=True, timeout=30,
     )
-    if denied.returncode == 0:
+    if unmapped.returncode == 0:
+        raise RuntimeError("child resolved an unmapped hostname despite DNS masking")
+
+    unpinned = subprocess.run(
+        _scanner_command("pinned.test", port, hosts_path, allow_loopback=False),
+        capture_output=True, text=True, timeout=30,
+    )
+    if unpinned.returncode == 0:
         raise RuntimeError("unpinned child service reached the test listener")
     return 0
 
 
-def _connect(port: int) -> int:
-    with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+def _connect(host: str, port: int) -> int:
+    with socket.create_connection((host, port), timeout=3) as connection:
         connection.sendall(b"x")
     try:
         socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -72,13 +84,22 @@ def _connect(port: int) -> int:
 def _orchestrate() -> int:
     if os.geteuid() != 0:
         raise SystemExit("run this probe as root so it can start a constrained system service")
-    uid = pwd.getpwnam("whaxon").pw_uid
+    account = pwd.getpwnam("whaxon")
+    uid = account.pw_uid
     runtime = f"/run/user/{uid}"
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline and not os.path.exists(os.path.join(runtime, "bus")):
         time.sleep(0.25)
     if not os.path.exists(os.path.join(runtime, "bus")):
         raise SystemExit("whaxon user manager bus did not become ready")
+
+    fd, hosts_path = tempfile.mkstemp(prefix="whaxon-hosts-probe-", dir=runtime)
+    with os.fdopen(fd, "w", encoding="ascii") as hosts:
+        hosts.write("127.0.0.1 pinned.test\\n")
+        hosts.flush()
+        os.fsync(hosts.fileno())
+    os.chown(hosts_path, uid, account.pw_gid)
+    os.chmod(hosts_path, 0o400)
 
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -108,40 +129,47 @@ def _orchestrate() -> int:
         "--property=User=whaxon",
         "--property=IPAddressDeny=any",
         "--property=RestrictAddressFamilies=AF_UNIX",
+        "--property=NoNewPrivileges=true",
+        "--property=PrivateTmp=true",
+        "--property=ProtectSystem=strict",
+        "--property=ProtectHome=true",
+        "--property=ProtectControlGroups=true",
+        "--property=RestrictNamespaces=true",
         f"--property=Environment=XDG_RUNTIME_DIR={runtime}",
         f"--property=Environment=DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus",
-        "--", sys.executable, __file__, "--worker", str(port),
+        "--", sys.executable, __file__, "--worker", str(port), hosts_path,
     ]
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=90)
         if result.returncode:
             raise SystemExit(
-                "worker service-context probe failed; hostname resolution, "
-                "user-manager child service, or fail-closed IP policy is unavailable:\\n"
+                "worker service-context probe failed; Unix DNS, user-manager child "
+                "service, or pinned policy is unavailable:\\n"
                 + result.stdout + result.stderr
             )
         time.sleep(0.3)
         if accepted != [b"x"]:
             raise SystemExit(f"expected one authorized pinned connection; got {accepted!r}")
-        print("worker AF_UNIX resolver succeeded; direct IP and AF_UNIX denied; "
-              "pinned child connected; unpinned child blocked")
+        print("worker Unix DNS succeeded; direct IP denied; pinned hostname connected; "
+              "unmapped DNS and unpinned target blocked; scanner AF_UNIX denied")
     finally:
         stop.set()
         listener.close()
         thread.join(timeout=2)
+        Path(hosts_path).unlink(missing_ok=True)
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--worker", type=int)
-    modes.add_argument("--connect", type=int)
+    modes.add_argument("--worker", nargs=2, metavar=("PORT", "HOSTS"))
+    modes.add_argument("--connect", nargs=2, metavar=("HOST", "PORT"))
     args = parser.parse_args()
-    if args.worker is not None:
-        return _worker(args.worker)
-    if args.connect is not None:
-        return _connect(args.connect)
+    if args.worker:
+        return _worker(int(args.worker[0]), args.worker[1])
+    if args.connect:
+        return _connect(args.connect[0], int(args.connect[1]))
     return _orchestrate()
 
 
