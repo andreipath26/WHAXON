@@ -53,10 +53,13 @@ The scanner child service is restricted to AF_INET/AF_INET6, cannot open AF_UNIX
 sockets, and has `/run/whaxon-egress` inaccessible. That prevents a same-UID scanner
 from presenting forged workflow identifiers to the provider broker over its UDS.
 
-The standalone CLI, TUI, and GUI launchers deny all IP traffic, including loopback.
-They use the broker's Unix socket for provider calls. Scanner tasks started through
-the authorized worker use the per-task scope; without working systemd filtering the
-entrypoint or scanner fails before tool execution.
+On Linux, standalone CLI, TUI, and GUI launchers use a transient user-systemd scope
+with deny-all IP filtering when a user manager is available. If systemd or its user
+manager is unavailable, the sanitized launcher still permits local/read-only UI
+commands. In that fallback there is no app-wide OS network boundary: provider API
+calls remain broker-only, and scanner process creation fails closed unless its
+per-task systemd IP allowlist can be applied. Deploy with the user manager enabled
+when an app-wide cgroup boundary is required.
 
 ## Verification and deployment boundary
 
