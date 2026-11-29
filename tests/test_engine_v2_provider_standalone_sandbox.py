@@ -88,8 +88,6 @@ def test_windows_launcher_keeps_required_system_environment(monkeypatch):
     assert environment["COMSPEC"] == r"C:\\Windows\\System32\\cmd.exe"
     assert "HTTP_PROXY" not in environment
 
-
-
 def test_worker_service_hides_home_and_exposes_only_the_user_bus():
     unit = Path(__file__).resolve().parents[1] / "whaxon-workflow-worker.service"
     text = unit.read_text(encoding="utf-8")
@@ -101,12 +99,9 @@ def test_worker_service_hides_home_and_exposes_only_the_user_bus():
     assert "RuntimeDirectory=whaxon-core" in text
     assert "RuntimeDirectoryMode=0750" in text
 
-
-
 def test_runner_uses_pinned_hosts_in_worker_runtime_directory(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
     import shutil
+    from types import SimpleNamespace
 
     from whaxon.core.runner import ToolRunner
 
