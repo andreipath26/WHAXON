@@ -1106,8 +1106,31 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         try:
             return jsonify({
                 "items": core.workflow_approval_queue(limit=int(raw_limit)),
+                "stats": core.workflow_approval_stats(),
             })
         except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.get("/api/v2/approval-history")
+    def workflow_v2_approval_history():
+        raw_limit = request.args.get("limit", "100")
+        if (
+            len(raw_limit) > 4 or not raw_limit.isascii()
+            or not raw_limit.isdecimal() or not 1 <= int(raw_limit) <= 1000
+        ):
+            return jsonify({"error": "history limit must be between 1 and 1000"}), 400
+        try:
+            return jsonify({
+                "items": core.workflow_approval_history(limit=int(raw_limit)),
+            })
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.get("/api/v2/approval-stats")
+    def workflow_v2_approval_stats():
+        try:
+            return jsonify(core.workflow_approval_stats())
+        except Exception as exc:
             return jsonify({"error": str(exc)}), 400
 
     @app.post("/api/v2/workflows/<plan_id>/approvals/<approval_id>/revoke")

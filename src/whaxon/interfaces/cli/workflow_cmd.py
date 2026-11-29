@@ -132,6 +132,10 @@ def _parser() -> argparse.ArgumentParser:
     approval_revoke.add_argument("--id", required=True)
     approval_revoke.add_argument("--approval-id", required=True)
     approval_revoke.add_argument("--actor", required=True)
+    approval_queue = approval_commands.add_parser("queue", help="list pending tasks requiring operator approval")
+    approval_queue.add_argument("--limit", type=int, default=100)
+    approval_history = approval_commands.add_parser("history", help="list attributable historical approvals")
+    approval_history.add_argument("--limit", type=int, default=100)
     save = plan_commands.add_parser("save", help="validate and persist a JSON workflow plan")
     save.add_argument("--id", required=True, help="immutable persisted plan identifier")
     save.add_argument("--file", required=True, type=Path, help="JSON file containing a WorkflowPlan")
@@ -481,6 +485,16 @@ def main(args: list[str] | None = None) -> int:
                     options.id, options.approval_id, actor=options.actor,
                 )
                 print(json.dumps({"approval_id": options.approval_id, "revoked": revoked}))
+                return 0
+            if options.approval_command == "queue":
+                print(json.dumps(
+                    core.workflow_approval_queue(limit=options.limit), indent=2, sort_keys=True,
+                ))
+                return 0
+            if options.approval_command == "history":
+                print(json.dumps(
+                    core.workflow_approval_history(limit=options.limit), indent=2, sort_keys=True,
+                ))
                 return 0
         if options.command == "plan" and options.plan_command == "followups":
             proposal = core.propose_workflow_followups(

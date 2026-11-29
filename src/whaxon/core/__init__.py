@@ -259,10 +259,13 @@ class Core:
 
     def workflow_approval_queue(self, *, limit: int = 100):
         """Return bounded persisted V2 tasks and their exact approval state."""
+        import json
+
         candidates = self.store.list_workflow_approval_candidates(limit=limit)
         approvals_by_plan = {}
         for item in candidates:
             plan_id = item["plan_id"]
+            task_key = item["task_key"]
             if plan_id not in approvals_by_plan:
                 try:
                     approvals_by_plan[plan_id] = self.store.list_workflow_approvals(plan_id)
@@ -272,18 +275,95 @@ class Core:
                     approvals_by_plan[plan_id] = []
             approvals = approvals_by_plan[plan_id]
             task_approvals = [
-                row for row in approvals if row["task_key"] == item["task_key"]
+                row for row in approvals if row["task_key"] == task_key
             ]
             item["current_approval"] = task_approvals[-1] if task_approvals else None
             try:
                 item["approval_valid"] = self.store.has_valid_workflow_approval(
-                    plan_id, item["task_key"],
+                    plan_id, task_key,
                 ) is True
             except Exception:
                 # Malformed plan or approval data remains visible for review,
                 # but cannot be treated as an authorization.
                 item["approval_valid"] = False
+            try:
+                epoch_info = self.store.get_workflow_auth_epoch(plan_id)
+                item["auth_epoch"] = epoch_info.get("auth_epoch", 1)
+                item["revocation_in_flight"] = epoch_info.get("revocation_in_flight", 0)
+            except Exception:
+                item["auth_epoch"] = 1
+                item["revocation_in_flight"] = 0
+            try:
+                c = self.store._conn()
+                try:
+                    t_row = c.execute(
+                        "SELECT inputs_json, timeout_s, permissions_json FROM workflow_tasks WHERE plan_id=? AND task_key=?",
+                        (plan_id, task_key),
+                    ).fetchone()
+                    if t_row:
+                        raw_inp = t_row["inputs_json"]
+                        item["inputs"] = json.loads(raw_inp) if raw_inp else {}
+                        item["timeout_s"] = t_row["timeout_s"]
+                        raw_perm = t_row["permissions_json"]
+                        item["permissions"] = json.loads(raw_perm) if raw_perm else []
+                finally:
+                    c.close()
+            except Exception:
+                item["inputs"] = {}
+                item["timeout_s"] = 0
+                item["permissions"] = []
         return candidates
+
+    def workflow_approval_history(self, *, limit: int = 100):
+        """Return attributable historical workflow approvals across all plans."""
+        import json
+
+        c = self.store._conn()
+        try:
+            rows = c.execute(
+                "SELECT a.approval_id, a.plan_id, a.task_key, a.actor, a.policy_version, "
+                "a.created_at, a.revoked_at, a.binding_json, p.digest, m.id AS mission_id, "
+                "m.objective, t.capability_id, t.target, t.impact, t.status AS task_status "
+                "FROM workflow_approvals a "
+                "JOIN workflow_plans p ON p.id=a.plan_id "
+                "JOIN missions m ON m.id=p.mission_id "
+                "LEFT JOIN workflow_tasks t ON t.plan_id=a.plan_id AND t.task_key=a.task_key "
+                "ORDER BY a.created_at DESC, a.approval_id LIMIT ?",
+                (limit,),
+            ).fetchall()
+            items = []
+            for row in rows:
+                item = dict(row)
+                try:
+                    binding = json.loads(item.pop("binding_json", "{}"))
+                    item["expires_at"] = binding.get("expires_at")
+                    item["input_digest"] = binding.get("input_digest")
+                except Exception:
+                    item["expires_at"] = None
+                    item["input_digest"] = None
+                items.append(item)
+            return items
+        finally:
+            c.close()
+
+    def workflow_approval_stats(self):
+        """Return aggregate summary metrics for approvals."""
+        c = self.store._conn()
+        try:
+            total_approvals = c.execute("SELECT COUNT(*) FROM workflow_approvals").fetchone()[0]
+            active_approvals = c.execute(
+                "SELECT COUNT(*) FROM workflow_approvals WHERE revoked_at IS NULL",
+            ).fetchone()[0]
+            revoked_approvals = c.execute(
+                "SELECT COUNT(*) FROM workflow_approvals WHERE revoked_at IS NOT NULL",
+            ).fetchone()[0]
+            return {
+                "total_approvals": total_approvals,
+                "active_approvals": active_approvals,
+                "revoked_approvals": revoked_approvals,
+            }
+        finally:
+            c.close()
 
     def configure_workflow_rate_limit(self, plan_id: str, *, min_spacing_s: float):
         return self.store.set_workflow_rate_limit(plan_id, min_spacing_s=min_spacing_s)
