@@ -167,3 +167,9 @@ def test_msf_session_identity_requires_v2_authorization_service():
 
     with pytest.raises(RuntimeError, match="authorization service is unavailable"):
         runner._authorize_session_host("127.0.0.1", source="test")
+
+
+def test_unauthenticated_raw_process_method_is_not_public():
+    # Process creation stays an internal ToolRunner primitive. Supported
+    # callers must enter through run_tool after V2 authorization.
+    assert not hasattr(ToolRunner, "run")
