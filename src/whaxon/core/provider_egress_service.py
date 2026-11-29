@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import os
-import signal
 import pwd
+import signal
 from pathlib import Path
 
 from .provider_authorization import ProviderCapabilityAuthority, SqliteCapabilityNonceStore
