@@ -839,7 +839,22 @@ class ToolRunner:
         resolver = getattr(self._scope, "resolve_for_execution", None)
         if not callable(resolver):
             raise RuntimeError("scope service cannot provide pinned network destinations")
-        resolution = resolver(target, port=1)
+        from urllib.parse import urlsplit
+
+        candidate = target if "://" in target else "//" + target
+        try:
+            parsed_target = urlsplit(candidate)
+            target_host = parsed_target.hostname
+            target_port = parsed_target.port or (
+                443 if parsed_target.scheme == "https"
+                else 80 if parsed_target.scheme == "http"
+                else 1
+            )
+        except ValueError as exc:
+            raise RuntimeError("scanner target URL has an invalid port") from exc
+        if not target_host:
+            raise RuntimeError("scanner target has no authorized host")
+        resolution = resolver(target_host, port=target_port)
         if not getattr(resolution, "allowed", False):
             raise RuntimeError("scope denied scanner egress before process creation")
         addresses = getattr(resolution, "addresses", ())
@@ -863,18 +878,21 @@ class ToolRunner:
             ]
         else:
             hosts_lines = []
-        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+        runtime_dir = os.environ.get(
+            "WHAXON_CORE_RUNTIME_DIR",
+            os.environ.get("XDG_RUNTIME_DIR", ""),
+        )
         runtime_path = Path(runtime_dir)
         try:
             runtime_stat = runtime_path.stat()
         except OSError as exc:
-            raise RuntimeError("scanner scope requires a shared XDG_RUNTIME_DIR") from exc
+            raise RuntimeError("scanner scope requires a shared protected runtime directory") from exc
         if (
             not runtime_path.is_dir()
             or runtime_stat.st_uid != os.getuid()
-            or runtime_stat.st_mode & 0o077
+            or runtime_stat.st_mode & 0o027
         ):
-            raise RuntimeError("scanner scope XDG_RUNTIME_DIR has unsafe ownership or mode")
+            raise RuntimeError("scanner scope runtime directory has unsafe ownership or mode")
         fd, hosts_path = tempfile.mkstemp(
             prefix="whaxon-hosts-", text=True, dir=runtime_dir,
         )
