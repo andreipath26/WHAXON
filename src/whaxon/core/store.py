@@ -6,6 +6,45 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from typing import Literal
+
+from .provider_execution import (
+    provider_capability_identity_is_known,
+    provider_supports_result_only_recovery,
+    provider_tool_id_for_capability,
+)
+
+
+def _workflow_attempt_error_category(status, error):
+    """Project persisted failure details to safe report categories only."""
+    if not isinstance(error, str) or not error or status == "succeeded":
+        return None
+    fixed_categories = {
+        "deterministic policy denied task": "authorization_denied",
+        "dispatch-boundary policy denied task": "dispatch_authorization_denied",
+        "cancelled before provider dispatch": "cancelled_before_dispatch",
+        "durable execution gate closed before provider dispatch": "dispatch_gate_closed",
+        "task timed out; reconcile before retry": "provider_timeout_uncertain",
+        "cancellation requested while provider was executing; outcome requires reconciliation":
+            "cancelled_outcome_uncertain",
+        "scheduler cancelled while task was active; reconcile before retry":
+            "scheduler_cancelled_outcome_uncertain",
+    }
+    if error in fixed_categories:
+        return fixed_categories[error]
+    if error.startswith("policy authorization failed closed:"):
+        return "authorization_check_failed_closed"
+    if error.startswith("dispatch-boundary authorization failed closed:"):
+        return "dispatch_authorization_check_failed_closed"
+    if error.startswith("provider outcome unknown after dispatch:"):
+        return "provider_outcome_uncertain"
+    return {
+        "blocked": "authorization_blocked",
+        "failed": "task_failed",
+        "cancelled": "task_cancelled",
+        "uncertain": "outcome_uncertain",
+    }.get(status, "attempt_error")
+
 
 _APPROVAL_CANDIDATE_PAGE_SIZE = 256
 _APPROVAL_CANDIDATE_SCAN_BUDGET = 10_000
@@ -15,7 +54,15 @@ SCHEMA = """
 -- Registered V2 jobs must never be dispatched by legacy follow-up rules.
 CREATE TABLE IF NOT EXISTS engine_v2_execution_jobs (
     job_id TEXT PRIMARY KEY,
-    marked_at REAL NOT NULL
+    marked_at REAL NOT NULL,
+    capability_id TEXT,
+    provider_id TEXT,
+    provider_version TEXT,
+    manifest_fingerprint TEXT
+);
+CREATE TABLE IF NOT EXISTS engine_v2_provider_result_seals (
+    attempt_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, digest TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1, sealed_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, tool TEXT DEFAULT '', target TEXT DEFAULT '', status TEXT DEFAULT 'starting', exit_code INTEGER, error TEXT, started_at REAL, finished_at REAL, duration_s REAL, lease_owner TEXT, lease_token TEXT, heartbeat_at REAL);
 CREATE TABLE IF NOT EXISTS lines (job_id TEXT, seq INTEGER, stream TEXT, text TEXT, PRIMARY KEY (job_id, seq));
@@ -72,6 +119,13 @@ CREATE TABLE IF NOT EXISTS workflow_approvals (
     revoked_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_workflow_approvals_plan ON workflow_approvals(plan_id, task_key);
+CREATE TABLE IF NOT EXISTS workflow_auth_epochs (
+    plan_id TEXT PRIMARY KEY,
+    auth_epoch INTEGER NOT NULL DEFAULT 1,
+    revocation_in_flight INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_auth_epochs_plan ON workflow_auth_epochs(plan_id);
 CREATE TABLE IF NOT EXISTS workflow_rate_limits (
     plan_id TEXT PRIMARY KEY,
     min_spacing_s REAL NOT NULL,
@@ -101,6 +155,10 @@ CREATE TABLE IF NOT EXISTS mission_execution_limits (
     mission_id TEXT PRIMARY KEY,
     max_total_attempts INTEGER NOT NULL,
     max_concurrency INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mission_runtime_limits (
+    mission_id TEXT PRIMARY KEY,
+    max_runtime_s REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS workflow_limits (
     plan_id TEXT PRIMARY KEY,
@@ -159,14 +217,11 @@ def _workflow_evidence_digest(conn, *, attempt_id, job_id, target, capability_id
     ).fetchone()
     if not isinstance(capability_id, str) or not capability_id:
         return None
-    expected_tool = (
-        capability_id.removeprefix("tool.")
-        if capability_id.startswith("tool.") else capability_id
-    )
+    expected_tool = provider_tool_id_for_capability(capability_id)
     if (
         job is None or job["tool"] != expected_tool
         or job["target"] != target or job["status"] != "finished"
-        or job["exit_code"] != 0
+        or not isinstance(job["exit_code"], int) or isinstance(job["exit_code"], bool)
     ):
         return None
     snapshot = {
@@ -188,6 +243,32 @@ def _workflow_evidence_digest(conn, *, attempt_id, job_id, target, capability_id
         ]
     encoded = json.dumps(snapshot, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _recovery_findings_are_well_formed(conn, job_id: str) -> bool:
+    """Reject corrupt persisted finding rows before recovery seals them."""
+    rows = conn.execute(
+        "SELECT seq, kind, severity, source, data_json, raw_line, enrichment_json, "
+        "verification_status, verified_by, verification_reason "
+        "FROM findings WHERE job_id=? ORDER BY seq", (job_id,),
+    ).fetchall()
+    for row in rows:
+        if (
+            type(row["seq"]) is not int or row["seq"] < 0
+            or any(not isinstance(row[key], str) for key in (
+                "kind", "severity", "source", "raw_line", "verification_status",
+                "verified_by", "verification_reason",
+            ))
+        ):
+            return False
+        try:
+            data = json.loads(row["data_json"] or "{}")
+            enrichment = json.loads(row["enrichment_json"] or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return False
+        if not isinstance(data, dict) or not isinstance(enrichment, dict):
+            return False
+    return True
 
 
 def _signature_for(kind: str, data: dict) -> str:
@@ -265,6 +346,16 @@ class JobStore:
         c = self._conn()
         try:
             c.executescript(SCHEMA)
+            for column in (
+                "capability_id TEXT", "provider_id TEXT", "provider_version TEXT",
+                "manifest_fingerprint TEXT",
+            ):
+                try:
+                    c.execute(
+                        f"ALTER TABLE engine_v2_execution_jobs ADD COLUMN {column}"
+                    )
+                except sqlite3.OperationalError:
+                    pass
             # Durable worker leases. Existing databases are upgraded in place.
             try:
                 c.execute("ALTER TABLE task_attempts ADD COLUMN heartbeat_at REAL")
@@ -344,6 +435,11 @@ class JobStore:
                 pass
             c.execute("UPDATE workflow_tasks SET task_key=id WHERE task_key IS NULL")
             c.execute("CREATE TABLE IF NOT EXISTS approvals (run_id TEXT, seq INTEGER, user TEXT, answer TEXT, note TEXT, at REAL, PRIMARY KEY (run_id, seq))")
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS workflow_auth_epochs ("
+                "plan_id TEXT PRIMARY KEY, auth_epoch INTEGER NOT NULL DEFAULT 1, "
+                "revocation_in_flight INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL)"
+            )
         finally: c.close()
     def _conn(self):
         c = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
@@ -351,18 +447,72 @@ class JobStore:
         c.execute("PRAGMA synchronous=NORMAL")
         c.row_factory = sqlite3.Row
         return c
-    def mark_engine_v2_execution_job(self, job_id: str) -> None:
-        """Persist V2 job ownership before any external process starts."""
+    def mark_engine_v2_execution_job(self, job_id: str, manifest=None) -> None:
+        """Persist V2 ownership and the resolved manifest before provider effects."""
         if not isinstance(job_id, str) or not job_id:
             raise ValueError("valid V2 job identity required")
+        binding = None
+        if manifest is not None:
+            document = manifest.to_dict() if callable(getattr(manifest, "to_dict", None)) else manifest
+            if not isinstance(document, dict):
+                raise TypeError("provider manifest binding must be an object")
+            required = ("capability_id", "provider_id", "provider_version")
+            if any(not isinstance(document.get(key), str) or not document[key] for key in required):
+                raise ValueError("provider manifest binding is incomplete")
+            encoded = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            fingerprint = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            declared = getattr(manifest, "fingerprint", fingerprint)
+            if declared != fingerprint:
+                raise ValueError("provider manifest fingerprint is inconsistent")
+            binding = (
+                document["capability_id"], document["provider_id"],
+                document["provider_version"], fingerprint, encoded,
+            )
         with self._lock:
             conn = self._conn()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     "INSERT OR IGNORE INTO engine_v2_execution_jobs "
                     "(job_id, marked_at) VALUES (?, ?)",
                     (job_id, time.time()),
                 )
+                if binding is not None:
+                    cap, provider, version, fingerprint, encoded = binding
+                    registered = conn.execute(
+                        "SELECT fingerprint, manifest_json FROM capability_manifests "
+                        "WHERE capability_id=? AND provider_id=? AND provider_version=?",
+                        (cap, provider, version),
+                    ).fetchone()
+                    if (
+                        registered is None
+                        or registered["fingerprint"] != fingerprint
+                        or registered["manifest_json"] != encoded
+                    ):
+                        raise ValueError("provider manifest is not the registered immutable binding")
+                    existing = conn.execute(
+                        "SELECT capability_id, provider_id, provider_version, manifest_fingerprint "
+                        "FROM engine_v2_execution_jobs WHERE job_id=?", (job_id,),
+                    ).fetchone()
+                    current = tuple(existing[key] for key in (
+                        "capability_id", "provider_id", "provider_version",
+                        "manifest_fingerprint",
+                    ))
+                    expected = (cap, provider, version, fingerprint)
+                    if current == (None, None, None, None):
+                        conn.execute(
+                            "UPDATE engine_v2_execution_jobs SET capability_id=?, provider_id=?, "
+                            "provider_version=?, manifest_fingerprint=? WHERE job_id=? "
+                            "AND capability_id IS NULL AND provider_id IS NULL "
+                            "AND provider_version IS NULL AND manifest_fingerprint IS NULL",
+                            (*expected, job_id),
+                        )
+                    elif current != expected:
+                        raise ValueError("V2 provider manifest binding is immutable")
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 conn.close()
 
@@ -550,6 +700,45 @@ class JobStore:
                 )
             finally: c.close()
 
+    def update_legacy_verification_if_unowned(
+        self, job_id, seq, status, by="engine", reason="",
+    ) -> Literal["updated", "v2_owned", "not_found"]:
+        """Atomically update a legacy finding only while V2 does not own its job."""
+        if status not in ("verified", "refuted"):
+            raise ValueError("legacy verification status must be verified or refuted")
+        with self._lock:
+            c = self._conn()
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                if c.execute(
+                    "SELECT 1 FROM engine_v2_execution_jobs WHERE job_id=?",
+                    (job_id,),
+                ).fetchone() is not None:
+                    c.commit()
+                    return "v2_owned"
+                if c.execute(
+                    "SELECT 1 FROM findings WHERE job_id=? AND seq=?",
+                    (job_id, seq),
+                ).fetchone() is None:
+                    c.commit()
+                    return "not_found"
+                updated = c.execute(
+                    "UPDATE findings SET verification_status=?, verified_by=?, "
+                    "verification_reason=? WHERE job_id=? AND seq=?",
+                    (status, by, reason, job_id, seq),
+                )
+                if updated.rowcount != 1:
+                    c.commit()
+                    return "not_found"
+                c.commit()
+                return "updated"
+            except Exception:
+                if c.in_transaction:
+                    c.rollback()
+                raise
+            finally:
+                c.close()
+
     def update_verification(self, job_id, seq, status, by="engine", reason=""):
         with self._lock:
             c = self._conn()
@@ -605,18 +794,151 @@ class JobStore:
         with self._lock:
             c = self._conn()
             try:
+                c.execute("BEGIN IMMEDIATE")
+                finished_at = time.time()
                 if lease_token:
                     cur = c.execute(
                         "UPDATE jobs SET status='finished', exit_code=?, duration_s=?, finished_at=? "
                         "WHERE id=? AND status='running' AND lease_token=?",
-                        (exit_code, duration_s, time.time(), job_id, lease_token),
+                        (exit_code, duration_s, finished_at, job_id, lease_token),
                     )
                 else:
                     cur = c.execute(
                         "UPDATE jobs SET status='finished', exit_code=?, duration_s=?, finished_at=? WHERE id=?",
-                        (exit_code, duration_s, time.time(), job_id),
+                        (exit_code, duration_s, finished_at, job_id),
                     )
-                return cur.rowcount == 1
+                if cur.rowcount != 1:
+                    c.commit()
+                    return False
+
+                # Provider output sealing is a separate post-parse step.
+                # ToolRunner emits JobFinished before its findings events.
+                c.commit()
+                return True
+            except Exception:
+                c.rollback()
+                raise
+            finally:
+                c.close()
+
+    def seal_engine_v2_provider_result(self, job_id: str) -> bool:
+        """Seal the complete parsed provider result after its output is persisted."""
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("valid V2 job identity required")
+        with self._lock:
+            c = self._conn()
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                if c.execute(
+                    "SELECT 1 FROM task_attempts WHERE id=?", (job_id,),
+                ).fetchone() is None:
+                    # Direct provider calls have no workflow attempt to recover.
+                    # Ownership still fences legacy follow-up, but no workflow
+                    # completion snapshot is needed.
+                    c.commit()
+                    return True
+                binding = c.execute(
+                    "SELECT j.status, t.target, t.capability_id, t.task_key, t.impact, "
+                    "t.permissions_json, p.digest AS plan_digest, p.plan_json, "
+                    "v.capability_id AS bound_capability_id, v.provider_id, "
+                    "v.provider_version, v.manifest_fingerprint, m.fingerprint, "
+                    "m.manifest_json FROM jobs j "
+                    "JOIN engine_v2_execution_jobs v ON v.job_id=j.id "
+                    "JOIN task_attempts a ON a.id=j.id "
+                    "JOIN workflow_tasks t ON t.id=a.task_id "
+                    "JOIN workflow_plans p ON p.id=t.plan_id "
+                    "LEFT JOIN capability_manifests m ON "
+                    "m.capability_id=v.capability_id AND m.provider_id=v.provider_id "
+                    "AND m.provider_version=v.provider_version WHERE j.id=?",
+                    (job_id,),
+                ).fetchone()
+                if (
+                    binding is None or binding["status"] != "finished"
+                    or binding["bound_capability_id"] != binding["capability_id"]
+                    or binding["fingerprint"] is None
+                    or binding["fingerprint"] != binding["manifest_fingerprint"]
+                ):
+                    c.commit()
+                    return False
+                try:
+                    manifest = json.loads(binding["manifest_json"])
+                    plan_document = json.loads(binding["plan_json"])
+                    if (
+                        not isinstance(manifest, dict)
+                        or not isinstance(manifest.get("permissions"), list)
+                        or any(not isinstance(item, str) for item in manifest["permissions"])
+                    ):
+                        manifest = None
+                    manifest_fingerprint = hashlib.sha256(
+                        json.dumps(
+                            manifest, sort_keys=True, separators=(",", ":"),
+                            ensure_ascii=False,
+                        ).encode("utf-8"),
+                    ).hexdigest()
+                    provider_bindings = plan_document.get("metadata", {}).get(
+                        "provider_bindings", {},
+                    )
+                    planned_binding = provider_bindings.get(binding["task_key"])
+                    planned_binding_matches = (
+                        not provider_bindings or (
+                            isinstance(planned_binding, dict)
+                            and planned_binding.get("provider_id") == binding["provider_id"]
+                            and planned_binding.get("provider_version")
+                            == binding["provider_version"]
+                            and planned_binding.get("manifest_fingerprint")
+                            == binding["manifest_fingerprint"]
+                        )
+                    )
+                    task_permissions = json.loads(binding["permissions_json"])
+                except (TypeError, ValueError, AttributeError):
+                    manifest = None
+                    manifest_fingerprint = None
+                    planned_binding_matches = False
+                    task_permissions = None
+                if (
+                    manifest is None or not planned_binding_matches
+                    or manifest_fingerprint != binding["manifest_fingerprint"]
+                    or manifest.get("impact") != binding["impact"]
+                    or not isinstance(task_permissions, list)
+                    or any(not isinstance(item, str) for item in task_permissions)
+                    or sorted(manifest["permissions"]) != sorted(task_permissions)
+                ):
+                    c.commit()
+                    return False
+                digest = _workflow_evidence_digest(
+                    c, attempt_id=job_id, job_id=job_id,
+                    target=binding["target"],
+                    capability_id=binding["capability_id"],
+                    plan_digest=binding["plan_digest"],
+                )
+                if digest is None:
+                    c.commit()
+                    return False
+                existing = c.execute(
+                    "SELECT job_id, digest, version FROM engine_v2_provider_result_seals "
+                    "WHERE attempt_id=?", (job_id,),
+                ).fetchone()
+                if existing is not None:
+                    if (
+                        existing["job_id"] != job_id
+                        or existing["version"] != 1
+                        or not hmac.compare_digest(existing["digest"], digest)
+                    ):
+                        raise ValueError("provider output changed after its completion seal")
+                    c.commit()
+                    return True
+                c.execute(
+                    "INSERT INTO engine_v2_provider_result_seals "
+                    "(attempt_id, job_id, digest, version, sealed_at) "
+                    "VALUES (?, ?, ?, 1, ?)",
+                    (job_id, job_id, digest, time.time()),
+                )
+                c.commit()
+                return True
+            except Exception:
+                if c.in_transaction:
+                    c.rollback()
+                raise
             finally:
                 c.close()
 
@@ -786,7 +1108,20 @@ class JobStore:
             j = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if not j: return None
             lines = c.execute("SELECT stream, text FROM lines WHERE job_id=? ORDER BY seq", (job_id,)).fetchall()
-            return {"id": j["id"], "tool": j["tool"], "target": j["target"], "status": j["status"], "exit_code": j["exit_code"], "error": j["error"], "duration_s": j["duration_s"], "lines": [{"stream": ln["stream"], "text": ln["text"]} for ln in lines]}
+            return {
+                "id": j["id"],
+                "tool": j["tool"],
+                "target": j["target"],
+                "status": j["status"],
+                "exit_code": j["exit_code"],
+                "error": j["error"],
+                "duration_s": j["duration_s"],
+                "started_at": j["started_at"],
+                "finished_at": j["finished_at"],
+                "lease_owner": j["lease_owner"],
+                "heartbeat_at": j["heartbeat_at"],
+                "lines": [{"stream": ln["stream"], "text": ln["text"]} for ln in lines],
+            }
         finally: c.close()
     def get_findings(self, job_id):
         c = self._conn()
@@ -841,10 +1176,31 @@ class JobStore:
         finally:
             c.close()
 
-    def history(self, limit=50):
+    def history_page(self, limit=50, offset=0, *, include_findings=True):
+        """Return one snapshot-consistent bounded history/findings page."""
+        if type(limit) is not int or limit < 1:
+            raise ValueError("history limit must be a positive integer")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("history offset must be a nonnegative integer")
         c = self._conn()
         try:
-            rows = c.execute("SELECT id, tool, target, status, exit_code, duration_s, started_at FROM jobs WHERE status IN ('finished','failed') ORDER BY started_at DESC LIMIT ?", (limit,)).fetchall()
+            c.execute("BEGIN")
+            total = c.execute(
+                "SELECT COUNT(*) FROM jobs WHERE status IN ('finished','failed','cancelled','timed_out')",
+            ).fetchone()[0]
+            total_findings = (
+                c.execute(
+                    "SELECT COUNT(*) FROM findings f JOIN jobs j ON j.id=f.job_id "
+                    "WHERE j.status IN ('finished','failed','cancelled','timed_out')",
+                ).fetchone()[0]
+                if include_findings else None
+            )
+            rows = c.execute(
+                "SELECT id, tool, target, status, exit_code, error, duration_s, started_at, finished_at, lease_owner "
+                "FROM jobs WHERE status IN ('finished','failed','cancelled','timed_out') "
+                "ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
             out = []
             for r in rows:
                 line_count = c.execute(
@@ -853,19 +1209,67 @@ class JobStore:
                 findings_count = c.execute(
                     "SELECT COUNT(*) AS n FROM findings WHERE job_id=?", (r["id"],)
                 ).fetchone()["n"]
-                out.append({
+                job = {
                     "id": r["id"],
                     "tool": r["tool"],
                     "target": r["target"],
                     "status": r["status"],
                     "exit_code": r["exit_code"],
+                    "error": r["error"],
                     "duration_s": r["duration_s"],
                     "started_at": r["started_at"],
+                    "finished_at": r["finished_at"],
+                    "lease_owner": r["lease_owner"],
                     "line_count": line_count,
                     "findings_count": findings_count,
-                })
-            return out
+                }
+                finding_rows = c.execute(
+                    "SELECT seq, kind, severity, source, data_json, raw_line, "
+                    "enrichment_json, verification_status, verified_by, verification_reason "
+                    "FROM findings WHERE job_id=? ORDER BY seq", (r["id"],),
+                ).fetchall() if include_findings else []
+                findings = []
+                for finding in finding_rows:
+                    enrichment = {}
+                    try:
+                        enrichment = json.loads(finding["enrichment_json"] or "{}")
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+                    findings.append({
+                        "seq": finding["seq"],
+                        "verification_status": finding["verification_status"],
+                        "verified_by": finding["verified_by"],
+                        "verification_reason": finding["verification_reason"],
+                        "kind": finding["kind"],
+                        "severity": finding["severity"],
+                        "source": finding["source"],
+                        "data": json.loads(finding["data_json"]),
+                        "raw_line": finding["raw_line"],
+                        "remediation": enrichment.get("remediation", ""),
+                        "impact": enrichment.get("impact", ""),
+                        "cvss": enrichment.get("cvss"),
+                        "cwe": enrichment.get("cwe", ""),
+                        "references": enrichment.get("references", []),
+                        "lookup_hint": enrichment.get("lookup_hint", ""),
+                        "proof": enrichment.get("proof", ""),
+                        "request_context": enrichment.get("request_context") or {},
+                    })
+                out.append({"job": job, "findings": findings})
+            c.commit()
+            returned_findings = sum(
+                len(item["findings"]) if include_findings else item["job"]["findings_count"]
+                for item in out
+            )
+            return out, total, total_findings, returned_findings
         finally: c.close()
+
+    def history(self, limit=50, offset=0):
+        return [
+            entry["job"]
+            for entry in self.history_page(
+                limit, offset, include_findings=False,
+            )[0]
+        ]
 
     def findings_by_target(self, limit: int = 50) -> list[dict]:
         """Group findings by target, deduped by (kind, signature)."""
@@ -908,7 +1312,8 @@ class JobStore:
 
                     # Pull findings for this job
                     f_rows = c.execute(
-                        "SELECT kind, severity, source, data_json, raw_line, enrichment_json "
+                        "SELECT kind, severity, source, data_json, raw_line, enrichment_json, "
+                        "verification_status, verified_by, verification_reason "
                         "FROM findings WHERE job_id=? ORDER BY seq",
                         (j["id"],),
                     ).fetchall()
@@ -951,6 +1356,9 @@ class JobStore:
                             "impact": enrich.get("impact", ""),
                             "cvss": enrich.get("cvss"),
                             "cwe": enrich.get("cwe", ""),
+                            "verification_status": f["verification_status"] or "candidate",
+                            "verified_by": f["verified_by"] or "engine",
+                            "verification_reason": f["verification_reason"] or "",
                         })
                         seen[key] = len(t["findings"]) - 1
                         t["finding_count"] += 1
@@ -967,25 +1375,57 @@ class JobStore:
 
     def save_capability_manifest(self, manifest):
         import hashlib
-        encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+        encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         key = (manifest["capability_id"], manifest["provider_id"], manifest["provider_version"])
         fingerprint = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
         with self._lock:
             c = self._conn()
             try:
                 row = c.execute(
-                    "SELECT fingerprint FROM capability_manifests WHERE capability_id=? AND provider_id=? AND provider_version=?",
+                    "SELECT fingerprint, manifest_json FROM capability_manifests "
+                    "WHERE capability_id=? AND provider_id=? AND provider_version=?",
                     key,
                 ).fetchone()
                 if row is not None:
-                    if row["fingerprint"] != fingerprint:
+                    try:
+                        existing_manifest = json.loads(row["manifest_json"])
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        existing_manifest = None
+                    if existing_manifest != manifest:
                         raise ValueError("provider manifest version is immutable")
+                    if (
+                        row["fingerprint"] != fingerprint
+                        or row["manifest_json"] != encoded
+                    ):
+                        # Normalize rows created before provider fingerprints used
+                        # the same UTF-8 canonical form as CapabilityManifest.
+                        c.execute(
+                            "UPDATE capability_manifests SET fingerprint=?, manifest_json=? "
+                            "WHERE capability_id=? AND provider_id=? AND provider_version=?",
+                            (fingerprint, encoded, *key),
+                        )
                     return False
-                c.execute(
-                    "INSERT INTO capability_manifests (capability_id, provider_id, provider_version, fingerprint, manifest_json, registered_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    (*key, fingerprint, encoded, time.time()),
-                )
-                return True
+                try:
+                    c.execute(
+                        "INSERT INTO capability_manifests (capability_id, provider_id, provider_version, fingerprint, manifest_json, registered_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (*key, fingerprint, encoded, time.time()),
+                    )
+                    return True
+                except sqlite3.IntegrityError:
+                    row = c.execute(
+                        "SELECT fingerprint, manifest_json FROM capability_manifests "
+                        "WHERE capability_id=? AND provider_id=? AND provider_version=?",
+                        key,
+                    ).fetchone()
+                    if row is not None:
+                        try:
+                            existing_manifest = json.loads(row["manifest_json"])
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            existing_manifest = None
+                        if existing_manifest != manifest:
+                            raise ValueError("provider manifest version is immutable") from None
+                        return False
+                    raise
             finally:
                 c.close()
 
@@ -1129,7 +1569,19 @@ class JobStore:
         with self._lock:
             c = self._conn()
             try:
-                c.execute("BEGIN IMMEDIATE")
+                c.execute("BEGIN EXCLUSIVE")
+                epoch_row = c.execute(
+                    "SELECT auth_epoch, revocation_in_flight FROM workflow_auth_epochs WHERE plan_id=?",
+                    (plan_id,),
+                ).fetchone()
+                if epoch_row is not None and epoch_row["revocation_in_flight"] != 0:
+                    raise ValueError("approval revocation in flight")
+                if epoch_row is None:
+                    c.execute(
+                        "INSERT INTO workflow_auth_epochs (plan_id, auth_epoch, revocation_in_flight, updated_at) "
+                        "VALUES (?, 1, 0, ?)",
+                        (plan_id, now),
+                    )
                 row = c.execute(
                     "SELECT p.plan_json, p.digest, p.status FROM workflow_plans p "
                     "WHERE p.id=?", (plan_id,),
@@ -1189,6 +1641,82 @@ class JobStore:
             finally:
                 c.close()
 
+    def get_workflow_auth_epoch(self, plan_id: str) -> dict:
+        """Return the current auth epoch metadata for a workflow plan."""
+        with self._lock:
+            c = self._conn()
+            try:
+                c.execute("BEGIN EXCLUSIVE")
+                row = c.execute(
+                    "SELECT auth_epoch, revocation_in_flight, updated_at "
+                    "FROM workflow_auth_epochs WHERE plan_id=?",
+                    (plan_id,),
+                ).fetchone()
+                if row is None:
+                    now = time.time()
+                    c.execute(
+                        "INSERT INTO workflow_auth_epochs (plan_id, auth_epoch, revocation_in_flight, updated_at) "
+                        "VALUES (?, 1, 0, ?)",
+                        (plan_id, now),
+                    )
+                    c.execute("COMMIT")
+                    return {"auth_epoch": 1, "revocation_in_flight": 0, "updated_at": now}
+                c.execute("COMMIT")
+                return {
+                    "auth_epoch": row["auth_epoch"],
+                    "revocation_in_flight": row["revocation_in_flight"],
+                    "updated_at": row["updated_at"],
+                }
+            except Exception:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                raise
+            finally:
+                c.close()
+
+    def verify_workflow_auth_epoch(self, plan_id: str, expected_epoch: int | None = None) -> bool:
+        """Verify under exclusive transaction that no revocation is in flight and epoch matches.
+
+        Fails closed (returns False) if plan is unknown, cancelled, revocation is in flight,
+        or epoch mismatched.
+        """
+        if not isinstance(plan_id, str) or not plan_id:
+            return False
+        with self._lock:
+            c = self._conn()
+            try:
+                c.execute("BEGIN EXCLUSIVE")
+                plan = c.execute("SELECT status FROM workflow_plans WHERE id=?", (plan_id,)).fetchone()
+                if plan is None or plan["status"] == "cancel_requested":
+                    c.execute("COMMIT")
+                    return False
+
+                row = c.execute(
+                    "SELECT auth_epoch, revocation_in_flight FROM workflow_auth_epochs WHERE plan_id=?",
+                    (plan_id,),
+                ).fetchone()
+                if row is None:
+                    current_epoch = 1
+                    revocation_in_flight = 0
+                else:
+                    current_epoch = row["auth_epoch"]
+                    revocation_in_flight = row["revocation_in_flight"]
+
+                if revocation_in_flight != 0:
+                    c.execute("COMMIT")
+                    return False
+                if expected_epoch is not None and expected_epoch != current_epoch:
+                    c.execute("COMMIT")
+                    return False
+                c.execute("COMMIT")
+                return True
+            except Exception:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                return False
+            finally:
+                c.close()
+
     def revoke_workflow_approval(self, plan_id, approval_id, *, actor):
         """Durably revoke a consent record; revocation is non-reversible."""
         if not isinstance(actor, str) or not actor.strip():
@@ -1196,14 +1724,37 @@ class JobStore:
         with self._lock:
             c = self._conn()
             try:
-                c.execute("BEGIN IMMEDIATE")
+                c.execute("BEGIN EXCLUSIVE")
+                now = time.time()
+                c.execute(
+                    "INSERT INTO workflow_auth_epochs (plan_id, auth_epoch, revocation_in_flight, updated_at) "
+                    "VALUES (?, 1, 1, ?) ON CONFLICT(plan_id) DO UPDATE SET "
+                    "revocation_in_flight=1, updated_at=excluded.updated_at",
+                    (plan_id, now),
+                )
                 approval = c.execute(
                     "SELECT task_key FROM workflow_approvals WHERE plan_id=? AND approval_id=?",
                     (plan_id, approval_id),
                 ).fetchone()
                 if approval is None:
+                    c.execute(
+                        "UPDATE workflow_auth_epochs SET revocation_in_flight=0, updated_at=? "
+                        "WHERE plan_id=?",
+                        (now, plan_id),
+                    )
+                    c.execute("COMMIT")
                     raise ValueError(f"unknown workflow approval: {approval_id}")
-                now = time.time()
+                active_task = c.execute(
+                    "SELECT task.id FROM workflow_tasks AS task "
+                    "JOIN workflow_events AS dispatched "
+                    "ON dispatched.plan_id=task.plan_id "
+                    "AND dispatched.task_ref=task.id "
+                    "AND dispatched.attempt_id=task.active_attempt_id "
+                    "AND dispatched.event_type='dispatch_started' "
+                    "WHERE task.plan_id=? AND task.task_key=? "
+                    "AND task.status='running' LIMIT 1",
+                    (plan_id, approval["task_key"]),
+                ).fetchone()
                 changed = c.execute(
                     "UPDATE workflow_approvals SET revoked_at=? "
                     "WHERE plan_id=? AND approval_id=? AND revoked_at IS NULL",
@@ -1217,6 +1768,55 @@ class JobStore:
                         "WHERE plan_id=? AND task_key=?), 'approval_revoked', ?, ?)",
                         (plan_id, plan_id, approval["task_key"],
                          json.dumps({"approval_id": approval_id, "actor": actor}), now),
+                    )
+                    if active_task is not None:
+                        # Approval revocation during a running effect stops the
+                        # whole plan atomically. All scheduler workers observe
+                        # the durable barrier; queued siblings cannot start.
+                        c.execute(
+                            "UPDATE workflow_plans SET status='cancel_requested' "
+                            "WHERE id=? AND status!='cancel_requested'",
+                            (plan_id,),
+                        )
+                        c.execute(
+                            "INSERT INTO workflow_events "
+                            "(plan_id, event_type, detail_json, at) "
+                            "VALUES (?, 'cancellation_requested', ?, ?)",
+                            (plan_id, json.dumps({
+                                "reason": "approval_revoked",
+                                "approval_id": approval_id,
+                                "task_id": active_task["id"],
+                            }), now),
+                        )
+                        pending = c.execute(
+                            "SELECT id FROM workflow_tasks WHERE plan_id=? "
+                            "AND status IN ('pending','failed')",
+                            (plan_id,),
+                        ).fetchall()
+                        c.execute(
+                            "UPDATE workflow_tasks SET status='cancelled', "
+                            "error='approval revoked while workflow was executing', "
+                            "updated_at=? WHERE plan_id=? "
+                            "AND status IN ('pending','failed')",
+                            (now, plan_id),
+                        )
+                        for task in pending:
+                            c.execute(
+                                "INSERT INTO workflow_events "
+                                "(plan_id, task_ref, event_type, at) "
+                                "VALUES (?, ?, 'task_cancelled', ?)",
+                                (plan_id, task["id"], now),
+                            )
+                    c.execute(
+                        "UPDATE workflow_auth_epochs SET auth_epoch=auth_epoch+1, "
+                        "revocation_in_flight=0, updated_at=? WHERE plan_id=?",
+                        (now, plan_id),
+                    )
+                else:
+                    c.execute(
+                        "UPDATE workflow_auth_epochs SET revocation_in_flight=0, updated_at=? "
+                        "WHERE plan_id=?",
+                        (now, plan_id),
                     )
                 c.execute("COMMIT")
                 return changed.rowcount > 0
@@ -1390,20 +1990,42 @@ class JobStore:
         finally:
             c.close()
 
-    def has_valid_workflow_approval(self, plan_id, task_key, *, policy_version="policy.v1"):
+    def has_valid_workflow_approval(
+        self, plan_id, task_key, *, policy_version="policy.v1", _connection=None,
+    ):
         """Validate unrevoked, unexpired consent against current canonical plan."""
         from .workflow import ApprovalBinding, WorkflowPlan
 
-        c = self._conn()
+        c = _connection if _connection is not None else self._conn()
+        own_conn = _connection is None
         try:
+            if own_conn:
+                c.execute("BEGIN")
+            epoch_row = c.execute(
+                "SELECT revocation_in_flight FROM workflow_auth_epochs WHERE plan_id=?",
+                (plan_id,),
+            ).fetchone()
+            if epoch_row is not None and epoch_row["revocation_in_flight"] != 0:
+                if own_conn and c.in_transaction:
+                    c.execute("COMMIT")
+                return False
             row = c.execute(
                 "SELECT digest, plan_json, status FROM workflow_plans WHERE id=?", (plan_id,),
             ).fetchone()
             if row is None or row["status"] == "cancel_requested":
+                if own_conn and c.in_transaction:
+                    c.execute("COMMIT")
                 return False
-            plan = WorkflowPlan.from_dict(json.loads(row["plan_json"]))
+            try:
+                plan = WorkflowPlan.from_dict(json.loads(row["plan_json"]))
+            except (json.JSONDecodeError, TypeError, ValueError, KeyError, OverflowError):
+                if own_conn and c.in_transaction:
+                    c.execute("COMMIT")
+                return False
             task = next((task for task in plan.tasks if task.id == task_key), None)
             if task is None:
+                if own_conn and c.in_transaction:
+                    c.execute("COMMIT")
                 return False
             approvals = c.execute(
                 "SELECT binding_json FROM workflow_approvals "
@@ -1411,17 +2033,38 @@ class JobStore:
                 (plan_id, task_key, policy_version),
             ).fetchall()
             for approval in approvals:
-                value = json.loads(approval["binding_json"])
-                value["permissions"] = tuple(value.get("permissions") or ())
-                binding = ApprovalBinding(**value)
-                if binding.is_valid(
-                    plan_digest=row["digest"], task=task,
-                    policy_version=policy_version, now=time.time(),
-                ):
-                    return True
+                try:
+                    value = json.loads(approval["binding_json"])
+                    if not isinstance(value, dict):
+                        continue
+                    permissions = value.get("permissions", [])
+                    if (
+                        not isinstance(permissions, list)
+                        or any(not isinstance(item, str) for item in permissions)
+                    ):
+                        continue
+                    value["permissions"] = tuple(permissions)
+                    binding = ApprovalBinding(**value)
+                    if binding.is_valid(
+                        plan_digest=row["digest"], task=task,
+                        policy_version=policy_version, now=time.time(),
+                    ):
+                        if own_conn and c.in_transaction:
+                            c.execute("COMMIT")
+                        return True
+                except (json.JSONDecodeError, TypeError, ValueError, KeyError, OverflowError):
+                    # Corrupt or stale persisted consent is never authorization.
+                    continue
+            if own_conn and c.in_transaction:
+                c.execute("COMMIT")
+            return False
+        except Exception:
+            if own_conn and c.in_transaction:
+                c.execute("ROLLBACK")
             return False
         finally:
-            c.close()
+            if own_conn:
+                c.close()
 
     def set_mission_rate_limit(self, mission_id, *, min_spacing_s):
         """Enforce durable spacing across every plan sharing a mission."""
@@ -1564,8 +2207,9 @@ class JobStore:
             finally:
                 c.close()
 
-    def get_workflow_deadline(self, plan_id):
-        c = self._conn()
+    def get_workflow_deadline(self, plan_id, *, _connection=None):
+        owns_connection = _connection is None
+        c = _connection if _connection is not None else self._conn()
         try:
             if c.execute("SELECT 1 FROM workflow_plans WHERE id=?", (plan_id,)).fetchone() is None:
                 raise ValueError(f"unknown workflow plan: {plan_id}")
@@ -1574,7 +2218,8 @@ class JobStore:
             ).fetchone()
             return row["deadline_at"] if row else None
         finally:
-            c.close()
+            if owns_connection:
+                c.close()
 
     def set_workflow_limits(self, plan_id, *, max_total_attempts, max_concurrency):
         """Set conservative backend-enforced limits; never relax active limits."""
@@ -1628,8 +2273,9 @@ class JobStore:
             finally:
                 c.close()
 
-    def get_workflow_plan(self, plan_id):
-        c = self._conn()
+    def get_workflow_plan(self, plan_id, *, _connection=None):
+        owns_connection = _connection is None
+        c = _connection if _connection is not None else self._conn()
         try:
             row = c.execute("SELECT * FROM workflow_plans WHERE id=?", (plan_id,)).fetchone()
             if row is None:
@@ -1638,7 +2284,8 @@ class JobStore:
             value["plan"] = json.loads(value.pop("plan_json"))
             return value
         finally:
-            c.close()
+            if owns_connection:
+                c.close()
 
     def verify_workflow_plan_integrity(self, plan_id):
         """Verify the immutable DAG snapshot against persisted executable rows.
@@ -1707,8 +2354,9 @@ class JobStore:
         return {"plan_id": plan_id, "valid": True, "digest": row["digest"],
                 "task_count": len(plan.tasks)}
 
-    def list_workflow_tasks(self, plan_id):
-        c = self._conn()
+    def list_workflow_tasks(self, plan_id, *, _connection=None):
+        owns_connection = _connection is None
+        c = _connection if _connection is not None else self._conn()
         try:
             rows = c.execute(
                 "SELECT id AS task_ref, task_key AS id, plan_id, capability_id, target, "
@@ -1737,7 +2385,8 @@ class JobStore:
                 result.append(value)
             return result
         finally:
-            c.close()
+            if owns_connection:
+                c.close()
 
     def workflow_attempt_owned(self, attempt_id):
         """Read ownership fencing state before invoking any provider."""
@@ -1770,8 +2419,15 @@ class JobStore:
             finally:
                 c.close()
 
-    def reconcile_workflow_attempts(self, stale_after_s=None):
-        """Mark orphaned attempts uncertain; optionally preserve fresh worker leases."""
+    def reconcile_workflow_attempts(self, stale_after_s=None, *, limit=128):
+        """Mark one bounded page of orphaned attempts uncertain.
+
+        Callers that need a complete startup sweep must repeat until this
+        returns zero. Each page uses its own short write transaction so a
+        large stale backlog does not monopolize SQLite for one transaction.
+        """
+        if type(limit) is not int or not 1 <= limit <= 1024:
+            raise ValueError("limit must be an integer in [1, 1024]")
         now = time.time()
         if stale_after_s is not None:
             if isinstance(stale_after_s, bool):
@@ -1790,15 +2446,16 @@ class JobStore:
                 if stale_after_s is None:
                     rows = c.execute(
                         "SELECT id, task_id FROM task_attempts "
-                        "WHERE status='running' ORDER BY started_at, id"
+                        "WHERE status='running' ORDER BY started_at, id LIMIT ?",
+                        (limit,),
                     ).fetchall()
                 else:
                     rows = c.execute(
                         "SELECT id, task_id FROM task_attempts "
                         "WHERE status='running' "
                         "AND COALESCE(heartbeat_at, started_at) < ? "
-                        "ORDER BY started_at, id",
-                        (stale_before,),
+                        "ORDER BY started_at, id LIMIT ?",
+                        (stale_before, limit),
                     ).fetchall()
                 for row in rows:
                     error = "worker stopped before recording an outcome; reconcile before retry"
@@ -1874,8 +2531,19 @@ class JobStore:
                     "SELECT last_event_id FROM workflow_event_cursors "
                     "WHERE plan_id=? AND consumer_id=?", (plan_id, consumer_id),
                 ).fetchone()
-                if old is not None and event_id < old["last_event_id"]:
+                last_event_id = old["last_event_id"] if old is not None else 0
+                if event_id < last_event_id:
                     raise ValueError("workflow event cursor cannot move backwards")
+                if event_id > last_event_id:
+                    next_event = c.execute(
+                        "SELECT id FROM workflow_events WHERE plan_id=? AND id>? "
+                        "ORDER BY id LIMIT 1",
+                        (plan_id, last_event_id),
+                    ).fetchone()
+                    if next_event is None or event_id != next_event["id"]:
+                        raise ValueError(
+                            "workflow event cursor cannot skip unacknowledged events"
+                        )
                 c.execute(
                     "INSERT INTO workflow_event_cursors "
                     "(plan_id, consumer_id, last_event_id, updated_at) VALUES (?, ?, ?, ?) "
@@ -1980,22 +2648,38 @@ class JobStore:
         finally:
             c.close()
 
-    def list_workflow_mission_plans(self, mission_id):
-        """List immutable plans and durable status for one existing mission."""
+    def list_workflow_mission_plans(self, mission_id, *, limit=None):
+        """List immutable plans and durable status for one existing mission.
+
+        Callers that need a bounded reconciliation view may supply a positive
+        limit. Existing list callers retain the complete result by default.
+        """
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int)
+            or not 1 <= limit <= 1000
+        ):
+            raise ValueError("mission plan limit must be between 1 and 1000")
         c = self._conn()
         try:
             if c.execute("SELECT 1 FROM missions WHERE id=?", (mission_id,)).fetchone() is None:
                 raise ValueError(f"unknown mission: {mission_id}")
-            rows = c.execute(
+            query = (
                 "SELECT id, digest, schema_version, status, created_at "
-                "FROM workflow_plans WHERE mission_id=? ORDER BY created_at, id",
-                (mission_id,),
-            ).fetchall()
+                "FROM workflow_plans WHERE mission_id=? ORDER BY created_at, id"
+            )
+            parameters = (mission_id,)
+            if limit is not None:
+                query += " LIMIT ?"
+                parameters = (mission_id, limit)
+            rows = c.execute(query, parameters).fetchall()
             return [dict(row) for row in rows]
         finally:
             c.close()
 
-    def _close_reconciled_workflow_requests_tx(self, c, plan_id, *, now=None):
+    def _close_reconciled_workflow_requests_tx(
+        self, c, plan_id, *, now=None, reason="provider_effect_reconciled",
+        error="operator reconciliation recorded; no automatic replay",
+    ):
         """Close resolved run intents inside the caller's SQLite transaction."""
         at = time.time() if now is None else now
         if c.execute(
@@ -2030,9 +2714,9 @@ class JobStore:
             cursor = c.execute(
                 "UPDATE workflow_run_requests SET status='incomplete',"
                 "completed_at=?,owner=NULL,lease_token=NULL,"
-                "error='operator reconciliation recorded; no automatic replay' "
+                "error=? "
                 "WHERE id=? AND status='uncertain'",
-                (at, row["id"]),
+                (at, error, row["id"]),
             )
             if cursor.rowcount != 1:
                 continue
@@ -2043,12 +2727,281 @@ class JobStore:
                     "request_id": row["id"],
                     "from_status": "uncertain",
                     "to_status": "incomplete",
-                    "reason": "provider_effect_reconciled",
+                    "reason": reason,
                     "automatic_replay": False,
                 }, sort_keys=True), at),
             )
             closed += 1
         return closed
+
+    def recover_workflow_attempt_from_provider_job(self, plan_id, attempt_id):
+        """Finish a lost workflow acknowledgement from a complete durable V2 job.
+
+        Recovery requires an exact dispatch identity and a V2-owned, terminal
+        same-tool, same-target job. Exit code zero recovers as succeeded; a
+        nonzero exit recovers as failed. Catalog capabilities use their
+        ``tool.*`` suffix; first-party providers persist their exact capability
+        ID as the job tool. It never invokes a provider. Cancelled plans and
+        attempts with an operator reconciliation remain fenced.
+        """
+        now = time.time()
+        with self._lock:
+            c = self._conn()
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                self._verify_workflow_plan_integrity_tx(c, plan_id)
+                row = c.execute(
+                    "SELECT a.id, a.status AS attempt_status, t.id AS task_ref, "
+                    "t.task_key, t.status AS task_status, t.active_attempt_id, "
+                    "t.target, t.capability_id, t.impact, "
+                    "t.permissions_json, p.digest AS plan_digest, p.plan_json, "
+                    "p.status AS plan_status FROM task_attempts a "
+                    "JOIN workflow_tasks t ON t.id=a.task_id "
+                    "JOIN workflow_plans p ON p.id=t.plan_id "
+                    "WHERE t.plan_id=? AND a.id=?",
+                    (plan_id, attempt_id),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("unknown workflow attempt for this plan")
+                if row["attempt_status"] != "uncertain" or row["task_status"] != "uncertain":
+                    raise ValueError("only uncertain workflow attempts can be recovered")
+                if row["plan_status"] == "cancel_requested":
+                    raise ValueError("cancelled workflows cannot recover provider results")
+                if row["active_attempt_id"] is not None:
+                    raise ValueError("workflow attempt still has an active lease")
+                capability_id = row["capability_id"]
+                if not isinstance(capability_id, str) or not capability_id:
+                    raise ValueError("workflow capability identity is invalid")
+                identity_is_known = provider_capability_identity_is_known(
+                    capability_id,
+                )
+                if not identity_is_known:
+                    raise ValueError(
+                        "provider capability identity is unknown; manual reconciliation required",
+                    )
+                if not provider_supports_result_only_recovery(capability_id):
+                    raise ValueError(
+                        "provider effects require manual reconciliation",
+                    )
+                tool_id = provider_tool_id_for_capability(capability_id)
+                dispatch_events = c.execute(
+                    "SELECT detail_json FROM workflow_events WHERE plan_id=? "
+                    "AND attempt_id=? AND event_type='dispatch_started'",
+                    (plan_id, attempt_id),
+                ).fetchall()
+                if len(dispatch_events) != 1:
+                    raise ValueError("workflow attempt has no unique durable dispatch identity")
+                try:
+                    dispatch_detail = json.loads(dispatch_events[0]["detail_json"] or "{}")
+                except (TypeError, ValueError):
+                    dispatch_detail = None
+                if not isinstance(dispatch_detail, dict) or dispatch_detail.get(
+                    "provider_execution_id"
+                ) != attempt_id:
+                    raise ValueError("workflow dispatch identity does not match the attempt")
+                if c.execute(
+                    "SELECT 1 FROM workflow_attempt_reconciliations WHERE attempt_id=?",
+                    (attempt_id,),
+                ).fetchone() is not None:
+                    raise ValueError("operator-reconciled attempts cannot be provider-recovered")
+                job = c.execute(
+                    "SELECT j.id, j.tool, j.target, j.status, j.exit_code, j.duration_s "
+                    "FROM jobs j JOIN engine_v2_execution_jobs v2 ON v2.job_id=j.id "
+                    "WHERE j.id=?",
+                    (attempt_id,),
+                ).fetchone()
+                if (
+                    job is None or job["tool"] != tool_id
+                    or job["target"] != row["target"]
+                    or job["status"] != "finished"
+                    or not isinstance(job["exit_code"], int)
+                    or isinstance(job["exit_code"], bool)
+                ):
+                    raise ValueError("no matching successful durable provider job is available")
+                provider_binding = c.execute(
+                    "SELECT v.capability_id, v.provider_id, v.provider_version, "
+                    "v.manifest_fingerprint, m.fingerprint, m.manifest_json "
+                    "FROM engine_v2_execution_jobs v LEFT JOIN capability_manifests m "
+                    "ON m.capability_id=v.capability_id AND m.provider_id=v.provider_id "
+                    "AND m.provider_version=v.provider_version WHERE v.job_id=?",
+                    (attempt_id,),
+                ).fetchone()
+                if (
+                    provider_binding is None
+                    or provider_binding["capability_id"] != capability_id
+                    or not provider_binding["provider_id"]
+                    or not provider_binding["provider_version"]
+                    or provider_binding["fingerprint"] is None
+                    or provider_binding["fingerprint"]
+                    != provider_binding["manifest_fingerprint"]
+                ):
+                    raise ValueError("provider manifest binding is missing or changed")
+                try:
+                    manifest = json.loads(provider_binding["manifest_json"])
+                    if not isinstance(manifest, dict):
+                        raise ValueError("provider manifest is not an object")
+                    plan_document = json.loads(row["plan_json"])
+                    task_permissions = json.loads(row["permissions_json"])
+                    manifest_fingerprint = hashlib.sha256(
+                        json.dumps(
+                            manifest, sort_keys=True, separators=(",", ":"),
+                            ensure_ascii=False,
+                        ).encode("utf-8"),
+                    ).hexdigest()
+                    provider_bindings = plan_document.get("metadata", {}).get(
+                        "provider_bindings", {},
+                    )
+                    planned_binding = provider_bindings.get(row["task_key"])
+                    planned_binding_matches = (
+                        isinstance(provider_bindings, dict)
+                        and isinstance(planned_binding, dict)
+                        and planned_binding.get("provider_id")
+                        == provider_binding["provider_id"]
+                        and planned_binding.get("provider_version")
+                        == provider_binding["provider_version"]
+                        and planned_binding.get("manifest_fingerprint")
+                        == provider_binding["manifest_fingerprint"]
+                    )
+                except (TypeError, ValueError, AttributeError):
+                    manifest = None
+                    task_permissions = None
+                    manifest_fingerprint = None
+                    planned_binding_matches = False
+                allowed_side_effects = {
+                    "dns_queries", "resolver_logs", "https_requests",
+                    "network_traffic", "target_service_logs",
+                    "tls_connection", "certificate_metadata",
+                }
+                if (
+                    not planned_binding_matches or manifest is None
+                    or manifest.get("capability_id") != capability_id
+                    or manifest.get("provider_id") != provider_binding["provider_id"]
+                    or manifest.get("provider_version") != provider_binding["provider_version"]
+                    or manifest_fingerprint != provider_binding["manifest_fingerprint"]
+                    or manifest.get("impact") != row["impact"]
+                    or manifest.get("impact") != "moderate"
+                    or not isinstance(task_permissions, list)
+                    or any(not isinstance(item, str) for item in task_permissions)
+                    or not isinstance(manifest.get("permissions"), list)
+                    or any(not isinstance(item, str) for item in manifest["permissions"])
+                    or sorted(manifest["permissions"]) != sorted(task_permissions)
+                    or not isinstance(manifest.get("side_effects"), list)
+                    or any(not isinstance(item, str) for item in manifest["side_effects"])
+                    or not set(manifest["side_effects"]).issubset(allowed_side_effects)
+                    or not manifest["side_effects"]
+                ):
+                    raise ValueError("provider manifest effects require manual reconciliation")
+                if c.execute(
+                    "SELECT 1 FROM evidence WHERE job_id=? AND path IS NOT NULL AND path<>''",
+                    (attempt_id,),
+                ).fetchone() is not None:
+                    raise ValueError("file-backed provider evidence requires manual reconciliation")
+                if not _recovery_findings_are_well_formed(c, attempt_id):
+                    raise ValueError("durable provider findings are malformed")
+                findings = [dict(item) for item in c.execute(
+                    "SELECT seq, kind, severity, source, data_json, raw_line, "
+                    "enrichment_json, verification_status, verified_by, verification_reason "
+                    "FROM findings WHERE job_id=? ORDER BY seq",
+                    (attempt_id,),
+                ).fetchall()]
+                evidence_digest = _workflow_evidence_digest(
+                    c, attempt_id=attempt_id, job_id=attempt_id,
+                    target=row["target"], capability_id=capability_id,
+                    plan_digest=row["plan_digest"],
+                )
+                if evidence_digest is None:
+                    raise ValueError("durable provider evidence failed identity validation")
+                provider_seal = c.execute(
+                    "SELECT job_id, digest, version FROM engine_v2_provider_result_seals "
+                    "WHERE attempt_id=?",
+                    (attempt_id,),
+                ).fetchone()
+                if (
+                    provider_seal is None
+                    or provider_seal["job_id"] != attempt_id
+                    or provider_seal["version"] != 1
+                    or not hmac.compare_digest(provider_seal["digest"], evidence_digest)
+                ):
+                    raise ValueError(
+                        "durable provider result changed after completion or has no completion seal",
+                    )
+                if c.execute(
+                    "SELECT 1 FROM workflow_evidence_seals WHERE attempt_id=?",
+                    (attempt_id,),
+                ).fetchone() is not None:
+                    raise ValueError("workflow attempt already has an evidence seal")
+                recovered_status = "succeeded" if job["exit_code"] == 0 else "failed"
+                recovery_error = (
+                    "" if recovered_status == "succeeded"
+                    else f"provider job finished with exit code {job['exit_code']}"
+                )
+                result = {
+                    "job_id": attempt_id, "tool_id": tool_id,
+                    "target": row["target"], "exit_code": job["exit_code"],
+                    "duration_s": job["duration_s"], "findings": findings,
+                    "provider_id": provider_binding["provider_id"],
+                    "provider_version": provider_binding["provider_version"],
+                    "manifest_fingerprint": provider_binding["manifest_fingerprint"],
+                    "recovered_from_durable_provider_job": True,
+                    "provider_effect_state": (
+                        "completed" if recovered_status == "succeeded"
+                        else "completed_with_nonzero_exit"
+                    ),
+                }
+                encoded = json.dumps(result, sort_keys=True)
+                updated = c.execute(
+                    "UPDATE task_attempts SET status=?, finished_at=?, "
+                    "result_json=?, error=? WHERE id=? AND status='uncertain'",
+                    (recovered_status, now, encoded, recovery_error, attempt_id),
+                )
+                if updated.rowcount != 1:
+                    raise ValueError("workflow attempt changed during provider recovery")
+                updated = c.execute(
+                    "UPDATE workflow_tasks SET status=?, result_json=?, error=?, "
+                    "active_attempt_id=NULL, updated_at=? WHERE id=? AND status='uncertain' "
+                    "AND active_attempt_id IS NULL",
+                    (recovered_status, encoded, recovery_error, now, row["task_ref"]),
+                )
+                if updated.rowcount != 1:
+                    raise ValueError("workflow task changed during provider recovery")
+                c.execute(
+                    "INSERT INTO workflow_evidence_seals "
+                    "(attempt_id, job_id, digest, version, sealed_at) VALUES (?,?,?,1,?)",
+                    (attempt_id, attempt_id, evidence_digest, now),
+                )
+                c.execute(
+                    "INSERT INTO workflow_events "
+                    "(plan_id,task_ref,attempt_id,event_type,detail_json,at) "
+                    "VALUES (?,?,?,'workflow_attempt_recovered',?,?)",
+                    (plan_id, row["task_ref"], attempt_id, json.dumps({
+                        "from_status": "uncertain", "to_status": recovered_status,
+                        "provider_execution_id": attempt_id,
+                        "provider_exit_code": job["exit_code"],
+                        "evidence_digest": evidence_digest,
+                        "automatic_replay": False,
+                    }, sort_keys=True), now),
+                )
+                requests_closed = self._close_reconciled_workflow_requests_tx(
+                    c, plan_id, now=now,
+                    reason="durable_provider_result_recovered",
+                    error="durable provider result recovered; new run required",
+                )
+                c.execute("COMMIT")
+                return {
+                    "plan_id": plan_id, "attempt_id": attempt_id,
+                    "task_key": row["task_key"], "task_status": recovered_status,
+                    "provider_execution_id": attempt_id,
+                    "provider_exit_code": job["exit_code"],
+                    "evidence_digest": evidence_digest,
+                    "automatic_replay": False,
+                    "run_requests_closed": requests_closed,
+                }
+            except Exception:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                raise
+            finally:
+                c.close()
 
     def record_workflow_attempt_reconciliation(
         self, plan_id, attempt_id, *, disposition, actor, evidence_ref, note,
@@ -2174,28 +3127,81 @@ class JobStore:
             finally:
                 c.close()
 
-    def get_workflow_dispatch_reconciliation(self, plan_id):
+    def get_workflow_dispatch_reconciliation(self, plan_id, *, _connection=None):
         """Separate uncertain attempts and expose any operator resolution record."""
-        c = self._conn()
+        owns_connection = _connection is None
+        c = _connection if _connection is not None else self._conn()
         try:
             if c.execute("SELECT 1 FROM workflow_plans WHERE id=?", (plan_id,)).fetchone() is None:
                 raise ValueError(f"unknown workflow plan: {plan_id}")
             rows = c.execute(
-                "SELECT a.id AS attempt_id, t.task_key, a.status, "
+                "SELECT a.id AS attempt_id, t.task_key, t.capability_id, t.target, a.status, "
                 "EXISTS(SELECT 1 FROM workflow_events e "
                 "WHERE e.plan_id=t.plan_id AND e.attempt_id=a.id "
                 "AND e.event_type='dispatch_started') AS dispatch_recorded, "
+                "(SELECT e.detail_json FROM workflow_events e "
+                "WHERE e.plan_id=t.plan_id AND e.attempt_id=a.id "
+                "AND e.event_type='dispatch_started' LIMIT 1) AS dispatch_detail, "
                 "r.disposition, r.actor, r.evidence_ref, r.note, r.recorded_at "
                 "FROM task_attempts a JOIN workflow_tasks t ON t.id=a.task_id "
                 "LEFT JOIN workflow_attempt_reconciliations r ON r.attempt_id=a.id "
                 "WHERE t.plan_id=? AND a.status IN ('running', 'uncertain') "
                 "ORDER BY a.started_at, a.id", (plan_id,),
             ).fetchall()
-            return [
-                {
+            results = []
+            for row in rows:
+                try:
+                    dispatch_detail = json.loads(row["dispatch_detail"] or "{}")
+                except (TypeError, ValueError):
+                    dispatch_detail = {}
+                provider_execution_id = (
+                    dispatch_detail.get("provider_execution_id")
+                    if isinstance(dispatch_detail, dict) else None
+                )
+                provider_job = None
+                provider_job_identity_verified = False
+                if isinstance(provider_execution_id, str):
+                    job = c.execute(
+                        "SELECT j.id AS job_id, j.tool, j.target, j.status, j.exit_code, "
+                        "j.duration_s, (SELECT COUNT(*) FROM findings f "
+                        "WHERE f.job_id=j.id) AS finding_count "
+                        "FROM jobs j JOIN engine_v2_execution_jobs v2 "
+                        "ON v2.job_id=j.id WHERE j.id=?",
+                        (provider_execution_id,),
+                    ).fetchone()
+                    capability_id = row["capability_id"]
+                    expected_tool = provider_tool_id_for_capability(capability_id)
+                    identity_is_known = provider_capability_identity_is_known(
+                        capability_id,
+                    )
+                    if (
+                        job is not None
+                        and job["target"] == row["target"]
+                        and (
+                            not identity_is_known
+                            or job["tool"] == expected_tool
+                        )
+                    ):
+                        provider_job = dict(job)
+                        provider_job_identity_verified = (
+                            identity_is_known and job["tool"] == expected_tool
+                        )
+                results.append({
                     "attempt_id": row["attempt_id"],
                     "task_key": row["task_key"], "status": row["status"],
                     "external_effect_possible": bool(row["dispatch_recorded"]),
+                    "provider_execution_id": provider_execution_id,
+                    "provider_job": provider_job,
+                    "provider_job_identity_verified": provider_job_identity_verified,
+                    "provider_job_identity_mismatch": bool(
+                        provider_job is None
+                        and isinstance(provider_execution_id, str)
+                        and c.execute(
+                            "SELECT 1 FROM jobs j JOIN engine_v2_execution_jobs v2 "
+                            "ON v2.job_id=j.id WHERE j.id=?",
+                            (provider_execution_id,),
+                        ).fetchone() is not None
+                    ),
                     "operator_resolution": (
                         {
                             "disposition": row["disposition"],
@@ -2215,11 +3221,11 @@ class JobStore:
                             and row["disposition"] in (None, "unresolved")
                         )
                     ),
-                }
-                for row in rows
-            ]
+                })
+            return results
         finally:
-            c.close()
+            if owns_connection:
+                c.close()
 
     def get_workflow_audit_snapshot(self, plan_id):
         """Digest a consistent lifecycle snapshot for *external* anchoring.
@@ -2298,17 +3304,18 @@ class JobStore:
         actual = self.get_workflow_audit_snapshot(plan_id)["digest"]
         return hmac.compare_digest(actual, expected_digest)
 
-    def get_workflow_audit_integrity(self, plan_id):
+    def get_workflow_audit_integrity(self, plan_id, *, _connection=None):
         """Check that every persisted attempt has exactly one claim event.
 
         This is an internal consistency check, not a cryptographic trust anchor.
         """
-        c = self._conn()
+        owns_connection = _connection is None
+        c = _connection if _connection is not None else self._conn()
         try:
             if c.execute("SELECT 1 FROM workflow_plans WHERE id=?", (plan_id,)).fetchone() is None:
                 raise ValueError(f"unknown workflow plan: {plan_id}")
             attempts = c.execute(
-                "SELECT a.id, a.status FROM task_attempts a "
+                "SELECT a.id, a.status, a.task_id, a.result_json FROM task_attempts a "
                 "JOIN workflow_tasks t ON t.id=a.task_id WHERE t.plan_id=?",
                 (plan_id,),
             ).fetchall()
@@ -2339,10 +3346,16 @@ class JobStore:
                     (plan_id,),
                 ).fetchall()
             run_request_by_id = {row["id"]: row for row in run_requests}
+            run_reconciliation_errors = {
+                "provider_effect_reconciled":
+                    "operator reconciliation recorded; no automatic replay",
+                "durable_provider_result_recovered":
+                    "durable provider result recovered; new run required",
+            }
             reconciled_request_ids = {
                 row["id"] for row in run_requests
                 if row["status"] == "incomplete"
-                and row["error"] == "operator reconciliation recorded; no automatic replay"
+                and row["error"] in set(run_reconciliation_errors.values())
             }
             run_reconciliation_event_counts = {}
             mismatched_run_reconciliations = set()
@@ -2361,22 +3374,27 @@ class JobStore:
                 run_reconciliation_event_counts[request_id] = (
                     run_reconciliation_event_counts.get(request_id, 0) + 1
                 )
+                reason = detail.get("reason") if isinstance(detail, dict) else None
+                expected_error = run_reconciliation_errors.get(reason)
                 expected_detail = {
                     "request_id": request_id,
                     "from_status": "uncertain",
                     "to_status": "incomplete",
-                    "reason": "provider_effect_reconciled",
+                    "reason": reason,
                     "automatic_replay": False,
                 }
                 request = run_request_by_id[request_id]
                 if (
-                    detail != expected_detail
+                    expected_error is None
+                    or detail != expected_detail
                     or request["status"] != "incomplete"
-                    or request["error"] != "operator reconciliation recorded; no automatic replay"
+                    or request["error"] != expected_error
                     or event["task_ref"] is not None
                     or event["attempt_id"] is not None
                 ):
                     mismatched_run_reconciliations.add(request_id)
+                else:
+                    reconciled_request_ids.add(request_id)
             duplicate_run_reconciliations = sorted(
                 request_id for request_id, count in run_reconciliation_event_counts.items()
                 if count > 1
@@ -2386,13 +3404,18 @@ class JobStore:
                 if run_reconciliation_event_counts.get(request_id, 0) != 1
             )
             attempt_by_id = {row["id"]: row["status"] for row in attempts}
+            attempt_rows_by_id = {row["id"]: row for row in attempts}
             reconciliation_by_id = {
                 row["attempt_id"]: row for row in reconciliations
             }
             claims = {}
             terminal = {}
+            terminal_kind = {}
             dispatch = {}
+            mismatched_dispatch_identities = set()
             reconciliation_events = {}
+            recovery_events = {}
+            mismatched_recoveries = set()
             mismatched = set()
             mismatched_reconciliations = set()
             unknown = set()
@@ -2407,6 +3430,15 @@ class JobStore:
                     claims[attempt_id] = claims.get(attempt_id, 0) + 1
                 if kind == "dispatch_started":
                     dispatch[attempt_id] = dispatch.get(attempt_id, 0) + 1
+                    try:
+                        detail = json.loads(event["detail_json"] or "{}")
+                    except (TypeError, ValueError):
+                        detail = None
+                    if detail not in (
+                        {},
+                        {"provider_execution_id": attempt_id},
+                    ):
+                        mismatched_dispatch_identities.add(attempt_id)
                 if kind == "workflow_attempt_reconciled":
                     reconciliation_events[attempt_id] = (
                         reconciliation_events.get(attempt_id, 0) + 1
@@ -2430,13 +3462,108 @@ class JobStore:
                             or event["task_ref"] != expected["task_id"]
                         ):
                             mismatched_reconciliations.add(attempt_id)
+                if kind == "workflow_attempt_recovered":
+                    recovery_events[attempt_id] = recovery_events.get(attempt_id, 0) + 1
+                    attempt_row = attempt_rows_by_id[attempt_id]
+                    try:
+                        detail = json.loads(event["detail_json"] or "{}")
+                        result = json.loads(attempt_row["result_json"] or "null")
+                    except (TypeError, ValueError):
+                        detail, result = None, None
+                    task = c.execute(
+                        "SELECT t.target, t.capability_id, p.digest FROM workflow_tasks t "
+                        "JOIN workflow_plans p ON p.id=t.plan_id WHERE t.id=?",
+                        (attempt_row["task_id"],),
+                    ).fetchone()
+                    current_digest = None
+                    seal = c.execute(
+                        "SELECT job_id, digest FROM workflow_evidence_seals "
+                        "WHERE attempt_id=?", (attempt_id,),
+                    ).fetchone()
+                    if task is not None and isinstance(result, dict):
+                        current_digest = _workflow_evidence_digest(
+                            c, attempt_id=attempt_id, job_id=attempt_id,
+                            target=task["target"], capability_id=task["capability_id"],
+                            plan_digest=task["digest"],
+                        )
+                    expected_tool = (
+                        provider_tool_id_for_capability(task["capability_id"])
+                        if task is not None else None
+                    )
+                    provider_job = c.execute(
+                        "SELECT j.tool, j.target, j.status, j.exit_code FROM jobs j "
+                        "JOIN engine_v2_execution_jobs v2 ON v2.job_id=j.id WHERE j.id=?",
+                        (attempt_id,),
+                    ).fetchone()
+                    provider_exit_code = (
+                        provider_job["exit_code"] if provider_job is not None else None
+                    )
+                    recovered_status = (
+                        "succeeded" if isinstance(provider_exit_code, int)
+                        and not isinstance(provider_exit_code, bool)
+                        and provider_exit_code == 0
+                        else "failed" if isinstance(provider_exit_code, int)
+                        and not isinstance(provider_exit_code, bool)
+                        else None
+                    )
+                    expected_detail = {
+                        "from_status": "uncertain", "to_status": recovered_status,
+                        "provider_execution_id": attempt_id,
+                        "provider_exit_code": provider_exit_code,
+                        "evidence_digest": current_digest,
+                        "automatic_replay": False,
+                    }
+                    legacy_success_detail = {
+                        "from_status": "uncertain", "to_status": "succeeded",
+                        "provider_execution_id": attempt_id,
+                        "evidence_digest": current_digest,
+                        "automatic_replay": False,
+                    }
+                    valid_detail = (
+                        detail == expected_detail
+                        or (recovered_status == "succeeded"
+                            and detail == legacy_success_detail)
+                    )
+                    valid_effect_state = (
+                        result.get("provider_effect_state") == (
+                            "completed" if recovered_status == "succeeded"
+                            else "completed_with_nonzero_exit"
+                        )
+                        or (recovered_status == "succeeded"
+                            and "provider_effect_state" not in result)
+                    ) if isinstance(result, dict) else False
+                    if (
+                        provider_job is None or provider_job["status"] != "finished"
+                        or provider_job["tool"] != expected_tool
+                        or provider_job["target"] != (task["target"] if task else None)
+                        or recovered_status is None
+                        or not valid_detail or current_digest is None
+                        or attempt_row["status"] != recovered_status
+                        or not isinstance(result, dict)
+                        or result.get("job_id") != attempt_id
+                        or result.get("tool_id") != expected_tool
+                        or result.get("target") != (task["target"] if task else None)
+                        or result.get("exit_code") != provider_exit_code
+                        or not valid_effect_state
+                        or result.get("recovered_from_durable_provider_job") is not True
+                        or seal is None or seal["job_id"] != attempt_id
+                        or seal["digest"] != current_digest
+                        or event["task_ref"] != attempt_row["task_id"]
+                    ):
+                        mismatched_recoveries.add(attempt_id)
                 if kind in (
                     "task_succeeded", "task_failed", "task_cancelled",
                     "task_blocked", "task_uncertain",
                 ):
                     terminal[attempt_id] = terminal.get(attempt_id, 0) + 1
-                    if kind != "task_" + attempt_by_id[attempt_id]:
-                        mismatched.add(attempt_id)
+                    terminal_kind[attempt_id] = kind
+            for attempt_id, kind in terminal_kind.items():
+                if kind != "task_" + attempt_by_id[attempt_id] and not (
+                    kind == "task_uncertain"
+                    and attempt_by_id[attempt_id] in {"succeeded", "failed"}
+                    and recovery_events.get(attempt_id, 0) == 1
+                ):
+                    mismatched.add(attempt_id)
             missing_claims = sorted(
                 row["id"] for row in attempts if claims.get(row["id"], 0) != 1
             )
@@ -2453,12 +3580,27 @@ class JobStore:
                 attempt_id for attempt_id in reconciliation_by_id
                 if reconciliation_events.get(attempt_id, 0) != 1
             )
+            uncertain_terminal_ids = {
+                event["attempt_id"] for event in events
+                if event["event_type"] == "task_uncertain"
+            }
+            missing_or_duplicate_recoveries = sorted(
+                row["id"] for row in attempts
+                if (
+                    recovery_events.get(row["id"], 0) != 1
+                    if row["status"] in {"succeeded", "failed"}
+                    and row["id"] in uncertain_terminal_ids
+                    else recovery_events.get(row["id"], 0) != 0
+                )
+            )
             return {
                 "plan_id": plan_id, "attempts": len(attempts),
                 "missing_or_duplicate_claims": missing_claims,
                 "missing_or_duplicate_terminal_events": missing_terminal,
                 "mismatched_terminal_events": sorted(mismatched),
                 "duplicate_dispatch_events": duplicate_dispatch,
+                "mismatched_dispatch_identities":
+                    sorted(mismatched_dispatch_identities),
                 "unknown_attempt_events": sorted(unknown),
                 "missing_or_duplicate_reconciliation_events":
                     missing_or_duplicate_reconciliations,
@@ -2466,6 +3608,8 @@ class JobStore:
                     sorted(mismatched_reconciliations),
                 "unknown_reconciliation_events":
                     sorted(unknown_reconciliations),
+                "missing_or_duplicate_recovery_events": missing_or_duplicate_recoveries,
+                "mismatched_recovery_events": sorted(mismatched_recoveries),
                 "duplicate_run_request_reconciliation_events":
                     duplicate_run_reconciliations,
                 "missing_or_duplicate_run_request_reconciliation_events":
@@ -2477,9 +3621,12 @@ class JobStore:
                 "consistent": not (
                     missing_claims or missing_terminal or mismatched
                     or duplicate_dispatch or unknown
+                    or mismatched_dispatch_identities
                     or missing_or_duplicate_reconciliations
                     or mismatched_reconciliations
                     or unknown_reconciliations
+                    or missing_or_duplicate_recoveries
+                    or mismatched_recoveries
                     or duplicate_run_reconciliations
                     or missing_or_duplicate_run_reconciliations
                     or mismatched_run_reconciliations
@@ -2487,14 +3634,30 @@ class JobStore:
                 ),
             }
         finally:
-            c.close()
+            if owns_connection:
+                c.close()
 
     def get_workflow_readiness(self, plan_id):
         """Fail-safe operational summary of outstanding reconciliation and controls."""
-        snapshot = self.get_workflow_progress(plan_id)
-        reconciliation = self.get_workflow_dispatch_reconciliation(plan_id)
-        audit = self.get_workflow_audit_integrity(plan_id)
-        deadline = self.get_workflow_deadline(plan_id)
+        c = self._conn()
+        try:
+            c.execute("BEGIN")
+            return self._get_workflow_readiness_tx(c, plan_id)
+        finally:
+            c.close()
+
+    def _get_workflow_readiness_tx(self, c, plan_id, *, progress=None):
+        """Project readiness from the caller's SQLite read snapshot."""
+        snapshot = progress or self._get_workflow_progress_tx(c, plan_id)
+        reconciliation = self.get_workflow_dispatch_reconciliation(
+            plan_id, _connection=c,
+        )
+        audit = self.get_workflow_audit_integrity(plan_id, _connection=c)
+        deadline_row = c.execute(
+            "SELECT deadline_at FROM workflow_deadlines WHERE plan_id=?",
+            (plan_id,),
+        ).fetchone()
+        deadline = deadline_row["deadline_at"] if deadline_row else None
         blockers = []
         if not audit["consistent"]:
             blockers.append("workflow_audit_inconsistent")
@@ -2523,7 +3686,7 @@ class JobStore:
             and snapshot["total_tasks"] == snapshot["counts"].get("succeeded", 0),
         }
 
-    def get_workflow_evidence(self, plan_id, *, limit=100):
+    def get_workflow_evidence(self, plan_id, *, limit=100, _connection=None):
         """Link successful workflow attempts to their real persisted tool evidence.
 
         This is a read-only reporting boundary. Missing, contradictory or
@@ -2531,38 +3694,100 @@ class JobStore:
         """
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
-        c = self._conn()
+        owns_connection = _connection is None
+        c = _connection if _connection is not None else self._conn()
         try:
-            c.execute("BEGIN")
+            if owns_connection:
+                c.execute("BEGIN")
             plan = c.execute(
                 "SELECT mission_id, digest FROM workflow_plans WHERE id=?", (plan_id,),
             ).fetchone()
             if plan is None:
                 raise ValueError(f"unknown workflow plan: {plan_id}")
+            attempt_count = c.execute(
+                "SELECT COUNT(*) AS n FROM task_attempts a "
+                "JOIN workflow_tasks t ON t.id=a.task_id WHERE t.plan_id=?",
+                (plan_id,),
+            ).fetchone()["n"]
             rows = c.execute(
                 "SELECT t.task_key, t.target, t.capability_id, a.id AS attempt_id, "
-                "a.attempt_no, a.status, a.result_json, a.error "
+                "a.attempt_no, a.status, a.result_json, a.error, "
+                "(SELECT e.detail_json FROM workflow_events e "
+                "WHERE e.plan_id=t.plan_id AND e.attempt_id=a.id "
+                "AND e.event_type='dispatch_started' LIMIT 1) AS dispatch_detail "
                 "FROM task_attempts a JOIN workflow_tasks t ON t.id=a.task_id "
                 "WHERE t.plan_id=? ORDER BY a.started_at, a.id LIMIT ?",
                 (plan_id, limit),
             ).fetchall()
+            truncated = attempt_count > len(rows)
             evidence = []
             for row in rows:
                 entry = {
                     "task_key": row["task_key"], "target": row["target"],
                     "capability_id": row["capability_id"],
                     "attempt_id": row["attempt_id"], "attempt_no": row["attempt_no"],
-                    "attempt_status": row["status"], "job_id": None,
+                    "attempt_status": row["status"],
+                    "attempt_error_category": _workflow_attempt_error_category(
+                        row["status"], row["error"],
+                    ),
+                    "job_id": None,
+                    "coverage_outcomes": [],
                     "evidence_status": "unavailable", "integrity_status": "unsealed",
                     "finding_count": 0, "findings": [],
                 }
-                if row["status"] != "succeeded":
+                try:
+                    result = json.loads(row["result_json"] or "null")
+                except (TypeError, json.JSONDecodeError):
+                    result = None
+                try:
+                    dispatch_detail = json.loads(row["dispatch_detail"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    dispatch_detail = None
+                provider_job_id = (
+                    dispatch_detail.get("provider_execution_id")
+                    if isinstance(dispatch_detail, dict) else None
+                )
+                result_job_id = (
+                    result.get("job_id") if isinstance(result, dict) else None
+                )
+                if (
+                    isinstance(provider_job_id, str) and provider_job_id
+                    and (
+                        not isinstance(result_job_id, str)
+                        or result_job_id == provider_job_id
+                    )
+                ):
+                    expected_tool_id = provider_tool_id_for_capability(
+                        row["capability_id"],
+                    )
+                    coverage_rows = c.execute(
+                        "SELECT tool_id, target, kind, phase FROM coverage "
+                        "WHERE job_id=? ORDER BY seq", (provider_job_id,),
+                    ).fetchall()
+                    known_coverage_kinds = {
+                        "scope_blocked", "binary_missing", "timeout",
+                    }
+                    for coverage in coverage_rows:
+                        if (
+                            coverage["tool_id"] != expected_tool_id
+                            or coverage["target"] != row["target"]
+                        ):
+                            continue
+                        entry["coverage_outcomes"].append({
+                            "status": "skipped",
+                            "kind": coverage["kind"]
+                            if coverage["kind"] in known_coverage_kinds else "other",
+                            "phase": "workflow"
+                            if coverage["phase"] == "workflow" else "other",
+                        })
+                recovered_failure = (
+                    row["status"] == "failed" and isinstance(result, dict)
+                    and result.get("recovered_from_durable_provider_job") is True
+                    and result.get("provider_effect_state") == "completed_with_nonzero_exit"
+                )
+                if row["status"] != "succeeded" and not recovered_failure:
                     entry["evidence_status"] = "not_successful"
                 else:
-                    try:
-                        result = json.loads(row["result_json"] or "null")
-                    except (TypeError, json.JSONDecodeError):
-                        result = None
                     job_id = result.get("job_id") if isinstance(result, dict) else None
                     if isinstance(job_id, str) and job_id:
                         job = c.execute(
@@ -2572,14 +3797,42 @@ class JobStore:
                         entry["job_id"] = job_id
                         if (
                             job is not None and job["target"] == row["target"]
-                            and job["status"] == "finished" and job["exit_code"] == 0
+                            and job["status"] == "finished"
+                            and job["exit_code"] == result.get("exit_code", 0)
+                            and (
+                                (row["status"] == "succeeded" and job["exit_code"] == 0)
+                                or (recovered_failure and job["exit_code"] != 0)
+                            )
                         ):
+                            if recovered_failure:
+                                entry["provider_effect_state"] = "completed_with_nonzero_exit"
+                                entry["provider_exit_code"] = job["exit_code"]
                             findings = c.execute(
                                 "SELECT seq, kind, severity, source, raw_line, "
-                                "verification_status, verification_reason "
+                                "verification_status, verification_reason, data_json "
                                 "FROM findings WHERE job_id=? ORDER BY seq", (job_id,),
                             ).fetchall()
-                            entry["findings"] = [dict(finding) for finding in findings]
+                            report_findings = []
+                            for finding in findings:
+                                item = dict(finding)
+                                raw_data_json = item.pop("data_json", None)
+                                try:
+                                    finding_data = json.loads(raw_data_json or "{}")
+                                except (TypeError, json.JSONDecodeError):
+                                    finding_data = None
+                                if isinstance(finding_data, dict):
+                                    source_job_id = finding_data.get("source_job_id")
+                                    source_seq = finding_data.get("source_finding_seq")
+                                    if (
+                                        isinstance(source_job_id, str) and source_job_id
+                                        and type(source_seq) is int and source_seq >= 0
+                                    ):
+                                        item["source_observation"] = {
+                                            "job_id": source_job_id,
+                                            "finding_seq": source_seq,
+                                        }
+                                report_findings.append(item)
+                            entry["findings"] = report_findings
                             entry["finding_count"] = len(findings)
                             entry["evidence_status"] = "recorded"
                             seal = c.execute(
@@ -2606,39 +3859,139 @@ class JobStore:
             return {
                 "plan_id": plan_id, "mission_id": plan["mission_id"],
                 "plan_digest": plan["digest"],
+                "attempt_count": attempt_count,
+                "returned_attempt_count": len(evidence),
+                "truncated": truncated,
                 "attempts": evidence,
-                "all_evidence_recorded": bool(evidence) and all(
+                "all_evidence_recorded": bool(evidence) and not truncated
+                and len(evidence) == attempt_count and all(
                     item["evidence_status"] == "recorded" for item in evidence
                 ),
-                "all_evidence_integrity_verified": bool(evidence) and all(
+                "all_evidence_integrity_verified": bool(evidence) and not truncated
+                and len(evidence) == attempt_count and all(
                     item["integrity_status"] == "verified" for item in evidence
                 ),
+            }
+        finally:
+            if owns_connection:
+                c.close()
+
+    def get_workflow_report_snapshot(self, plan_id, *, limit=100):
+        """Read every plan-report projection from one SQLite read snapshot."""
+        c = self._conn()
+        try:
+            c.execute("BEGIN")
+            evidence = self.get_workflow_evidence(
+                plan_id, limit=limit, _connection=c,
+            )
+            progress = self._get_workflow_progress_tx(c, plan_id)
+            readiness = self._get_workflow_readiness_tx(
+                c, plan_id, progress=progress,
+            )
+            tasks = self.list_workflow_tasks(plan_id, _connection=c)
+            plan = self.get_workflow_plan(plan_id, _connection=c)
+            if plan is None:
+                raise ValueError(f"unknown workflow plan: {plan_id}")
+            return {
+                "evidence": evidence,
+                "progress": progress,
+                "readiness": readiness,
+                "tasks": tasks,
+                "plan": plan["plan"],
             }
         finally:
             c.close()
 
     def has_valid_workflow_evidence_seal(self, job_id):
-        """Require source findings to belong to an intact successful V2 attempt."""
+        """Require source findings to belong to an intact terminal V2 attempt."""
         c = self._conn()
         try:
             c.execute("BEGIN")
             rows = c.execute(
-                "SELECT s.attempt_id, s.digest, t.target, t.capability_id, p.digest AS plan_digest "
+                "SELECT s.attempt_id, s.digest, a.status, a.result_json, "
+                "t.target, t.capability_id, p.digest AS plan_digest "
                 "FROM workflow_evidence_seals s "
                 "JOIN task_attempts a ON a.id=s.attempt_id "
                 "JOIN workflow_tasks t ON t.id=a.task_id "
                 "JOIN workflow_plans p ON p.id=t.plan_id "
-                "WHERE s.job_id=? AND a.status='succeeded'",
+                "WHERE s.job_id=? AND a.status IN ('succeeded', 'failed')",
                 (job_id,),
             ).fetchall()
-            return any(
-                _workflow_evidence_digest(
+            for row in rows:
+                try:
+                    result = json.loads(row["result_json"] or "null")
+                except (TypeError, json.JSONDecodeError):
+                    result = None
+                if not isinstance(result, dict) or result.get("job_id") != job_id:
+                    continue
+                provider = c.execute(
+                    "SELECT status, exit_code FROM jobs WHERE id=?", (job_id,),
+                ).fetchone()
+                if provider is None or provider["status"] != "finished":
+                    continue
+                if row["status"] == "succeeded":
+                    outcome_matches = provider["exit_code"] == 0
+                else:
+                    outcome_matches = (
+                        result.get("recovered_from_durable_provider_job") is True
+                        and result.get("provider_effect_state") == "completed_with_nonzero_exit"
+                        and isinstance(provider["exit_code"], int)
+                        and not isinstance(provider["exit_code"], bool)
+                        and provider["exit_code"] != 0
+                        and result.get("exit_code") == provider["exit_code"]
+                    )
+                if not outcome_matches:
+                    continue
+                if _workflow_evidence_digest(
                     c, attempt_id=row["attempt_id"], job_id=job_id,
                     target=row["target"], capability_id=row["capability_id"],
                     plan_digest=row["plan_digest"],
-                ) == row["digest"]
-                for row in rows
+                ) == row["digest"]:
+                    return True
+            return False
+        finally:
+            c.close()
+
+    def get_workflow_evidence_seal_status(self, job_id):
+        """Return seal metadata and tamper-evident validity for a job."""
+        c = self._conn()
+        try:
+            c.execute("BEGIN")
+            row = c.execute(
+                "SELECT s.attempt_id, s.digest, s.sealed_at, a.status, a.result_json, "
+                "t.target, t.capability_id, p.digest AS plan_digest "
+                "FROM workflow_evidence_seals s "
+                "JOIN task_attempts a ON a.id=s.attempt_id "
+                "JOIN workflow_tasks t ON t.id=a.task_id "
+                "JOIN workflow_plans p ON p.id=t.plan_id "
+                "WHERE s.job_id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return {
+                    "sealed": False,
+                    "verified": False,
+                    "status": "unsealed",
+                    "expected_digest": None,
+                    "calculated_digest": None,
+                    "sealed_at": None,
+                }
+            expected_digest = row["digest"]
+            current_digest = _workflow_evidence_digest(
+                c, attempt_id=row["attempt_id"], job_id=job_id,
+                target=row["target"], capability_id=row["capability_id"],
+                plan_digest=row["plan_digest"],
             )
+            is_valid = bool(current_digest and current_digest == expected_digest)
+            status = "verified" if is_valid else "tampered"
+            return {
+                "sealed": True,
+                "verified": is_valid,
+                "status": status,
+                "expected_digest": expected_digest,
+                "calculated_digest": current_digest,
+                "sealed_at": row["sealed_at"],
+            }
         finally:
             c.close()
 
@@ -2675,57 +4028,62 @@ class JobStore:
         c = self._conn()
         try:
             c.execute("BEGIN")
-            plan = c.execute(
-                "SELECT mission_id, status FROM workflow_plans WHERE id=?", (plan_id,)
-            ).fetchone()
-            if plan is None:
-                raise ValueError(f"unknown workflow plan: {plan_id}")
-            rows = c.execute(
-                "SELECT status, COUNT(*) AS n FROM workflow_tasks "
-                "WHERE plan_id=? GROUP BY status", (plan_id,),
-            ).fetchall()
-            attempts = c.execute(
-                "SELECT COUNT(*) AS n FROM task_attempts a "
-                "JOIN workflow_tasks t ON t.id=a.task_id "
-                "WHERE t.plan_id=?", (plan_id,),
-            ).fetchone()["n"]
-            usage = c.execute(
-                "SELECT COUNT(*) AS total, "
-                "COALESCE(SUM(CASE WHEN a.status='running' THEN 1 ELSE 0 END), 0) AS active "
-                "FROM task_attempts a JOIN workflow_tasks t ON t.id=a.task_id "
-                "WHERE t.plan_id=?", (plan_id,),
-            ).fetchone()
-            limits = c.execute(
-                "SELECT max_total_attempts, max_concurrency FROM workflow_limits WHERE plan_id=?",
-                (plan_id,),
-            ).fetchone()
-            budget = limits["max_total_attempts"] if limits else 100
-            concurrency = limits["max_concurrency"] if limits else 4
-            counts = {row["status"]: row["n"] for row in rows}
-            total = sum(counts.values())
-            # A failed task may still be retryable; without the caller's retry
-            # policy persisted here it must never count as verified complete.
-            terminal = sum(counts.get(status, 0) for status in (
-                "succeeded", "blocked", "cancelled", "uncertain",
-            ))
-            return {
-                "plan_id": plan_id,
-                "mission_id": plan["mission_id"],
-                "status": plan["status"],
-                "cancellation_requested": plan["status"] == "cancel_requested",
-                "total_tasks": total,
-                "terminal_tasks": terminal,
-                "attempts": attempts,
-                "active_attempts": usage["active"],
-                "remaining_attempt_budget": max(0, budget - usage["total"]),
-                "max_total_attempts": budget,
-                "max_concurrency": concurrency,
-                "attempt_budget_exhausted": usage["total"] >= budget,
-                "counts": counts,
-                "complete": terminal == total,
-            }
+            return self._get_workflow_progress_tx(c, plan_id)
         finally:
             c.close()
+
+    @staticmethod
+    def _get_workflow_progress_tx(c, plan_id):
+        """Read workflow progress using a caller-owned SQLite transaction."""
+        plan = c.execute(
+            "SELECT mission_id, status FROM workflow_plans WHERE id=?", (plan_id,)
+        ).fetchone()
+        if plan is None:
+            raise ValueError(f"unknown workflow plan: {plan_id}")
+        rows = c.execute(
+            "SELECT status, COUNT(*) AS n FROM workflow_tasks "
+            "WHERE plan_id=? GROUP BY status", (plan_id,),
+        ).fetchall()
+        attempts = c.execute(
+            "SELECT COUNT(*) AS n FROM task_attempts a "
+            "JOIN workflow_tasks t ON t.id=a.task_id "
+            "WHERE t.plan_id=?", (plan_id,),
+        ).fetchone()["n"]
+        usage = c.execute(
+            "SELECT COUNT(*) AS total, "
+            "COALESCE(SUM(CASE WHEN a.status='running' THEN 1 ELSE 0 END), 0) AS active "
+            "FROM task_attempts a JOIN workflow_tasks t ON t.id=a.task_id "
+            "WHERE t.plan_id=?", (plan_id,),
+        ).fetchone()
+        limits = c.execute(
+            "SELECT max_total_attempts, max_concurrency FROM workflow_limits WHERE plan_id=?",
+            (plan_id,),
+        ).fetchone()
+        budget = limits["max_total_attempts"] if limits else 100
+        concurrency = limits["max_concurrency"] if limits else 4
+        counts = {row["status"]: row["n"] for row in rows}
+        total = sum(counts.values())
+        # A failed task may still be retryable; without the caller's retry
+        # policy persisted here it must never count as verified complete.
+        terminal = sum(counts.get(status, 0) for status in (
+            "succeeded", "blocked", "cancelled", "uncertain",
+        ))
+        return {
+            "plan_id": plan_id,
+            "mission_id": plan["mission_id"],
+            "status": plan["status"],
+            "cancellation_requested": plan["status"] == "cancel_requested",
+            "total_tasks": total,
+            "terminal_tasks": terminal,
+            "attempts": attempts,
+            "active_attempts": usage["active"],
+            "remaining_attempt_budget": max(0, budget - usage["total"]),
+            "max_total_attempts": budget,
+            "max_concurrency": concurrency,
+            "attempt_budget_exhausted": usage["total"] >= budget,
+            "counts": counts,
+            "complete": terminal == total,
+        }
 
     def reconcile_workflow_plan(self, plan_id, *, stale_after_s=60.0):
         """Conservatively reconcile only expired attempts belonging to a plan.
@@ -3070,17 +4428,103 @@ class JobStore:
             deadline = c.execute(
                 "SELECT deadline_at FROM mission_deadlines WHERE mission_id=?", (mission_id,),
             ).fetchone()
+            runtime = self._mission_runtime_usage(c, mission_id, now=time.time())
             return {
                 "mission_id": mission_id,
                 "deadline_at": deadline["deadline_at"] if deadline else None,
                 "deadline_exceeded": bool(deadline and time.time() >= deadline["deadline_at"]),
                 "max_total_attempts": limits["max_total_attempts"] if limits else None,
                 "max_concurrency": limits["max_concurrency"] if limits else None,
+                "max_runtime_s": runtime["max_runtime_s"],
+                "runtime_s": runtime["runtime_s"],
+                "runtime_budget_exhausted": runtime["runtime_budget_exhausted"],
                 "attempts": usage["attempts"], "active_attempts": usage["active"],
-                "enforced": limits is not None,
+                "enforced": limits is not None or runtime["max_runtime_s"] is not None,
             }
         finally:
             c.close()
+
+    @staticmethod
+    def _mission_runtime_usage(c, mission_id, *, now=None):
+        """Measure elapsed attempt wall time across every plan in a mission."""
+        now = time.time() if now is None else now
+        row = c.execute(
+            "SELECT COALESCE(SUM(CASE "
+            "WHEN a.finished_at IS NOT NULL THEN MAX(0, a.finished_at-a.started_at) "
+            "WHEN a.status='running' THEN MAX(0, ?-a.started_at) ELSE 0 END), 0) AS runtime_s "
+            "FROM task_attempts a JOIN workflow_tasks t ON t.id=a.task_id "
+            "JOIN workflow_plans p ON p.id=t.plan_id WHERE p.mission_id=?",
+            (now, mission_id),
+        ).fetchone()
+        limit = c.execute(
+            "SELECT max_runtime_s FROM mission_runtime_limits WHERE mission_id=?",
+            (mission_id,),
+        ).fetchone()
+        runtime_s = float(row["runtime_s"] or 0.0)
+        max_runtime_s = float(limit["max_runtime_s"]) if limit else None
+        return {
+            "runtime_s": runtime_s,
+            "max_runtime_s": max_runtime_s,
+            "runtime_budget_exhausted": max_runtime_s is not None and runtime_s >= max_runtime_s,
+        }
+
+    def set_mission_runtime_limit(self, mission_id, *, max_runtime_s):
+        """Set a durable cumulative wall-time cap; later changes may only tighten it."""
+        import math
+
+        if (isinstance(max_runtime_s, bool) or not isinstance(max_runtime_s, (int, float))
+                or not math.isfinite(max_runtime_s) or max_runtime_s <= 0):
+            raise ValueError("mission max_runtime_s must be finite and positive")
+        max_runtime_s = float(max_runtime_s)
+        with self._lock:
+            c = self._conn()
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                if c.execute("SELECT 1 FROM missions WHERE id=?", (mission_id,)).fetchone() is None:
+                    raise ValueError(f"unknown mission: {mission_id}")
+                old = c.execute(
+                    "SELECT max_runtime_s FROM mission_runtime_limits WHERE mission_id=?",
+                    (mission_id,),
+                ).fetchone()
+                if old is not None and max_runtime_s > old["max_runtime_s"]:
+                    raise ValueError("mission runtime limit cannot be relaxed")
+                if old is None or max_runtime_s != old["max_runtime_s"]:
+                    c.execute(
+                        "INSERT INTO mission_runtime_limits (mission_id,max_runtime_s) "
+                        "VALUES (?,?) ON CONFLICT(mission_id) DO UPDATE SET "
+                        "max_runtime_s=excluded.max_runtime_s",
+                        (mission_id, max_runtime_s),
+                    )
+                    self._audit_mission_execution_change(
+                        c, mission_id, "mission_runtime_limit_set",
+                        {"max_runtime_s": max_runtime_s},
+                    )
+                c.execute("COMMIT")
+            except Exception:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                raise
+            finally:
+                c.close()
+
+    def get_mission_runtime_limit(self, mission_id):
+        """Return the cap and live measured usage for the mission."""
+        c = self._conn()
+        try:
+            if c.execute("SELECT 1 FROM missions WHERE id=?", (mission_id,)).fetchone() is None:
+                raise ValueError(f"unknown mission: {mission_id}")
+            return {"mission_id": mission_id, **self._mission_runtime_usage(c, mission_id)}
+        finally:
+            c.close()
+
+    def _mission_runtime_allows_claim(self, c, plan_id, *, now=None):
+        mission = c.execute(
+            "SELECT mission_id FROM workflow_plans WHERE id=?", (plan_id,),
+        ).fetchone()
+        if mission is None:
+            return False
+        usage = self._mission_runtime_usage(c, mission["mission_id"], now=now)
+        return not usage["runtime_budget_exhausted"]
 
     def _mission_budget_available(self, c, plan_id):
         """Call inside BEGIN IMMEDIATE; serializes claims from different workers."""
@@ -3143,6 +4587,8 @@ class JobStore:
                 or mission_usage["active"] > mission_limits["max_concurrency"]
             ):
                 return False
+        if not self._mission_runtime_allows_claim(c, plan_id):
+            return False
         return self._mission_cost_allows_claim(c, plan_id)
 
     def get_workflow_limits(self, plan_id):
@@ -3162,19 +4608,26 @@ class JobStore:
         finally:
             c.close()
 
-    def mark_workflow_dispatch_started(self, plan_id, attempt_id):
+    def mark_workflow_dispatch_started(
+        self, plan_id, attempt_id, *, provider_execution_id=None,
+        approval_required=False,
+    ):
         """Atomically record dispatch intent or reject a cancelled/stale attempt.
 
         The recorded event makes crash recovery distinguish pre-dispatch claims
-        from attempts that may have produced external side effects.
+        from attempts that may have produced external side effects. Required
+        approval is rechecked here so revocation serializes before or after the
+        dispatch commitment, never in an unprotected gap before it.
         """
+        if type(approval_required) is not bool:
+            raise ValueError("approval requirement must be boolean")
         now = time.time()
         with self._lock:
             c = self._conn()
             try:
                 c.execute("BEGIN IMMEDIATE")
                 row = c.execute(
-                    "SELECT a.task_id, a.status AS attempt_status, "
+                    "SELECT a.task_id, t.task_key, a.status AS attempt_status, "
                     "t.status AS task_status, t.active_attempt_id, p.status AS plan_status "
                     "FROM task_attempts a "
                     "JOIN workflow_tasks t ON t.id=a.task_id "
@@ -3187,6 +4640,11 @@ class JobStore:
                 ):
                     raise ValueError("stale workflow dispatch attempt")
                 if row["plan_status"] == "cancel_requested":
+                    c.execute("COMMIT")
+                    return False
+                if approval_required and not self.has_valid_workflow_approval(
+                    plan_id, row["task_key"], _connection=c,
+                ):
                     c.execute("COMMIT")
                     return False
                 deadline = c.execute(
@@ -3206,11 +4664,20 @@ class JobStore:
                 ).fetchone()
                 if previous is not None:
                     raise ValueError("workflow dispatch already recorded")
+                detail = {}
+                if provider_execution_id is not None:
+                    if (
+                        not isinstance(provider_execution_id, str)
+                        or provider_execution_id != attempt_id
+                    ):
+                        raise ValueError("provider execution identity must match the attempt")
+                    detail["provider_execution_id"] = provider_execution_id
                 c.execute(
                     "INSERT INTO workflow_events "
-                    "(plan_id, task_ref, attempt_id, event_type, at) "
-                    "VALUES (?, ?, ?, 'dispatch_started', ?)",
-                    (plan_id, row["task_id"], attempt_id, now),
+                    "(plan_id, task_ref, attempt_id, event_type, detail_json, at) "
+                    "VALUES (?, ?, ?, 'dispatch_started', ?, ?)",
+                    (plan_id, row["task_id"], attempt_id,
+                     json.dumps(detail, sort_keys=True), now),
                 )
                 c.execute("COMMIT")
                 return True
@@ -3231,6 +4698,92 @@ class JobStore:
             if row is None:
                 raise ValueError(f"unknown workflow plan: {plan_id}")
             return row["status"] == "cancel_requested"
+        finally:
+            c.close()
+
+    def workflow_execution_stop_reason(self, plan_id):
+        """Return the durable plan/runtime reason that should stop dispatch."""
+        c = self._conn()
+        try:
+            c.execute("BEGIN")
+            epoch_row = c.execute(
+                "SELECT revocation_in_flight FROM workflow_auth_epochs WHERE plan_id=?",
+                (plan_id,),
+            ).fetchone()
+            if epoch_row is not None and epoch_row["revocation_in_flight"] != 0:
+                c.execute("COMMIT")
+                return "approval_revoked"
+            plan = c.execute(
+                "SELECT mission_id, status FROM workflow_plans WHERE id=?", (plan_id,),
+            ).fetchone()
+            if plan is None:
+                raise ValueError(f"unknown workflow plan: {plan_id}")
+            if plan["status"] == "cancel_requested":
+                # Active approval revocation sets the same durable plan-wide
+                # stop barrier as cancellation. Keep its cause observable to
+                # every sibling worker even after the approved task becomes
+                # uncertain during reconciliation.
+                revoked_stop = c.execute(
+                    "SELECT 1 FROM workflow_events AS event "
+                    "JOIN workflow_tasks AS task ON task.id=event.task_ref "
+                    "WHERE event.plan_id=? AND event.event_type='approval_revoked' "
+                    "AND task.status IN ('running','uncertain') LIMIT 1",
+                    (plan_id,),
+                ).fetchone()
+                c.execute("COMMIT")
+                return "approval_revoked" if revoked_stop is not None else "plan_cancelled"
+            now = time.time()
+            mission_deadline = c.execute(
+                "SELECT deadline_at FROM mission_deadlines WHERE mission_id=?",
+                (plan["mission_id"],),
+            ).fetchone()
+            if mission_deadline is not None and now >= mission_deadline["deadline_at"]:
+                c.execute("COMMIT")
+                return "mission_deadline_exceeded"
+            runtime = self._mission_runtime_usage(c, plan["mission_id"], now=now)
+            c.execute("COMMIT")
+            if runtime["runtime_budget_exhausted"]:
+                return "mission_runtime_budget_exhausted"
+            return None
+        except Exception:
+            if c.in_transaction:
+                c.execute("ROLLBACK")
+            raise
+        finally:
+            c.close()
+
+    def get_active_attempt_ids_for_plan(self, plan_id: str) -> list[str]:
+        """Return active attempt IDs, task IDs, and job IDs for running tasks in a plan."""
+        from .provider_execution import provider_execution_job_id
+        from .workflow import WorkflowPlan
+        c = self._conn()
+        try:
+            rows = c.execute(
+                "SELECT t.active_attempt_id, t.id, t.task_key, p.plan_json "
+                "FROM workflow_tasks t "
+                "JOIN workflow_plans p ON p.id=t.plan_id "
+                "WHERE t.plan_id=? AND t.status='running'",
+                (plan_id,),
+            ).fetchall()
+            ids = set()
+            for row in rows:
+                if row["active_attempt_id"]:
+                    ids.add(row["active_attempt_id"])
+                if row["id"]:
+                    ids.add(row["id"])
+                try:
+                    plan = WorkflowPlan.from_dict(json.loads(row["plan_json"]))
+                    for task in plan.tasks:
+                        if task.id in (row["id"], row["task_key"]):
+                            if row["active_attempt_id"]:
+                                object.__setattr__(task, "_attempt_id", row["active_attempt_id"])
+                            object.__setattr__(task, "_plan_id", plan_id)
+                            job_id = provider_execution_job_id(task)
+                            if job_id:
+                                ids.add(job_id)
+                except Exception:
+                    pass
+            return sorted(ids)
         finally:
             c.close()
 
@@ -3333,6 +4886,7 @@ class JobStore:
                     usage["attempts"] >= max_total
                     or usage["active"] >= max_parallel
                     or not self._mission_budget_available(c, plan_id)
+                    or not self._mission_runtime_allows_claim(c, plan_id)
                     or not self._mission_cost_allows_claim(c, plan_id)
                 ):
                     c.execute("COMMIT")
@@ -3519,6 +5073,8 @@ class JobStore:
                     raise ValueError("workflow concurrency budget exhausted")
                 if not self._mission_budget_available(c, effective_plan):
                     raise ValueError("mission execution budget exhausted")
+                if not self._mission_runtime_allows_claim(c, effective_plan, now=now):
+                    raise ValueError("mission runtime budget exhausted")
                 if not self._mission_cost_allows_claim(c, effective_plan):
                     raise ValueError("mission cost budget blocked or reporting incomplete")
                 task = c.execute(
@@ -3631,7 +5187,7 @@ class JobStore:
                 c.execute("BEGIN IMMEDIATE")
                 row = c.execute(
                     "SELECT a.task_id, a.status, p.id AS plan_id, "
-                    "p.status AS plan_status "
+                    "p.status AS plan_status, p.mission_id AS mission_id "
                     "FROM task_attempts a JOIN workflow_tasks t ON t.id=a.task_id "
                     "JOIN workflow_plans p ON p.id=t.plan_id WHERE a.id=?",
                     (attempt_id,),
@@ -3659,6 +5215,150 @@ class JobStore:
                     status = "uncertain"
                     result = None
                     error = "provider outcome after cancellation requires reconciliation"
+                # A mission deadline is an absolute execution cutoff, not
+                # merely a claim-time check. A provider that returns between
+                # stop-watcher polls cannot certify a late success.
+                if status == "succeeded":
+                    mission_deadline = c.execute(
+                        "SELECT deadline_at FROM mission_deadlines WHERE mission_id=?",
+                        (row["mission_id"],),
+                    ).fetchone()
+                    if mission_deadline is not None and now >= mission_deadline["deadline_at"]:
+                        status = "uncertain"
+                        result = None
+                        error = (
+                            "mission deadline expired during provider "
+                            "execution; reconcile external effects"
+                        )
+                # The async runtime watcher polls, so a provider can
+                # return between polls after the mission cap is exhausted.
+                # Fence success inside the same transaction as terminalization.
+                # External effects remain uncertain rather than becoming
+                # certified success or a retryable failure.
+                if status == "succeeded" and self._mission_runtime_usage(
+                    c, row["mission_id"], now=now,
+                )["runtime_budget_exhausted"]:
+                    status = "uncertain"
+                    result = None
+                    error = (
+                        "mission runtime budget exhausted during provider "
+                        "execution; reconcile external effects"
+                    )
+                if status == "succeeded" and c.execute(
+                    "SELECT 1 FROM engine_v2_execution_jobs WHERE job_id=?",
+                    (attempt_id,),
+                ).fetchone() is not None:
+                    seal_is_current = False
+                    task_binding = c.execute(
+                        "SELECT t.target, t.capability_id, t.task_key, t.impact, "
+                        "t.permissions_json, p.digest AS plan_digest, p.plan_json "
+                        "FROM workflow_tasks t JOIN workflow_plans p ON p.id=t.plan_id "
+                        "WHERE t.id=?", (row["task_id"],),
+                    ).fetchone()
+                    if isinstance(result, dict) and task_binding is not None:
+                        job_id = result.get("job_id")
+                        provider = c.execute(
+                            "SELECT v.capability_id, v.provider_id, v.provider_version, "
+                            "v.manifest_fingerprint, m.fingerprint, m.manifest_json "
+                            "FROM engine_v2_execution_jobs v LEFT JOIN capability_manifests m "
+                            "ON m.capability_id=v.capability_id AND m.provider_id=v.provider_id "
+                            "AND m.provider_version=v.provider_version WHERE v.job_id=?",
+                            (attempt_id,),
+                        ).fetchone()
+                        completion = c.execute(
+                            "SELECT job_id, digest, version FROM engine_v2_provider_result_seals "
+                            "WHERE attempt_id=?", (attempt_id,),
+                        ).fetchone()
+                        durable_job = c.execute(
+                            "SELECT tool, target, status, exit_code FROM jobs WHERE id=?",
+                            (attempt_id,),
+                        ).fetchone()
+                        expected_tool_id = provider_tool_id_for_capability(
+                            task_binding["capability_id"],
+                        )
+                        result_exit_code = result.get("exit_code")
+                        digest_now = (
+                            _workflow_evidence_digest(
+                                c, attempt_id=attempt_id, job_id=attempt_id,
+                                target=task_binding["target"],
+                                capability_id=task_binding["capability_id"],
+                                plan_digest=task_binding["plan_digest"],
+                            )
+                            if job_id == attempt_id else None
+                        )
+                        try:
+                            manifest = json.loads(provider["manifest_json"]) if (
+                                provider is not None and provider["manifest_json"]
+                            ) else None
+                            if not isinstance(manifest, dict):
+                                manifest = None
+                            plan_document = json.loads(task_binding["plan_json"])
+                            task_permissions = json.loads(task_binding["permissions_json"])
+                            manifest_fingerprint = hashlib.sha256(
+                                json.dumps(
+                                    manifest, sort_keys=True, separators=(",", ":"),
+                                    ensure_ascii=False,
+                                ).encode("utf-8"),
+                            ).hexdigest()
+                            provider_bindings = plan_document.get("metadata", {}).get(
+                                "provider_bindings", {},
+                            )
+                            planned_binding = provider_bindings.get(task_binding["task_key"])
+                            planned_binding_matches = (
+                                not provider_bindings or (
+                                    isinstance(planned_binding, dict)
+                                    and planned_binding.get("provider_id") == provider["provider_id"]
+                                    and planned_binding.get("provider_version")
+                                    == provider["provider_version"]
+                                    and planned_binding.get("manifest_fingerprint")
+                                    == provider["manifest_fingerprint"]
+                                )
+                            )
+                        except (TypeError, ValueError, AttributeError):
+                            manifest = None
+                            task_permissions = None
+                            manifest_fingerprint = None
+                            planned_binding_matches = False
+                        seal_is_current = bool(
+                            provider is not None
+                            and provider["capability_id"] == task_binding["capability_id"]
+                            and provider["fingerprint"] == provider["manifest_fingerprint"]
+                            and manifest is not None
+                            and manifest_fingerprint == provider["manifest_fingerprint"]
+                            and isinstance(task_permissions, list)
+                            and all(isinstance(item, str) for item in task_permissions)
+                            and isinstance(manifest.get("permissions"), list)
+                            and all(isinstance(item, str) for item in manifest["permissions"])
+                            and manifest.get("impact") == task_binding["impact"]
+                            and sorted(manifest["permissions"]) == sorted(task_permissions)
+                            and planned_binding_matches
+                            and result.get("provider_id") == provider["provider_id"]
+                            and result.get("provider_version") == provider["provider_version"]
+                            and result.get("manifest_fingerprint")
+                            == provider["manifest_fingerprint"]
+                            and durable_job is not None
+                            and durable_job["status"] == "finished"
+                            and durable_job["exit_code"] == 0
+                            and durable_job["tool"] == expected_tool_id
+                            and durable_job["target"] == task_binding["target"]
+                            and isinstance(result_exit_code, int)
+                            and not isinstance(result_exit_code, bool)
+                            and result_exit_code == 0
+                            and result.get("tool_id") == expected_tool_id
+                            and result.get("target") == task_binding["target"]
+                            and completion is not None
+                            and completion["job_id"] == attempt_id
+                            and completion["version"] == 1
+                            and digest_now is not None
+                            and hmac.compare_digest(completion["digest"], digest_now)
+                        )
+                    if not seal_is_current:
+                        status = "uncertain"
+                        result = None
+                        error = (
+                            "provider completion snapshot or manifest binding changed; "
+                            "reconcile external effects"
+                        )
                 encoded = json.dumps(result, sort_keys=True) if result is not None else None
                 c.execute(
                     "UPDATE task_attempts SET status=?, finished_at=?, result_json=?, error=? WHERE id=?",
@@ -3691,10 +5391,22 @@ class JobStore:
                         "JOIN workflow_plans p ON p.id=t.plan_id WHERE t.id=?",
                         (row["task_id"],),
                     ).fetchone()
+                    provider_job = (
+                        c.execute(
+                            "SELECT exit_code FROM jobs WHERE id=?", (job_id,),
+                        ).fetchone()
+                        if isinstance(job_id, str) and bool(job_id) else None
+                    )
+                    result_exit_code = result.get("exit_code", 0)
                     if (
-                        isinstance(job_id, str) and bool(job_id)
+                        provider_job is not None and provider_job["exit_code"] == 0
+                        and isinstance(result_exit_code, int)
+                        and not isinstance(result_exit_code, bool)
+                        and result_exit_code == 0
                         and result.get("target") == task["target"]
-                        and result.get("tool_id") == task["capability_id"].removeprefix("tool.")
+                        and result.get("tool_id") == provider_tool_id_for_capability(
+                            task["capability_id"],
+                        )
                     ):
                         digest = _workflow_evidence_digest(
                             c, attempt_id=attempt_id, job_id=job_id,

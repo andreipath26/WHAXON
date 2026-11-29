@@ -32,7 +32,8 @@ import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+
+from whaxon.core.target_identity import normalize_dns_name, normalize_target
 
 
 @dataclass(frozen=True)
@@ -91,45 +92,8 @@ class OutOfScopeError(RuntimeError):
 
 
 def _normalize_target(raw: str) -> tuple[str, str]:
-    """Return (host, kind) where kind is 'host', 'ip', or 'url'.
-
-    - URLs are parsed and their host extracted.
-    - Hostnames are lowercased.
-    - Trailing dots are stripped.
-    - A scheme-less host with a port (host:port) keeps just the host.
-    """
-    if not raw:
-        return "", "host"
-    raw = raw.strip()
-    # Reject control characters and embedded whitespace in targets. URL parsers
-    # otherwise accept ambiguous authorities that external tools may reinterpret.
-    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in raw):
-        return "", "host"
-    if "://" in raw:
-        try:
-            parsed = urlparse(raw)
-            host = parsed.hostname or ""
-            # Reject malformed authorities instead of letting urlparse errors
-            # escape the authorization boundary or treating them as hosts.
-            if not host or any(c.isspace() for c in host):
-                return "", "url"
-            return host.lower().rstrip("."), "url"
-        except ValueError:
-            return "", "url"
-    # Bare host or IP, possibly with :port
-    host = raw.split("/", 1)[0]  # strip any path
-    if ":" in host and not _looks_like_ipv6(host):
-        host = host.rsplit(":", 1)[0]  # strip port
-    host = host.lower().rstrip(".")
-    try:
-        ipaddress.ip_address(host)
-        return host, "ip"
-    except ValueError:
-        return host, "host"
-
-
-def _looks_like_ipv6(s: str) -> bool:
-    return s.count(":") >= 2
+    """Use one canonical parser for all scope and pinned-network decisions."""
+    return normalize_target(raw)
 
 
 def _rule_matches_host(rule: str, host: str) -> bool:
@@ -171,25 +135,21 @@ def _is_ip_rule(rule: str) -> bool:
         return False
 
 
-def _validate_scope_rule(rule: str) -> bool:
-    """Accept only valid IP/CIDR or hostname/wildcard rules."""
+def _canonical_scope_rule(rule: str) -> str:
+    """Canonicalize hostname rules using the same identity parser as targets."""
     if _is_ip_rule(rule):
-        return True
-    # A malformed network or address must not silently become a hostname rule.
-    if "/" in rule or ":" in rule or "[" in rule or "]" in rule:
-        return False
-    host = rule[2:] if rule.startswith("*.") else rule
-    if not host or "*" in host or len(host) > 253:
-        return False
-    labels = host.rstrip(".").split(".")
-    return not any(
-        not label
-        or len(label) > 63
-        or not label[0].isalnum()
-        or not label[-1].isalnum()
-        or any(not (char.isalnum() or char == "-") for char in label)
-        for label in labels
-    )
+        return rule
+    wildcard = rule.startswith("*.")
+    candidate = rule[2:] if wildcard else rule
+    host, kind = normalize_target(candidate)
+    if kind != "host" or not host:
+        return ""
+    return f"*.{host}" if wildcard else host
+
+
+def _validate_scope_rule(rule: str) -> bool:
+    """Accept only valid IP/CIDR or canonicalizable hostname rules."""
+    return bool(_canonical_scope_rule(rule))
 
 
 
@@ -265,6 +225,29 @@ class ScopeManager:
                 f"scope config at {self.path} is unreadable ({e}). "
                 f"Fix or delete it to continue."
             ) from e
+        self._enabled, self._engagement, self._in, self._out, self._notes = (
+            self._validate_policy(raw)
+        )
+
+        # A /0 rule is valid CIDR syntax but effectively authorizes the whole
+        # address family. Keep explicit operator intent possible, while making
+        # this high-blast-radius configuration visible at load time.
+        broad_rules = []
+        for rule in self._in:
+            try:
+                if ipaddress.ip_network(rule, strict=False).prefixlen == 0:
+                    broad_rules.append(rule)
+            except ValueError:
+                continue
+        if self._enabled and broad_rules:
+            logging.getLogger(__name__).warning(
+                "scope config %s includes global network rule(s) %s; "
+                "this effectively permits every address in that family",
+                self.path,
+                ", ".join(broad_rules),
+            )
+
+    def _validate_policy(self, raw: object) -> tuple[bool, str, list[str], list[str], str]:
         if not isinstance(raw, dict):
             raise RuntimeError(
                 f"scope config at {self.path} must contain a JSON object"
@@ -294,7 +277,13 @@ class ScopeManager:
                     f"scope config at {self.path} has malformed '{key}' rule; "
                     "expected a valid hostname, wildcard, IP address, or CIDR"
                 )
-            return normalized
+            canonical = [_canonical_scope_rule(item) for item in normalized]
+            if any(not item for item in canonical):
+                raise RuntimeError(
+                    f"scope config at {self.path} has malformed '{key}' rule; "
+                    "expected a valid hostname, wildcard, IP address, or CIDR"
+                )
+            return canonical
 
         engagement = raw.get("engagement", "")
         notes = raw.get("notes", "")
@@ -304,38 +293,22 @@ class ScopeManager:
                 "expected strings"
             )
 
-        self._enabled = enabled
-        self._engagement = engagement
-        self._in = _rules("in_scope")
-        self._out = _rules("out_of_scope")
-        self._notes = notes
+        return enabled, engagement, _rules("in_scope"), _rules("out_of_scope"), notes
 
-        # A /0 rule is valid CIDR syntax but effectively authorizes the whole
-        # address family. Keep explicit operator intent possible, while making
-        # this high-blast-radius configuration visible at load time.
-        broad_rules = []
-        for rule in self._in:
-            try:
-                if ipaddress.ip_network(rule, strict=False).prefixlen == 0:
-                    broad_rules.append(rule)
-            except ValueError:
-                continue
-        if self._enabled and broad_rules:
-            logging.getLogger(__name__).warning(
-                "scope config %s includes global network rule(s) %s; "
-                "this effectively permits every address in that family",
-                self.path,
-                ", ".join(broad_rules),
-            )
 
     def save(self, data: dict) -> None:
+        # Validate the entire serialized candidate before audit or disk mutation.
+        content = json.dumps(data, indent=2, allow_nan=False)
+        self._validate_policy(json.loads(content))
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write(self.path, json.dumps(data, indent=2))
-        try:
-            from whaxon.core import override_log as _ovr
-            _ovr.log_override(self.path.parent, "scope_edit", "scope.json")
-        except Exception:
-            pass
+        # Record the scope-edit attempt before replacing the policy. A missing
+        # audit record must never leave a new authorization policy active.
+        from whaxon.core import override_log as _ovr
+        if _ovr.log_override(self.path.parent, "scope_edit", "scope.json") is not True:
+            raise RuntimeError(
+                "scope policy was not changed because its audit record could not be written"
+            )
+        _atomic_write(self.path, content)
         self.load()
 
     # ---- properties ----
@@ -468,6 +441,8 @@ class ScopeManager:
         if not is_ip_literal and any(
             _is_ip_rule(rule) for rule in (*self._in, *self._out)
         ):
+            if any(_rule_matches_host(rule, host) for rule in self._in) and checked.allowed:
+                return checked
             return ScopeMatch(
                 False,
                 "hostname execution cannot be safely DNS-pinned under IP/CIDR scope; use an authorized IP literal",
@@ -475,6 +450,33 @@ class ScopeManager:
                 overridable=False,
             )
         return checked
+
+    def check_for_unpinned_execution(self, raw_target: str) -> ScopeMatch:
+        """Authorize a provider that will resolve the target on its own.
+
+        Explicit hostname rules are useful as query-name permissions and for
+        providers that pin their sockets, but they cannot constrain the
+        address selected later by an external tool's resolver. Under an active
+        scope, an unpinned provider therefore accepts only an IP literal.
+        Hostname work must use a provider with ``pinned_network`` or
+        ``dns_query`` scope semantics. An explicitly disabled scope retains
+        its existing operator-selected behavior.
+        """
+        if not self._enabled:
+            return self.check_for_execution(raw_target)
+        host, _kind = _normalize_target(raw_target)
+        if not host:
+            return ScopeMatch(False, "invalid unpinned network target")
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return ScopeMatch(
+                False,
+                "un-pinned network execution requires an IP literal; use a pinned provider for hostnames",
+                host,
+                overridable=False,
+            )
+        return self.check_for_execution(raw_target)
 
     def check_for_pinned_execution(self, raw_target: str) -> ScopeMatch:
         """Perform a non-resolving preflight for a provider that pins its connect.
@@ -491,12 +493,19 @@ class ScopeManager:
         ):
             return ScopeMatch(False, "invalid pinned execution target")
         host, kind = _normalize_target(raw_target)
-        if not host or kind not in {"host", "ip"}:
-            return ScopeMatch(False, "pinned execution requires a bare hostname or IP")
-        if kind == "host" and raw_target.strip().lower().rstrip(".") != host:
-            return ScopeMatch(False, "pinned execution requires a bare hostname")
+        if not host or kind not in {"host", "ip", "url"}:
+            return ScopeMatch(False, "invalid pinned execution target")
+        # Direct-target scanners commonly accept full HTTP(S) URLs, including
+        # non-default ports and paths. The canonical parser validates the URL
+        # without resolving it; the supervised runner later resolves once and
+        # pins the resulting socket addresses before connecting.
+        if kind == "host" and (
+            "://" in raw_target or ":" in raw_target
+            or any(char in raw_target for char in "/?#@[]%")
+        ):
+            return ScopeMatch(False, "pinned execution requires a bare hostname or HTTP(S) URL")
         if kind == "ip" and raw_target.strip() != host:
-            return ScopeMatch(False, "pinned execution requires a bare IP literal")
+            return ScopeMatch(False, "pinned execution requires a bare IP literal or HTTP(S) URL")
         if not self._enabled:
             return ScopeMatch(True, "scope disabled")
         for rule in self._out:
@@ -505,7 +514,15 @@ class ScopeManager:
             ):
                 return ScopeMatch(False, "matches out-of-scope rule", rule)
         if kind == "ip":
-            return self.check(raw_target)
+            return self.check(host)
+        if kind == "url":
+            # URL paths and queries do not change network scope identity.
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                pass
+            else:
+                return self.check(host)
         for rule in self._in:
             if _rule_matches_host(rule, host):
                 return ScopeMatch(True, "matches explicit in-scope hostname rule", rule)
@@ -653,10 +670,10 @@ class ScopeManager:
                         return ScopeResolution(ScopeMatch(
                             False, "resolved address matches out-of-scope rule", rule,
                         ))
+            ip_rules = [rule for rule in self._in if _is_ip_rule(rule)]
             host_rule = next(
                 (rule for rule in self._in if _rule_matches_host(rule, host)), "",
             )
-            ip_rules = [rule for rule in self._in if _is_ip_rule(rule)]
             # An explicit hostname rule must not widen configured address bounds.
             if ip_rules and not all(
                 any(_rule_matches_ip(rule, address_text) for rule in ip_rules)
@@ -667,6 +684,36 @@ class ScopeManager:
                     "not every resolved address matches an in-scope rule",
                     host,
                 ))
+            # Hostname permission alone must not turn DNS into a route to
+            # loopback, link-local, private, multicast, or unspecified addresses.
+            # Internal targets remain available when the operator explicitly
+            # scopes the numeric address or containing CIDR. Documentation
+            # ranges are exempted because fixtures and examples intentionally
+            # use them as non-routable stand-ins for public addresses.
+            documentation_ranges = (
+                ipaddress.ip_network("192.0.2.0/24"),
+                ipaddress.ip_network("198.51.100.0/24"),
+                ipaddress.ip_network("203.0.113.0/24"),
+                ipaddress.ip_network("2001:db8::/32"),
+            )
+            for address_text in canonical_ips:
+                address = ipaddress.ip_address(address_text)
+                is_documentation = any(address in network for network in documentation_ranges)
+                restricted = (
+                    not is_documentation and (
+                        address.is_private or address.is_loopback
+                        or address.is_link_local or address.is_multicast
+                        or address.is_unspecified
+                    )
+                )
+                if restricted and not any(
+                    _rule_matches_ip(rule, address_text) for rule in ip_rules
+                ):
+                    return ScopeResolution(ScopeMatch(
+                        False,
+                        "resolved address is non-public and lacks an explicit IP/CIDR scope rule",
+                        host,
+                    ))
             if not host_rule:
                 host_rule = next(
                     (rule for rule in ip_rules
@@ -691,10 +738,10 @@ class ScopeManager:
         if not self._enabled:
             return ScopeMatch(allowed=True, reason="scope disabled")
         try:
-            host, kind = _normalize_target(raw_target)
+            host = normalize_dns_name(raw_target)
         except (TypeError, ValueError):
             return ScopeMatch(allowed=False, reason="invalid DNS target")
-        if kind != "host" or not host:
+        if not host:
             return ScopeMatch(allowed=False, reason="DNS query requires a hostname")
         for rule in self._out:
             if _rule_matches_host(rule, host):

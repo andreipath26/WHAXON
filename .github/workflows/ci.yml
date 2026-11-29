@@ -5,6 +5,8 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,7 +18,32 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  plan:
+    name: CI execution plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      full: ${{ steps.select.outputs.full }}
+      draft: ${{ steps.select.outputs.draft }}
+      versions: ${{ steps.select.outputs.versions }}
+      deployment: ${{ steps.select.outputs.deployment }}
+      packaging: ${{ steps.select.outputs.packaging }}
+      providers: ${{ steps.select.outputs.providers }}
+      security: ${{ steps.select.outputs.security }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: select
+        name: Select conservative CI tier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/select_tier.py
+
   engine-v2-e5-systemd-deployment:
+    needs: plan
+    if: needs.plan.outputs.deployment == 'true'
     name: Engine V2 E5 real systemd host smoke (Ubuntu)
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -28,7 +55,9 @@ jobs:
           set -euo pipefail
           python -m pip install build
           python -m build --wheel
-          sudo useradd --system --home /opt/whaxon --shell /usr/sbin/nologin whaxon
+          sudo useradd --system --user-group --home /opt/whaxon --shell /usr/sbin/nologin whaxon
+          sudo install -D -m 0644 whaxon-provider-egress.conf /usr/lib/sysusers.d/whaxon-provider-egress.conf
+          sudo systemd-sysusers
           sudo mkdir -p /opt/whaxon /var/lib/whaxon/data
           sudo chown -R whaxon:whaxon /opt/whaxon /var/lib/whaxon
           sudo python3 -m venv /opt/whaxon/.venv
@@ -68,18 +97,18 @@ jobs:
               time.sleep(2)
           else:
               raise SystemExit("systemd web Core readiness did not become true")
-          assert state["worker_liveness_verified"] is False if "worker_liveness_verified" in state else True
+          assert state.get("checks", {}).get("v2_worker") == "ready", state
           PY
           sudo systemctl is-active --quiet whaxon.service
           sudo systemctl is-active --quiet whaxon-workflow-worker.service
           sudo -u whaxon env WHAXON_DATA=/var/lib/whaxon/data \
-            /opt/whaxon/.venv/bin/whaxon workflow mission create \
+            /opt/whaxon/.venv/bin/whaxon workflow --data-dir /var/lib/whaxon/data mission create \
               --id systemd-e5-durable --objective "inert systemd persistence" > e5-systemd-created.json
           sudo systemctl restart whaxon-workflow-worker.service whaxon.service
           sudo systemctl is-active --quiet whaxon.service
           sudo systemctl is-active --quiet whaxon-workflow-worker.service
           sudo -u whaxon env WHAXON_DATA=/var/lib/whaxon/data \
-            /opt/whaxon/.venv/bin/whaxon workflow mission list > e5-systemd-restored.json
+            /opt/whaxon/.venv/bin/whaxon workflow --data-dir /var/lib/whaxon/data mission list > e5-systemd-restored.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -128,6 +157,8 @@ jobs:
           sudo rm -f /etc/whaxon.env
 
   engine-v2-e5-docker-deployment:
+    needs: plan
+    if: needs.plan.outputs.deployment == 'true'
     name: Engine V2 E5 paired Docker web-worker smoke
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -141,6 +172,40 @@ jobs:
       - name: Build and start both supervised E5 services
         timeout-minutes: 22
         run: docker compose -f docker-compose.e5.yml up -d --build
+      - name: Verify Docker runtime enforces service resource limits
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import subprocess
+
+          expected = {
+              "web": {"memory": 2 * 1024**3, "nano_cpus": 2_000_000_000, "pids": 256},
+              "workflow-worker": {
+                  "memory": 2 * 1024**3, "nano_cpus": 2_000_000_000, "pids": 128,
+              },
+          }
+          for service, limits in expected.items():
+              container_id = subprocess.check_output(
+                  ["docker", "compose", "-f", "docker-compose.e5.yml", "ps", "-q", service],
+                  text=True,
+              ).strip()
+              if not container_id:
+                  raise SystemExit(f"{service} container was not created")
+              inspect = json.loads(subprocess.check_output(
+                  ["docker", "inspect", container_id], text=True,
+              ))[0]["HostConfig"]
+              observed = {
+                  "memory": inspect["Memory"],
+                  "nano_cpus": inspect["NanoCpus"],
+                  "pids": inspect["PidsLimit"],
+              }
+              if observed != limits:
+                  raise SystemExit(
+                      f"{service} resource limits differ: expected {limits}, got {observed}"
+                  )
+          print("Docker runtime applied finite CPU, memory, and process limits to both services.")
+          PY
       - name: Verify web readiness, worker CLI and shared persistent state
         timeout-minutes: 5
         run: |
@@ -172,7 +237,7 @@ jobs:
           print("Web Core-ready (not a worker-liveness guarantee)")
           PY
           docker compose -f docker-compose.e5.yml exec -T workflow-worker \
-            whaxon workflow plan queue-summary > e5-queue-before.json
+            whaxon workflow --data-dir /data plan queue-summary > e5-queue-before.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -184,9 +249,9 @@ jobs:
           # must be visible from the independent web container after restart,
           # proving both services use the same durable state volume.
           docker compose -f docker-compose.e5.yml exec -T workflow-worker \
-            whaxon workflow mission create --id e5-ci-shared-state --objective "inert persistence check" > e5-mission-created.json
+            whaxon workflow --data-dir /data mission create --id e5-ci-shared-state --objective "inert persistence check" > e5-mission-created.json
           docker compose -f docker-compose.e5.yml exec -T web \
-            whaxon workflow mission list > e5-missions-before.json
+            whaxon workflow --data-dir /data mission list > e5-missions-before.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -266,7 +331,7 @@ jobs:
           PY
           docker compose -f docker-compose.e5.yml restart workflow-worker
           docker compose -f docker-compose.e5.yml exec -T web \
-            whaxon workflow mission list > e5-missions-after.json
+            whaxon workflow --data-dir /data mission list > e5-missions-after.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -274,7 +339,7 @@ jobs:
           assert any(row["id"] == "e5-ci-shared-state" for row in missions)
           PY
           docker compose -f docker-compose.e5.yml exec -T workflow-worker \
-            whaxon workflow plan queue-summary > e5-queue-after.json
+            whaxon workflow --data-dir /data plan queue-summary > e5-queue-after.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -330,6 +395,7 @@ jobs:
         run: docker compose -f docker-compose.e5.yml down || true
 
   test:
+    needs: plan
     # Keep package-install tests on the stable runner; newest Ubuntu release is exercised in dedicated smoke jobs.
     runs-on: ubuntu-24.04
     # The full xdist suite reached the previous 60-minute cap on Python 3.11/3.12.
@@ -337,7 +403,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ${{ fromJSON(needs.plan.outputs.versions) }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -375,13 +441,157 @@ jobs:
         run: python -m pytest tests/test_ai_boundary.py -v
 
       - name: Ruff
+        if: matrix.python-version == '3.12'
         run: ruff check src tests
 
       - name: Mypy
+        if: matrix.python-version == '3.12'
         run: mypy src
 
-      - name: Pytest
+      - name: Install coverage plugin (Python 3.11 lane)
+        if: matrix.python-version == '3.11'
+        run: python -m pip install pytest-cov
+
+      - name: Focused G02 and full pytest with coverage (Python 3.11 lane)
+        if: matrix.python-version == '3.11'
+        id: g02-pytest
+        env:
+          SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TESTED_SHA: ${{ github.sha }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set +e
+          python -m pytest tests/test_engine_v2_g02_*.py tests/test_engine_v2_provider_proxy_isolation.py -q -ra --junitxml=g02-focused-junit.xml
+          focused_status=$?
+          python -m pytest tests/ -q -ra --junitxml=g02-full-junit.xml --cov=whaxon.core --cov-report=term-missing --cov-report=json:g02-coverage.json
+          full_status=$?
+          echo "focused_exit=$focused_status" >> "$GITHUB_OUTPUT"
+          echo "full_exit=$full_status" >> "$GITHUB_OUTPUT"
+          if [ "$focused_status" -ne 0 ] || [ "$full_status" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Pytest (Python 3.12 and 3.13 lanes)
+        if: matrix.python-version != '3.11'
         run: python -m pytest tests/ -q -ra
+
+      - name: Write machine-readable G02 verification summary
+        if: always() && matrix.python-version == '3.11'
+        env:
+          SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TESTED_SHA: ${{ github.sha }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
+          FOCUSED_EXIT: ${{ steps.g02-pytest.outputs.focused_exit }}
+          FULL_EXIT: ${{ steps.g02-pytest.outputs.full_exit }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          def summarize(path):
+              report = Path(path)
+              result = {
+                  "junit_file": path,
+                  "junit_available": report.is_file(),
+                  "collected": 0,
+                  "passed": 0,
+                  "failed": 0,
+                  "errors": 0,
+                  "skipped": 0,
+              }
+              if report.is_file():
+                  root = ET.parse(report).getroot()
+                  cases = root.findall(".//testcase")
+                  result["collected"] = len(cases)
+                  result["failed"] = sum(
+                      child.tag == "failure"
+                      for case in cases for child in list(case)
+                  )
+                  result["errors"] = sum(
+                      child.tag == "error"
+                      for case in cases for child in list(case)
+                  )
+                  result["skipped"] = sum(
+                      child.tag == "skipped"
+                      for case in cases for child in list(case)
+                  )
+                  result["passed"] = (
+                      result["collected"] - result["failed"]
+                      - result["errors"] - result["skipped"]
+                  )
+              result["pass_rate_percent"] = (
+                  round(100 * result["passed"] / result["collected"], 2)
+                  if result["collected"] else None
+              )
+              return result
+
+          focused = summarize("g02-focused-junit.xml")
+          full = summarize("g02-full-junit.xml")
+          summary = {
+              "source_head_sha": os.environ["SOURCE_HEAD_SHA"],
+              "tested_sha": os.environ["TESTED_SHA"],
+              "workflow_run_id": os.environ["WORKFLOW_RUN_ID"],
+              "workflow_run_attempt": int(os.environ["WORKFLOW_RUN_ATTEMPT"]),
+              "focused_exit": os.environ.get("FOCUSED_EXIT"),
+              "full_exit": os.environ.get("FULL_EXIT"),
+              "focused_g02": focused,
+              "full_pytest": full,
+              "g02_gate_passed": (
+                  os.environ.get("FOCUSED_EXIT") == "0"
+                  and focused["junit_available"]
+                  and focused["collected"] > 0
+                  and focused["failed"] == 0
+                  and focused["errors"] == 0
+                  and focused["skipped"] == 0
+              ),
+              "full_suite_passed": (
+                  os.environ.get("FULL_EXIT") == "0"
+                  and full["junit_available"]
+                  and full["collected"] > 0
+                  and full["failed"] == 0
+                  and full["errors"] == 0
+              ),
+          }
+          Path("g02-test-summary.json").write_text(
+              json.dumps(summary, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          print(json.dumps(summary, indent=2, sort_keys=True))
+          PY
+
+      - name: Enforce G02 focused test result
+        if: always() && matrix.python-version == '3.11'
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path("g02-test-summary.json")
+          if not path.is_file():
+              raise SystemExit("machine-readable G02 test summary is missing")
+          result = json.loads(path.read_text(encoding="utf-8"))
+          if not result["g02_gate_passed"]:
+              raise SystemExit("G02 focused suite requires zero failures, errors, and skips")
+          if not result["full_suite_passed"]:
+              raise SystemExit("full pytest suite has failures, errors, or did not complete")
+          PY
+
+      - name: Upload G02 pytest and coverage evidence
+        if: always() && matrix.python-version == '3.11'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: g02-verification-${{ github.sha }}-run-${{ github.run_id }}
+          path: |
+            g02-focused-junit.xml
+            g02-full-junit.xml
+            g02-coverage.json
+            g02-test-summary.json
+          if-no-files-found: warn
+          retention-days: 90
 
       - name: Build distributions and validate metadata
         run: |
@@ -497,6 +707,8 @@ jobs:
 
 
   g07-upgrade-smoke:
+    needs: plan
+    if: needs.plan.outputs.packaging == 'true'
     name: G07 upgrade ${{ matrix['baseline-version'] }} to candidate (Python ${{ matrix.python-version }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -605,6 +817,8 @@ jobs:
           print("Post-upgrade Engine V2 mission storage initialized.")
           PY
   setup-platform-smoke:
+    needs: plan
+    if: needs.plan.outputs.packaging == 'true'
     name: setup smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -631,15 +845,16 @@ jobs:
         run: |
           set -eu
           whaxon setup --profile core --json > setup-plan.json
+          cat setup-plan.json
           python - <<'PY'
           import json
           from pathlib import Path
           plan = json.loads(Path("setup-plan.json").read_text(encoding="utf-8"))
-          assert plan["profile"] == "core"
-          assert plan["execution"]["commands_executed"] is False
-          assert plan["execution"]["network_accessed"] is False
-          assert plan["execution"]["privilege_escalation_attempted"] is False
-          assert plan["dependency_plan"]["plan_id"].startswith("plan-")
+          assert plan["profile"] == "core", plan
+          assert plan["execution"]["commands_executed"] is False, plan
+          assert plan["execution"]["network_accessed"] is False, plan
+          assert plan["execution"]["privilege_escalation_attempted"] is False, plan
+          assert plan["dependency_plan"]["plan_id"].startswith("plan-"), plan
           PY
           whaxon setup --create-venv --venv-path .ci-setup-venv
           python - <<'PY'
@@ -650,7 +865,163 @@ jobs:
           PY
 
 
+  install-readiness-smoke:
+    needs: plan
+    if: needs.plan.outputs.packaging == 'true'
+    name: G07 clean partial and offline wheel install
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build the candidate wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel
+      - name: Prepare a wheelhouse for core runtime dependencies
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/whaxon-wheelhouse"
+          python -m pip download --only-binary=:all: --dest "$RUNNER_TEMP/whaxon-wheelhouse" \
+            "platformdirs>=4.0" "dnspython>=2.6" "defusedxml>=0.7.1"
+          find "$RUNNER_TEMP/whaxon-wheelhouse" -maxdepth 1 -type f -name '*.whl' -print
+      - name: Install core wheel offline in a clean non-admin environment
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          WHEEL="$(find dist -maxdepth 1 -type f -name '*.whl' -print -quit)"
+          test -n "$WHEEL"
+          python -m venv "$RUNNER_TEMP/whaxon-core-only"
+          PYTHON="$RUNNER_TEMP/whaxon-core-only/bin/python"
+          "$PYTHON" -m pip install --no-index --find-links "$RUNNER_TEMP/whaxon-wheelhouse" "$GITHUB_WORKSPACE/$WHEEL"
+          "$RUNNER_TEMP/whaxon-core-only/bin/whaxon" --help
+          DOCTOR_REPORT="$RUNNER_TEMP/whaxon-partial-doctor.json"
+          "$RUNNER_TEMP/whaxon-core-only/bin/whaxon" doctor --check flask --json --data "$RUNNER_TEMP/whaxon-partial-data" > "$DOCTOR_REPORT"
+          DOCTOR_REPORT="$DOCTOR_REPORT" "$PYTHON" - <<'PY'
+          import importlib.metadata
+          import json
+          import os
+          from importlib.resources import files
+          from pathlib import Path
+          report = json.loads(Path(os.environ["DOCTOR_REPORT"]).read_text())
+          assert report["dependencies"][0]["id"] == "flask", report
+          assert report["dependencies"][0]["status"] == "MISSING", report
+          assert report["overall_status"] == "DEGRADED", report
+          try:
+              importlib.metadata.distribution("flask")
+          except importlib.metadata.PackageNotFoundError:
+              pass
+          else:
+              raise AssertionError("core-only install unexpectedly includes the web extra")
+          assert files("whaxon").joinpath("data", "tools.json").is_file()
+          print("Core-only wheel install passed without index access; missing web extra is reported.")
+          PY
+
+  optional-extra-install-smoke:
+    needs: plan
+    if: needs.plan.outputs.packaging == 'true'
+    name: G07 optional extra install (${{ matrix.extra }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        extra: [tui, gui, web, metasploit, dev]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build wheel and install one optional extra in a fresh non-admin venv
+        env:
+          WHAXON_EXTRA: ${{ matrix.extra }}
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          python -m pip install --upgrade build
+          python -m build --wheel
+          WHEEL="$(find dist -maxdepth 1 -type f -name '*.whl' -print -quit)"
+          test -n "$WHEEL"
+          VENV="$RUNNER_TEMP/whaxon-extra-$WHAXON_EXTRA"
+          python -m venv "$VENV"
+          "$VENV/bin/python" -m pip install "$GITHUB_WORKSPACE/$WHEEL[$WHAXON_EXTRA]"
+          "$VENV/bin/whaxon" --help > "$RUNNER_TEMP/whaxon-extra-help.txt"
+          "$VENV/bin/whaxon" doctor --json --data "$RUNNER_TEMP/whaxon-extra-data" > "$RUNNER_TEMP/whaxon-extra-doctor.json"
+          WHAXON_EXTRA="$WHAXON_EXTRA" DOCTOR_REPORT="$RUNNER_TEMP/whaxon-extra-doctor.json" \
+            "$VENV/bin/python" - <<'PY'
+          import importlib.metadata
+          import json
+          import os
+          import re
+          import sys
+          import tomllib
+          from importlib.resources import files
+          from pathlib import Path
+
+          extra = os.environ["WHAXON_EXTRA"]
+          project = tomllib.loads(
+              Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]
+          requirements = project["optional-dependencies"][extra]
+          names = []
+          for requirement in requirements:
+              name = re.split(r"[<>=!~; ]", requirement.strip(), maxsplit=1)[0]
+              name = name.split("[", 1)[0]
+              names.append(name)
+          versions = {
+              name: importlib.metadata.version(name)
+              for name in names
+          }
+          doctor = json.loads(
+              Path(os.environ["DOCTOR_REPORT"]).read_text(encoding="utf-8")
+          )
+          assert doctor["schema_version"] == 1
+          assert doctor["safety"]["read_only"] is True
+          assert doctor["safety"]["network_accessed"] is False
+          assert (files("whaxon").joinpath("data", "dependencies.json").is_file())
+          assert (files("whaxon").joinpath("data", "tools.json").is_file())
+          payloads = files("whaxon").joinpath("data", "payloads")
+          assert payloads.is_dir() and any(item.is_file() for item in payloads.rglob("*"))
+          assert sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+          if hasattr(os, "geteuid"):
+              assert os.geteuid() != 0
+          evidence = {
+              "extra": extra,
+              "python": sys.version,
+              "venv": sys.prefix,
+              "euid": os.geteuid() if hasattr(os, "geteuid") else None,
+              "distribution_versions": versions,
+              "resource_checks": {
+                  "dependency_manifest": True,
+                  "tool_catalog": True,
+                  "validation_payloads": True,
+              },
+              "doctor_overall_status": doctor["overall_status"],
+              "limitations": [
+                  "Ubuntu 24.04 and Python 3.12 only",
+                  "package versions were resolved at CI run time",
+                  "no optional-extra offline install or native GUI display test",
+              ],
+          }
+          Path("g07-optional-extra-evidence.json").write_text(
+              json.dumps(evidence, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          print(json.dumps(evidence, indent=2))
+          PY
+      - name: Retain optional-extra installation evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: g07-optional-extra-${{ matrix.extra }}
+          path: g07-optional-extra-evidence.json
+          if-no-files-found: error
+          retention-days: 30
+
   headless-server-smoke:
+    needs: plan
+    if: needs.plan.outputs.deployment == 'true'
     name: headless Linux server (no display)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -750,6 +1121,8 @@ jobs:
           PY
 
   setup-external-tool-smoke:
+    needs: plan
+    if: needs.plan.outputs.providers == 'true'
     name: curated apt tool installation smoke
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -800,6 +1173,43 @@ jobs:
           assert completed == {"nmap", "gobuster", "sqlmap", "ffuf"}, installation
           assert installation["network_accessed"] is True
           PY
+      - name: Record installed scanner binary identity
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import shutil
+          import subprocess
+          from pathlib import Path
+
+          checks = {
+              "nmap": (["nmap", "--version"],),
+              "gobuster": (["gobuster", "--version"],),
+              "sqlmap": (["sqlmap", "--version"],),
+              "ffuf": (["ffuf", "-V"],),
+          }
+          evidence = {}
+          for tool, (version_argv,) in checks.items():
+              binary = shutil.which(tool)
+              if not binary:
+                  raise SystemExit(f"required scanner is absent: {tool}")
+              result = subprocess.run(
+                  version_argv, capture_output=True, text=True, timeout=20, check=False,
+              )
+              if result.returncode != 0:
+                  raise SystemExit(f"version query failed for {tool}: {result.stderr}")
+              digest = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
+              evidence[tool] = {
+                  "path": binary,
+                  "version_argv": version_argv,
+                  "version_output": (result.stdout + result.stderr).strip(),
+                  "binary_sha256": digest,
+              }
+          Path("provider-binary-provenance.json").write_text(
+              json.dumps(evidence, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          PY
       - name: Verify curated executables and run a loopback-only scanner smoke test
         run: |
           set -euo pipefail
@@ -816,10 +1226,44 @@ jobs:
           expected = {"nmap", "gobuster", "sqlmap", "ffuf"}
           assert all(states.get(tool) == "READY" for tool in expected), states
           PY
-          nmap -sn -n 127.0.0.1
-          python tests/smoke_external_tools.py
+          PYTHON_BIN="$(command -v python)"
+          # Run every scanner in a fresh network namespace containing only lo.
+          # The fixture and all provider child processes share this namespace.
+          sudo install -d -m 0700 -o root -g root /run/whaxon-ci-runtime
+          sudo env "PATH=$PATH" WHAXON_CORE_RUNTIME_DIR=/run/whaxon-ci-runtime \
+            WHAXON_EGRESS_ISOLATED=1 unshare --net -- /bin/bash -ceu '
+            ip link set lo up
+            exec "$1" tests/smoke_external_tools.py
+          ' _ "$PYTHON_BIN"
+
+      - name: Require complete provider evidence inputs
+        if: always()
+        run: |
+          test -s provider-binary-provenance.json
+          test -s provider-smoke-evidence.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          provenance = json.loads(Path("provider-binary-provenance.json").read_text(encoding="utf-8"))
+          smoke = json.loads(Path("provider-smoke-evidence.json").read_text(encoding="utf-8"))
+          assert provenance and smoke["schema_version"] == "whaxon.provider-loopback-smoke.v1"
+          assert isinstance(smoke["external_egress_isolated_by_workflow"], bool)
+          PY
+
+      - name: Retain loopback provider evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: whaxon-p2-provider-loopback-${{ github.sha }}
+          path: |
+            provider-binary-provenance.json
+            provider-smoke-evidence.json
+          if-no-files-found: error
+          retention-days: 30
 
   setup-homebrew-tool-smoke:
+    needs: plan
+    if: needs.plan.outputs.providers == 'true'
     name: curated Homebrew tool installation smoke
     runs-on: macos-latest
     timeout-minutes: 45
@@ -890,6 +1334,8 @@ jobs:
           python tests/smoke_external_tools.py
 
   engine-v2-e1-security-regressions:
+    needs: plan
+    if: needs.plan.outputs.security == 'true'
     name: Engine V2 E1 security and recovery regressions
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -946,6 +1392,8 @@ jobs:
           PY
 
   searchsploit-integration:
+    needs: plan
+    if: needs.plan.outputs.providers == 'true'
     name: SearchSploit real Exploit-DB integration
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -1004,6 +1452,8 @@ jobs:
           PY
 
   engine-v2-g01-controlled-lab:
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
     name: Engine V2 G01 fixed controlled-lab chain
     runs-on: ubuntu-26.04
     timeout-minutes: 45
@@ -1083,3 +1533,108 @@ jobs:
         run: |
           docker compose -f docker-compose.g01-lab.yml down -v --remove-orphans || true
           sudo rm -rf artifacts/g01
+
+  engine-v2-worker-egress-service-context:
+    needs: plan
+    if: needs.plan.outputs.deployment == 'true'
+    name: Engine V2 worker and pinned scanner systemd boundary (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build and install packaged WHAXON runtime for worker probe
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade build
+          python -m build --wheel
+          sudo python3 -m venv /opt/whaxon-egress-probe
+          sudo /opt/whaxon-egress-probe/bin/pip install dist/*.whl
+      - name: Provision user manager and local Unix DNS resolver
+        run: |
+          set -euo pipefail
+          uid=0
+          trap 'rc=$?; echo "egress probe provisioning failed at: ${BASH_COMMAND}"; sudo systemctl --no-pager status systemd-resolved "user-runtime-dir@${uid}.service" "user@${uid}.service" || true; sudo journalctl -u systemd-resolved -u "user-runtime-dir@${uid}.service" -u "user@${uid}.service" --no-pager -n 80 || true; exit "$rc"' ERR
+          sudo apt-get update
+          sudo apt-get install -y libnss-resolve dbus-user-session python3-venv
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo useradd --system --create-home --home-dir /var/lib/whaxon-user --shell /usr/sbin/nologin whaxon
+          uid="$(id -u whaxon)"
+          sudo systemctl start systemd-resolved
+          # Use the AF_UNIX systemd-resolved NSS module so the constrained
+          # worker can resolve names without opening IP sockets.
+          sudo sed -i -E 's/^hosts:.*/hosts: files resolve dns/' /etc/nsswitch.conf
+          test -S /run/systemd/resolve/io.systemd.Resolve
+          getent ahosts example.com
+          sudo install -D -m 0644 scripts/ci/worker_scope_egress_probe.py /usr/local/libexec/whaxon-worker-egress-probe.py
+          sudo install -d -o whaxon -g whaxon -m 0750 /run/whaxon-core /run/whaxon-scanner /run/whaxon-egress
+          # Keep pam_systemd's canonical XDG_RUNTIME_DIR for the user manager.
+          # Only this dedicated account receives the custom bus socket configuration.
+          home="$(getent passwd whaxon | cut -d: -f6)"
+          sudo install -d -o whaxon -g whaxon -m 0700 "$home/.config" "$home/.config/systemd" "$home/.config/systemd/user"
+          for unit in dbus.socket dbus-broker.socket; do
+            sudo install -D -o whaxon -g whaxon -m 0644 /dev/stdin \
+              "$home/.config/systemd/user/${unit}.d/whaxon-ci-runtime.conf" <<EOF
+          [Socket]
+          ListenStream=
+          ListenStream=/run/whaxon-core/bus
+          SocketMode=0660
+          # The distribution hook targets the canonical bus, which is deliberately absent.
+          ExecStartPost=
+          EOF
+            sudo chown whaxon:whaxon "$home/.config/systemd/user/${unit}.d"
+          done
+          sudo install -D -m 0644 /dev/stdin \
+            "/etc/systemd/system/user@${uid}.service.d/whaxon-ci-runtime.conf" <<EOF
+          [Service]
+          Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus
+          EOF
+          sudo systemctl daemon-reload
+          sudo loginctl enable-linger whaxon
+          sudo systemctl start "user@$uid.service"
+          sudo -u whaxon env XDG_RUNTIME_DIR="/run/user/$uid" \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus \
+            systemctl --user start dbus.socket || true
+          sudo find /run/whaxon-core "/run/user/$uid" -maxdepth 2 -type s -ls 2>&1 || true
+          for attempt in $(seq 1 40); do
+            if sudo test -S /run/whaxon-core/bus; then
+              break
+            fi
+            sleep 0.25
+          done
+          sudo test -S /run/whaxon-core/bus
+          # Verify the dedicated endpoint is usable, not merely present.
+          sudo systemctl --machine=whaxon@.host --user set-environment DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus || true
+          sudo systemctl --machine=whaxon@.host --user is-active dbus.socket || true
+          sudo test ! -S "/run/user/$uid/bus"
+      - name: Prove worker service resolution and per-task egress isolation
+        run: sudo /opt/whaxon-egress-probe/bin/python /usr/local/libexec/whaxon-worker-egress-probe.py
+
+  full-merge-gate:
+    name: Full merge verification
+    if: always()
+    needs: [plan, engine-v2-e5-systemd-deployment, engine-v2-e5-docker-deployment, test, g07-upgrade-smoke, setup-platform-smoke, install-readiness-smoke, optional-extra-install-smoke, headless-server-smoke, setup-external-tool-smoke, setup-homebrew-tool-smoke, engine-v2-e1-security-regressions, searchsploit-integration, engine-v2-g01-controlled-lab, engine-v2-worker-egress-service-context]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every qualification job to succeed
+        env:
+          FULL: ${{ needs.plan.outputs.full }}
+          DRAFT: ${{ needs.plan.outputs.draft }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          results = json.loads(os.environ["NEEDS_JSON"])
+          failed = [name for name, job in results.items() if job["result"] != "success"]
+          if os.environ["FULL"] != "true" or os.environ["DRAFT"] != "false":
+              sys.exit("Draft development checks are not merge qualification. Mark ready for review.")
+          if failed:
+              sys.exit(f"Full merge verification failed: {failed}")
+          print("Every required job completed successfully.")
+          PY

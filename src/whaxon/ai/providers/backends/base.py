@@ -9,6 +9,78 @@ class BackendError(RuntimeError):
     """Raised by a backend when the request cannot be completed."""
 
 
+def validate_provider_endpoint(host: str, *, allow_loopback_http: bool = False) -> str:
+    """Require an authenticated HTTPS origin for provider traffic.
+
+    Plain HTTP is accepted only for explicit loopback development endpoints
+    (for example a local Ollama daemon). urllib's default HTTPS handler
+    verifies the certificate chain and hostname against the selected origin.
+    """
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    if not isinstance(host, str) or not host or host != host.strip():
+        raise ValueError("provider endpoint must be an absolute HTTPS origin")
+    try:
+        parsed = urlsplit(host)
+        port = parsed.port
+        hostname = parsed.hostname
+    except ValueError as exc:
+        raise ValueError("provider endpoint has malformed authority") from exc
+    if (
+        parsed.scheme not in {"https", "http"}
+        or not hostname
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.netloc.endswith(":")
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or port == 0
+    ):
+        raise ValueError("provider endpoint must be an authenticated origin")
+    if parsed.scheme == "http":
+        if not allow_loopback_http:
+            raise ValueError("external provider endpoints must use HTTPS")
+        try:
+            loopback = ipaddress.ip_address(hostname).is_loopback
+        except ValueError:
+            loopback = hostname.casefold() == "localhost"
+        if not loopback:
+            raise ValueError("HTTP provider endpoints are restricted to loopback")
+    return host.rstrip("/")
+
+
+def provider_urlopen(
+    request, *, timeout: float = 60.0, allow_loopback_http: bool = False,
+    authorization_context=None,
+):
+    """Open a provider request without ambient proxies or cross-origin redirects.
+
+    HTTPS requests go through the authenticated Unix-socket broker, which
+    verifies the signed request binding and performs TLS verification. Redirects
+    are returned without following them. Plain HTTP is restricted to explicit
+    loopback Ollama endpoints.
+    """
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(request.full_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    validate_provider_endpoint(origin, allow_loopback_http=allow_loopback_http)
+    from whaxon.core.provider_authorization import ProviderAuthorizationContext
+    if parsed.scheme not in {"http", "https"}:
+        raise BackendError("provider request protocol is unsupported")
+    if not isinstance(authorization_context, ProviderAuthorizationContext):
+        raise BackendError("provider request requires broker authorization")
+    # Even the bodyless local health check is brokered: a URL that is
+    # syntactically loopback can still name a sensitive local service.
+    from whaxon.core.provider_egress_broker import ProviderBrokerClient
+    return ProviderBrokerClient(timeout=timeout).open(
+        request, authorization_context=authorization_context,
+    )
+
+
 class LLMBackend(ABC):
     """One provider API behind a uniform chat interface.
 
@@ -22,6 +94,7 @@ class LLMBackend(ABC):
     """
 
     name: str = "backend"
+    requires_broker_authorization: bool = True
 
     def __init__(self, model: str, **options: Any) -> None:
         self.model = model

@@ -36,6 +36,8 @@ def has_green_ci_for_exact_commit(
         runs = json.load(response)["workflow_runs"]
     return any(
         run.get("name") == "CI"
+        and run.get("event") == "push"
+        and run.get("head_branch") == "main"
         and run.get("head_sha") == commit_sha
         and run.get("status") == "completed"
         and run.get("conclusion") == "success"

@@ -23,7 +23,7 @@ class _Core:
         )
         self.manifest = SimpleNamespace(
             capability_id="network.services.discover", provider_id="whaxon.local.nmap",
-            fingerprint="manifest-sha256", impact="moderate",
+            provider_version="1.0.0", fingerprint="manifest-sha256", impact="moderate",
             input_schema={"properties": {}, "required": [], "additionalProperties": False},
             permissions=("network.scan",), timeout_s=90,
         )
@@ -60,6 +60,7 @@ def test_tool_proposal_is_fixed_argument_and_provider_pinned():
     assert task.inputs == {}
     assert proposal["plan"]["metadata"]["provider_bindings"]["task-1"] == {
         "provider_id": "whaxon.local.nmap",
+        "provider_version": "1.0.0",
         "manifest_fingerprint": "manifest-sha256",
     }
     assert len(core.resolved) == 1
@@ -183,7 +184,7 @@ def test_finding_verification_proposal_binds_exact_source_and_kind():
     source_job_id = "0123456789ab"
     resolved = []
     manifest = SimpleNamespace(
-        capability_id="tool.verify_xss", provider_id="whaxon.verifier.http",
+        capability_id="tool.verify_xss", provider_id="whaxon.verifier.http", provider_version="1.0.0",
         fingerprint="verifier-manifest", impact="moderate",
         permissions=("network.verify",), timeout_s=75,
     )
@@ -212,6 +213,51 @@ def test_finding_verification_proposal_binds_exact_source_and_kind():
     assert resolved[0][1] == {"require_installed": True}
     assert proposal["execution_submitted"] is False
     assert proposal["approval_granted"] is False
+
+def test_http_observation_proposal_uses_bounded_v2_verifier():
+    source_job_id = "0123456789ab"
+    resolved = []
+    manifest = SimpleNamespace(
+        capability_id="tool.verify_http_observation",
+        provider_id="whaxon.verifier.http", provider_version="1.0.0", fingerprint="observation-manifest",
+        impact="moderate", permissions=("network.verify",), timeout_s=75,
+    )
+    core = SimpleNamespace(
+        store=SimpleNamespace(
+            get_mission=lambda _mission_id: {"id": "mission-1"},
+            get=lambda job_id: {"id": job_id, "target": "http://192.0.2.10/"},
+            get_findings=lambda _job_id: [{"seq": 2, "kind": "http_header_missing"}],
+        ),
+        scope=SimpleNamespace(check=lambda _target: SimpleNamespace(allowed=True)),
+        providers=SimpleNamespace(
+            manifest_for=lambda capability: SimpleNamespace(
+                **{**manifest.__dict__, "capability_id": capability},
+            ),
+            resolve_task=lambda task, **kwargs: resolved.append((task, kwargs)),
+        ),
+    )
+
+    proposal = workflow_proposals.propose_finding_verification_plan(
+        core, mission_id="mission-1", plan_id="plan-header-verify",
+        source_job_id=source_job_id, finding_seq=2, mode="verify",
+    )
+
+    assert proposal["status"] == "proposed"
+    task = WorkflowPlan.from_dict(proposal["plan"]).tasks[0]
+    assert task.capability_id == "tool.verify_http_observation"
+    assert task.inputs == {"source_job_id": source_job_id, "finding_seq": 2}
+    assert resolved[0][1] == {"require_installed": True}
+    assert proposal["execution_submitted"] is False
+    assert proposal["approval_granted"] is False
+
+    retest = workflow_proposals.propose_finding_verification_plan(
+        core, mission_id="mission-1", plan_id="plan-header-retest",
+        source_job_id=source_job_id, finding_seq=2, mode="retest",
+    )
+    assert retest["status"] == "proposed"
+    retest_task = WorkflowPlan.from_dict(retest["plan"]).tasks[0]
+    assert retest_task.capability_id == "tool.retest_http_observation"
+    assert retest_task.inputs == {"source_job_id": source_job_id, "finding_seq": 2}
 
 
 def test_finding_verification_proposal_blocks_unsealed_source():

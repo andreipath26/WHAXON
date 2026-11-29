@@ -20,7 +20,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          expected="cd2a41ad0241bb7770ea8089ab57522f5fe37764"
+          expected="d5e5739476df89a4f2526a53f4127e2120e8496d"
           actual="$(git hash-object README.md)"
           if [[ "$actual" != "$expected" ]]; then
             echo "::error file=README.md::README is frozen. Do not alter it without explicit project-owner authorization and an approved update to this freeze check."

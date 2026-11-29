@@ -358,7 +358,15 @@ def test_workflow_contract_nested_mappings_are_immutable():
         task.inputs["new"] = "value"
     with pytest.raises(TypeError, match="immutable"):
         task.inputs["options"]["new"] = "value"
-    assert task.inputs["options"]["ports"] == (80, 443)
+    ports = task.inputs["options"]["ports"]
+    assert isinstance(ports, list)
+    assert ports == [80, 443]
+    with pytest.raises(TypeError, match="immutable"):
+        ports.append(8080)
+    labels = plan.metadata["labels"]
+    assert isinstance(labels, list)
+    with pytest.raises(TypeError, match="immutable"):
+        labels.append("changed")
 
 
 def test_workflow_task_rejects_non_finite_timeout():
@@ -690,6 +698,53 @@ async def test_dispatch_boundary_rechecks_authorization_when_scope_changes(tmp_p
     assert result["tasks"] == [{"id": "scan", "status": "blocked"}]
 
 
+@_run_async_test
+async def test_cancellation_during_authorization_blocks_task_and_descendants(tmp_path):
+    """A stop request during policy checks must fence dispatch and DAG children."""
+    from whaxon.core.scheduler import WorkflowScheduler
+    from whaxon.core.store import JobStore
+    from whaxon.core.workflow import WorkflowPlan, WorkflowTask
+
+    store = JobStore(tmp_path / "cancel-during-authorization.db")
+    store.create_mission("m", "controlled lab")
+    store.save_workflow_plan("p", WorkflowPlan("m", (
+        WorkflowTask("recon", "fixture", "192.0.2.10"),
+        WorkflowTask(
+            "verify", "fixture", "192.0.2.10", depends_on=("recon",),
+        ),
+    )))
+    dispatched = []
+    checks = []
+
+    def authorize(task):
+        checks.append(task.id)
+        # Model a concurrent operator stop while the initial policy callback
+        # is running. The durable dispatch barrier must observe it afterwards.
+        store.request_workflow_cancellation("p")
+        return True
+
+    result = await WorkflowScheduler(
+        store,
+        authorize=authorize,
+        dispatch=lambda task: dispatched.append(task.id),
+    ).run("p")
+
+    assert checks == ["recon"]
+    assert dispatched == []
+    assert {task["id"]: task["status"] for task in result["tasks"]} == {
+        "recon": "cancelled",
+        "verify": "cancelled",
+    }
+    snapshot = store.get_workflow_progress("p")
+    assert snapshot["cancellation_requested"] is True
+    assert snapshot["counts"] == {"cancelled": 2}
+    assert snapshot["complete"] is True
+    assert not any(
+        event["event_type"] == "dispatch_started"
+        for event in store.list_workflow_events("p")
+    )
+
+
 def test_limits_configuration_is_audited_idempotently(tmp_path):
     from whaxon.core.store import JobStore
 
@@ -847,21 +902,58 @@ def test_workflow_audit_integrity_detects_missing_events(tmp_path):
 
 
 def test_reconciliation_report_identifies_dispatch_uncertainty(tmp_path):
+    import sqlite3
+
     from whaxon.core.store import JobStore
 
-    store = JobStore(tmp_path / "reconciliation-report.db")
+    path = tmp_path / "reconciliation-report.db"
+    store = JobStore(path)
     store.create_mission("mission-1", "objective")
     store.save_workflow_plan("p", _plan())
     claim = store.claim_ready_workflow_task("p", "worker")
     before = store.get_workflow_dispatch_reconciliation("p")
     assert before[0]["external_effect_possible"] is False
     assert before[0]["manual_reconciliation_required"] is False
-    store.mark_workflow_dispatch_started("p", claim["attempt_id"])
+    provider_execution_id = claim["attempt_id"]
+    store.mark_workflow_dispatch_started(
+        "p", claim["attempt_id"],
+        provider_execution_id=provider_execution_id,
+    )
+    store.mark_engine_v2_execution_job(provider_execution_id)
+    store.create(provider_execution_id)
+    store.set_started(provider_execution_id, "nmap", "192.0.2.10")
+    store.set_finished(provider_execution_id, 0, 0.25)
     store.finish_task_attempt(claim["attempt_id"], "uncertain")
     after = store.get_workflow_dispatch_reconciliation("p")
     assert after[0]["external_effect_possible"] is True
     assert after[0]["manual_reconciliation_required"] is True
     assert after[0]["status"] == "uncertain"
+    assert after[0]["provider_execution_id"] == provider_execution_id
+    assert after[0]["provider_job_identity_mismatch"] is False
+    assert after[0]["provider_job_identity_verified"] is False
+    assert after[0]["provider_job"] == {
+        "job_id": provider_execution_id,
+        "tool": "nmap",
+        "target": "192.0.2.10",
+        "status": "finished",
+        "exit_code": 0,
+        "duration_s": 0.25,
+        "finding_count": 0,
+    }
+    assert store.get_workflow_audit_integrity("p")["consistent"] is True
+    with pytest.raises(ValueError, match="identity is unknown"):
+        store.recover_workflow_attempt_from_provider_job(
+            "p", claim["attempt_id"],
+        )
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "UPDATE workflow_events SET detail_json=? "
+            "WHERE attempt_id=? AND event_type='dispatch_started'",
+            ('{"provider_execution_id":"v2-wrong-attempt"}', claim["attempt_id"]),
+        )
+    integrity = store.get_workflow_audit_integrity("p")
+    assert integrity["consistent"] is False
+    assert integrity["mismatched_dispatch_identities"] == [claim["attempt_id"]]
 
 
 def test_workflow_absolute_deadline_is_durable_and_unextendable(tmp_path):
@@ -1254,6 +1346,71 @@ def test_mission_budget_rejects_direct_attempt_bypass(tmp_path):
     store.finish_task_attempt(claim["attempt_id"], "succeeded")
     with pytest.raises(ValueError, match="mission execution budget"):
         store.start_task_attempt("manual", "b", 1, plan_id="p")
+
+
+def test_mission_runtime_budget_is_durable_and_checked_across_plans(tmp_path):
+    import time
+
+    from whaxon.core.store import JobStore
+    from whaxon.core.workflow import WorkflowPlan, WorkflowTask
+
+    path = tmp_path / "mission-runtime-budget.db"
+    store = JobStore(path)
+    store.create_mission("m", "controlled")
+    for plan_id, target in (("p1", "192.0.2.10"), ("p2", "192.0.2.11")):
+        store.save_workflow_plan(plan_id, WorkflowPlan("m", (
+            WorkflowTask("scan", "fixture", target),
+        )))
+    first = store.claim_ready_workflow_task("p1", "worker")
+    store.finish_task_attempt(first["attempt_id"], "succeeded")
+
+    # Seed elapsed time as a deterministic clock-independent fixture.
+    with store._lock:
+        conn = store._conn()
+        try:
+            conn.execute(
+                "UPDATE task_attempts SET started_at=?, finished_at=? WHERE id=?",
+                (time.time() - 12, time.time(), first["attempt_id"]),
+            )
+        finally:
+            conn.close()
+
+    store.set_mission_runtime_limit("m", max_runtime_s=10)
+    restarted = JobStore(path)
+    usage = restarted.get_mission_runtime_limit("m")
+    assert usage["max_runtime_s"] == 10
+    assert usage["runtime_budget_exhausted"] is True
+    assert usage["runtime_s"] >= 10
+    assert restarted.claim_ready_workflow_task("p2", "other-worker") is None
+    with pytest.raises(ValueError, match="cannot be relaxed"):
+        store.set_mission_runtime_limit("m", max_runtime_s=11)
+
+
+def test_mission_runtime_limit_is_rechecked_at_dispatch(tmp_path):
+    import time
+
+    from whaxon.core.store import JobStore
+    from whaxon.core.workflow import WorkflowPlan, WorkflowTask
+
+    store = JobStore(tmp_path / "mission-runtime-dispatch.db")
+    store.create_mission("m", "controlled")
+    store.save_workflow_plan("p", WorkflowPlan("m", (
+        WorkflowTask("scan", "fixture", "192.0.2.10"),
+    )))
+    claim = store.claim_ready_workflow_task("p", "worker")
+    with store._lock:
+        conn = store._conn()
+        try:
+            conn.execute(
+                "UPDATE task_attempts SET started_at=? WHERE id=?",
+                (time.time() - 5, claim["attempt_id"]),
+            )
+        finally:
+            conn.close()
+    store.set_mission_runtime_limit("m", max_runtime_s=2)
+    assert store.mark_workflow_dispatch_started("p", claim["attempt_id"]) is False
+    assert not [event for event in store.list_workflow_events("p")
+                if event["event_type"] == "dispatch_started"]
 
 
 def test_mission_deadline_stops_all_plans_and_is_durable(tmp_path):
@@ -1817,3 +1974,68 @@ async def test_scheduler_rejects_tampered_plan_after_all_tasks_succeed(tmp_path)
     with pytest.raises(ValueError, match="integrity"):
         await scheduler.run("p")
     assert dispatched == ["t"]
+
+
+@_run_async_test
+async def test_approval_revoked_before_dispatch_marker_blocks_provider(tmp_path):
+    """Revocation in the final-auth/dispatch gap must win before provider entry."""
+    import time
+
+    from whaxon.core.scheduler import WorkflowScheduler
+    from whaxon.core.store import JobStore
+    from whaxon.core.workflow import WorkflowPlan, WorkflowTask
+
+    store = JobStore(tmp_path / "approval-revocation-race.db")
+    store.create_mission("mission", "controlled approval race")
+    plan = WorkflowPlan("mission", (
+        WorkflowTask(
+            "scan", "fixture.network_scan", "192.0.2.10",
+            permissions=("network.scan",), impact="moderate",
+        ),
+    ))
+    store.save_workflow_plan("plan", plan)
+    store.grant_workflow_approval(
+        "plan", "scan", "approval", "operator",
+        expires_at=time.time() + 300,
+    )
+
+    dispatched = []
+
+    def authorize(task):
+        # Mirror Core's plan-bound authorizer: the task needs exact approval,
+        # and the scheduler carries that requirement to the dispatch marker.
+        object.__setattr__(task, "_workflow_approval_required", True)
+        return store.has_valid_workflow_approval("plan", task.id) is True
+
+    original_mark = store.mark_workflow_dispatch_started
+
+    def revoke_between_authorization_and_marker(
+        plan_id, attempt_id, *, provider_execution_id=None,
+        approval_required=False,
+    ):
+        assert store.revoke_workflow_approval(
+            "plan", "approval", actor="operator",
+        ) is True
+        return original_mark(
+            plan_id, attempt_id,
+            provider_execution_id=provider_execution_id,
+            approval_required=approval_required,
+        )
+
+    store.mark_workflow_dispatch_started = revoke_between_authorization_and_marker
+
+    async def dispatch(task):
+        dispatched.append(task.id)
+        return {"ok": True}
+
+    result = await WorkflowScheduler(
+        store, authorize=authorize, dispatch=dispatch,
+    ).run("plan", max_tasks=1, max_attempts=1)
+
+    assert dispatched == []
+    assert result["outcomes"][0]["status"] == "blocked"
+    assert store.list_workflow_attempts("plan")[0]["status"] == "blocked"
+    assert not [
+        event for event in store.list_workflow_events("plan")
+        if event["event_type"] == "dispatch_started"
+    ]

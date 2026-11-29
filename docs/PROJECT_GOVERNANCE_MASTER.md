@@ -12,7 +12,7 @@
 
 
 **Review date:** 2026-11-02
-**Repository:** `andreipath26/WHAXON-AI-Forensics` · **Inspected main:** `6fa1fa5f9bcff9b7afffb87ca908b0f78562fa3b`
+**Repository:** `andreipath26/WHAXON` (consolidated from `andreipath26/WHAXON-AI-Forensics`) · **Inspected main:** `6fa1fa5f9bcff9b7afffb87ca908b0f78562fa3b`
 **Scope:** removal due diligence and retirement prerequisites, subordinate to the master roadmap P0–P8 and §38. **Execution update:** Batches A and B (23 non-runtime files) have now been removed after hash/reference checks. Runtime behavior, protected designs, Git history and branch refs are unchanged; Batch C and migration retirements remain pending.
 
 ## 1. Decision and evidence boundary

@@ -14,7 +14,6 @@ import multiprocessing
 import re
 import threading
 import time
-import uuid
 from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any
@@ -27,6 +26,7 @@ from .capabilities import (
     CapabilityUnavailable,
 )
 from .findings import Finding
+from .provider_execution import provider_execution_job_id
 from .scope import ScopeManager
 from .workflow import WorkflowTask
 
@@ -388,6 +388,8 @@ class PassiveDnsReconProvider:
         duration_s = time.monotonic() - started
         if not self.store.set_finished(job_id, 0, duration_s):
             raise RuntimeError("could not finish DNS evidence job")
+        if not self.store.seal_engine_v2_provider_result(job_id):
+            raise RuntimeError("could not seal complete provider output")
         return duration_s, persisted
 
     def resolve_task(
@@ -423,14 +425,14 @@ class PassiveDnsReconProvider:
 
     async def dispatch(self, task: WorkflowTask) -> dict[str, Any]:
         resolution = self.resolve_task(task, require_installed=True)
-        job_id = uuid.uuid4().hex[:12]
+        job_id = provider_execution_job_id(task)
         if self.store.get(job_id) is not None:
             raise RuntimeError("DNS evidence job id collision")
         self.store.create(job_id)
         if not self.store.set_started(job_id, CAPABILITY_ID, task.target):
             raise RuntimeError("could not start DNS evidence job")
         # Persist ownership before the child can perform a scope lookup or DNS query.
-        self.store.mark_engine_v2_execution_job(job_id)
+        self.store.mark_engine_v2_execution_job(job_id, resolution.manifest)
         started = time.monotonic()
         child = _BoundedDnsWorker(
             task.target, str(self.scope.path.resolve()),

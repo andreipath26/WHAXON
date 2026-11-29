@@ -12,7 +12,6 @@ import shutil
 import subprocess
 import tempfile
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -30,11 +29,24 @@ _sqlmap_boolean_oracle = _ORACLE_MODULE.sqlmap_boolean_oracle
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):
+            # Scanner clients may cancel a probe after collecting a response.
+            # Treat that expected close as a completed fixture connection.
+            self.close_connection = True
+
     def do_GET(self) -> None:
         with request_lock:
             requests.append(self.path)
         path = urlsplit(self.path).path
-        if path in {"/admin", "/robots.txt"}:
+        if path == "/hold":
+            self.server.hold_observed.set()
+            self.server.allow_hold_response.wait(timeout=15)
+            body = b"held fixture response\n"
+            status = 200
+        elif path in {"/admin", "/robots.txt"}:
             body = b"fixture response\n"
             status = 200
         elif path == "/search":
@@ -73,6 +85,8 @@ def run(argv: list[str], *, timeout: int = 60) -> subprocess.CompletedProcess[st
 
 def main() -> None:
     server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+    server.hold_observed = threading.Event()
+    server.allow_hold_response = threading.Event()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     port = server.server_address[1]
@@ -129,90 +143,10 @@ def main() -> None:
                 f"recent_requests={sqlmap_requests[-50:]!r}"
             )
 
-            # Exercise the installed scanner through the actual Engine V2 plan,
-            # policy, provider, scheduler and evidence-seal path. The target is
-            # the same ephemeral loopback fixture; approval is exact-plan-bound.
-            import asyncio
-
-            from whaxon.core import Core
-            from whaxon.core.workflow import WorkflowPlan, WorkflowTask
-
-            async def run_v2_sqlmap() -> tuple[dict, dict, list[dict]]:
-                v2_data = root / "v2-data"
-                v2_data.mkdir(parents=True, exist_ok=True)
-                packaged_catalog = Path(__file__).resolve().parents[1] / "src" / "whaxon" / "data" / "tools.json"
-                catalog = json.loads(packaged_catalog.read_text(encoding="utf-8"))
-                sqlmap_tool = next(tool for tool in catalog["tools"] if tool["id"] == "sqlmap")
-                # Keep this smoke deterministic and bounded: exercise the
-                # supported boolean technique against the fixture's boolean
-                # oracle, with a private SQLmap session/output directory.
-                sqlmap_tool["args"] = (
-                    f"-u {{target}} --batch --level=1 --risk=1 --technique=B "
-                    f"--threads=1 --timeout=2 --retries=0 --disable-coloring "
-                    f"--flush-session --output-dir={root / 'sqlmap-v2-output'}"
-                )
-                (v2_data / "tools.json").write_text(
-                    json.dumps(catalog), encoding="utf-8",
-                )
-                core = Core(v2_data)
-                await core.initialize(drain=False)
-                task = WorkflowTask(
-                    id="sqlmap-loopback",
-                    capability_id="tool.sqlmap",
-                    target=f"{base_url}/search?id=1",
-                    permissions=("network.scan",),
-                    impact="moderate",
-                    timeout_s=180,
-                )
-                manifest = core.providers.manifest_for(task.capability_id)
-                plan = WorkflowPlan(
-                    mission_id="loopback-smoke",
-                    tasks=(task,),
-                    metadata={
-                        "provider_bindings": {
-                            task.id: {
-                                "provider_id": manifest.provider_id,
-                                "manifest_fingerprint": manifest.fingerprint,
-                            },
-                        },
-                    },
-                )
-                core.create_mission(
-                    "loopback-smoke", "Exercise Engine V2 against loopback only",
-                )
-                core.save_workflow_plan("loopback-smoke-plan", plan)
-                core.store.grant_workflow_approval(
-                    "loopback-smoke-plan", task.id, "ci-loopback-approval",
-                    "ci-operator", expires_at=time.time() + 300,
-                )
-                result = await core.run_workflow_plan(
-                    "loopback-smoke-plan", max_tasks=1, max_concurrency=1,
-                )
-                evidence = core.workflow_evidence("loopback-smoke-plan")
-                job_id = evidence["attempts"][0].get("job_id")
-                output = core.store.lines_since(job_id) if job_id else []
-                return result, evidence, output
-
-            with request_lock:
-                before_v2 = len(requests)
-            v2_result, v2_evidence, v2_output = asyncio.run(run_v2_sqlmap())
-            assert v2_result["complete"] is True, v2_result
-            assert v2_result["tasks"] == [{"id": "sqlmap-loopback", "status": "succeeded"}], v2_result
-            assert v2_evidence["all_evidence_recorded"] is True, v2_evidence
-            assert v2_evidence["all_evidence_integrity_verified"] is True, v2_evidence
-            with request_lock:
-                v2_requests = requests[before_v2:]
-            assert any(path.startswith("/search?") for path in v2_requests), (
-                "Engine V2 SQLmap provider did not contact its approved loopback target"
-            )
-            assert any(
-                finding["kind"] == "sqli"
-                for attempt in v2_evidence["attempts"]
-                for finding in attempt["findings"]
-            ), (
-                "Engine V2 SQLmap evidence did not retain the detected SQL injection finding; "
-                f"evidence={v2_evidence!r}; output={v2_output[-80:]!r}"
-            )
+            # This clean-install smoke runs inside an isolated network namespace.
+            # V2 transient services run in the worker user's host service manager
+            # and are covered by the live worker-context job instead.
+            v2_provider_runs = []
 
             nuclei = shutil.which("nuclei")
             if os.environ.get("WHAXON_REQUIRE_NUCLEI") == "1" and not nuclei:
@@ -247,11 +181,23 @@ http:
                 output = nuclei_output.read_text(encoding="utf-8")
                 assert "whaxon-loopback-smoke" in output, output
 
+            evidence = {
+                "schema_version": "whaxon.provider-loopback-smoke.v1",
+                "fixture": "ephemeral HTTP server bound to 127.0.0.1",
+                "engine_v2_provider_runs": v2_provider_runs,
+                "external_egress_isolated_by_workflow": os.environ.get("WHAXON_EGRESS_ISOLATED") == "1",
+                "limitations": [
+                    "This job runs scanner binaries directly in an isolated loopback namespace; Engine V2 per-task service execution is proven in the separate worker-context job.",
+                    "The CI package manager selects tool versions; binary versions and SHA-256 values are retained separately.",
+                    "This is isolated loopback evidence, not production or external-target qualification.",
+                ],
+            }
+            Path("provider-smoke-evidence.json").write_text(
+                json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+            )
             print(
-                "Loopback scanner smoke passed: Nmap TCP discovery, Gobuster directory "
-                "enumeration, ffuf content discovery, SQLmap boolean-injection detection "
-                "directly and through Engine V2"
-                + (", and Nuclei template matching." if shutil.which("nuclei") else ".")
+                "Direct loopback scanner smoke passed: Nmap, Gobuster, ffuf and SQLmap."
+                + (" Nuclei template matching also passed." if shutil.which("nuclei") else "")
             )
     finally:
         server.shutdown()

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from whaxon.core.capabilities import CapabilityRegistry
+from whaxon.core.provider_execution import provider_execution_job_id
 from whaxon.core.providers import CatalogAdapterProvider
 from whaxon.core.workflow import WorkflowTask
 
@@ -28,6 +29,12 @@ class _Runner:
 
 
 class _Store:
+    def mark_engine_v2_execution_job(self, job_id, manifest=None):
+        self.execution_binding = (job_id, manifest)
+
+    def seal_engine_v2_provider_result(self, job_id):
+        return True
+
     def get(self, job_id):
         return {
             "id": job_id, "tool": "nmap", "target": "192.0.2.10",
@@ -39,8 +46,37 @@ class _Store:
         return [{"kind": "open_port", "data": {"port": 443}}]
 
 
+def test_provider_execution_identity_is_attempt_bound_and_fail_closed():
+    task = WorkflowTask("scan", "tool.nmap", "192.0.2.10")
+    attempt_id = "a" * 32
+    object.__setattr__(task, "_attempt_id", attempt_id)
+    object.__setattr__(task, "_provider_execution_id", attempt_id)
+    assert provider_execution_job_id(task) == attempt_id
+
+    object.__setattr__(task, "_provider_execution_id", "b" * 32)
+    with pytest.raises(ValueError, match="durable V2 provider execution identity"):
+        provider_execution_job_id(task)
+
+
 def _tool(tool_id="nmap", *, available=True, category="recon"):
     return SimpleNamespace(id=tool_id, available=available, category=category)
+
+
+@pytest.mark.parametrize("tool_id", [
+    "nmap", "nikto", "gobuster", "ffuf", "nuclei", "wpscan", "sqlmap", "arjun",
+])
+def test_direct_target_catalog_scanners_declare_pinned_network_scope(
+    monkeypatch, tool_id,
+):
+    import whaxon.adapters
+
+    monkeypatch.setattr(whaxon.adapters, "get_adapter", lambda _tool_id: object())
+    provider = CatalogAdapterProvider(
+        catalog=_Catalog([_tool(tool_id)]), runner=_Runner(), store=_Store(),
+        registry=CapabilityRegistry(),
+    )
+
+    assert provider.bindings()[0].scope_mode == "pinned_network"
 
 
 def test_catalog_adapter_provider_executes_through_core_runner(monkeypatch):
@@ -67,6 +103,50 @@ def test_catalog_adapter_provider_executes_through_core_runner(monkeypatch):
     assert runner.calls[0]["tool_id"] == "nmap"
     assert runner.calls[0]["target"] == "192.0.2.10"
     assert runner.calls[0]["phase"] == "workflow"
+
+
+def test_catalog_provider_uses_durable_v2_execution_identity(monkeypatch):
+    import whaxon.adapters
+
+    monkeypatch.setattr(whaxon.adapters, "get_adapter", lambda tool_id: object())
+    runner = _Runner()
+    provider = CatalogAdapterProvider(
+        catalog=_Catalog([_tool()]), runner=runner, store=_Store(),
+        registry=CapabilityRegistry(),
+    )
+    task = WorkflowTask(
+        "scan", "tool.nmap", "192.0.2.10",
+        permissions=("network.scan",), impact="moderate",
+    )
+    object.__setattr__(task, "_attempt_id", "a" * 32)
+    object.__setattr__(task, "_provider_execution_id", "a" * 32)
+
+    import asyncio
+    asyncio.run(provider.dispatch(task))
+
+    assert runner.calls[0]["job_id"] == "a" * 32
+
+
+def test_catalog_provider_rejects_mismatched_durable_execution_identity(monkeypatch):
+    import whaxon.adapters
+
+    monkeypatch.setattr(whaxon.adapters, "get_adapter", lambda tool_id: object())
+    runner = _Runner()
+    provider = CatalogAdapterProvider(
+        catalog=_Catalog([_tool()]), runner=runner, store=_Store(),
+        registry=CapabilityRegistry(),
+    )
+    task = WorkflowTask(
+        "scan", "tool.nmap", "192.0.2.10",
+        permissions=("network.scan",), impact="moderate",
+    )
+    object.__setattr__(task, "_attempt_id", "a" * 32)
+    object.__setattr__(task, "_provider_execution_id", "v2-wrong")
+
+    import asyncio
+    with pytest.raises(ValueError, match="durable V2 provider execution identity"):
+        asyncio.run(provider.dispatch(task))
+    assert runner.calls == []
 
 
 def test_catalog_adapter_provider_rejects_dynamic_cli_arguments(monkeypatch):
@@ -134,8 +214,11 @@ def test_core_default_workflow_policy_requires_scope_permission_and_matching_imp
         permissions=("network.scan",),
         impact="moderate",
     ))
+    def scope_check(target):
+        return SimpleNamespace(allowed=target == "192.0.2.10")
+
     core.scope = SimpleNamespace(
-        check=lambda target: SimpleNamespace(allowed=target == "192.0.2.10"),
+        check=scope_check, check_for_unpinned_execution=scope_check,
     )
     allowed = WorkflowTask(
         "scan", "tool.nmap", "192.0.2.10",
@@ -175,8 +258,11 @@ def test_core_plan_bound_policy_requires_exact_unrevoked_approval(tmp_path):
         permissions=("network.scan",),
         impact="moderate",
     ))
+    def scope_check(target):
+        return SimpleNamespace(allowed=target == "192.0.2.10")
+
     core.scope = SimpleNamespace(
-        check=lambda target: SimpleNamespace(allowed=target == "192.0.2.10"),
+        check=scope_check, check_for_unpinned_execution=scope_check,
     )
     task = WorkflowTask(
         "scan", "tool.nmap", "192.0.2.10",
@@ -259,7 +345,10 @@ def test_engine_v2_plan_authorization_rejects_modified_low_impact_nodes(tmp_path
         provider_version="catalog-v1", transports=("local_process",),
         permissions=(), impact="low",
     ))
-    core.scope = SimpleNamespace(check=lambda target: SimpleNamespace(allowed=True))
+    core.scope = SimpleNamespace(
+        check=lambda target: SimpleNamespace(allowed=True),
+        check_for_unpinned_execution=lambda target: SimpleNamespace(allowed=True),
+    )
     original = WorkflowTask("scan", "tool.fixture", "192.0.2.10", impact="low")
     core.store.create_mission("m", "controlled lab")
     core.store.save_workflow_plan("p", WorkflowPlan("m", (original,)))
@@ -288,7 +377,10 @@ def test_engine_v2_plan_authorization_rejects_tampered_sqlite_plan(tmp_path):
         provider_version="catalog-v1", transports=("local_process",),
         permissions=(), impact="low",
     ))
-    core.scope = SimpleNamespace(check=lambda target: SimpleNamespace(allowed=True))
+    core.scope = SimpleNamespace(
+        check=lambda target: SimpleNamespace(allowed=True),
+        check_for_unpinned_execution=lambda target: SimpleNamespace(allowed=True),
+    )
     task = WorkflowTask("scan", "tool.fixture", "192.0.2.10", impact="low")
     core.store.create_mission("m", "controlled lab")
     core.store.save_workflow_plan("p", WorkflowPlan("m", (task,)))
@@ -363,7 +455,7 @@ def test_engine_v2_scope_revocation_from_another_process_takes_effect(tmp_path):
     core.capabilities.register(CapabilityManifest(
         capability_id="tool.fixture", provider_id="whaxon.adapter.fixture",
         provider_version="catalog-v1", transports=("local_process",),
-        permissions=(), impact="low",
+        permissions=(), impact="low", scope_mode="pinned_network",
     ))
     core.scope = ScopeManager(scope_path)
     task = WorkflowTask("scan", "tool.fixture", "lab.example", impact="low")
@@ -543,6 +635,9 @@ def test_provider_inventory_reports_installed_and_missing_without_false_validati
     inventory = {item["capability_id"]: item for item in provider.inventory()}
     assert inventory["tool.nmap"]["executable"] is True
     assert inventory["tool.nmap"]["readiness"] == "installed"
+    assert inventory["tool.nmap"]["reason"] == "installed_unverified"
+    assert inventory["tool.nmap"]["qualification_status"] == "not_qualified"
+    assert inventory["tool.nmap"]["readiness_basis"] == "catalog_contract_and_binary_presence_only"
     assert inventory["tool.nikto"]["executable"] is False
     assert inventory["tool.nikto"]["reason"] == "binary_not_installed"
     assert not any(item["lab_validated"] for item in inventory.values())
@@ -744,6 +839,121 @@ def test_router_dispatches_through_registered_provider_not_scheduler(monkeypatch
     result = asyncio.run(router.dispatch(task))
     assert result["tool_id"] == "nmap"
     assert len(runner.calls) == 1
+
+
+def test_router_enforces_provider_input_and_output_contracts(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+
+    from whaxon.core.capabilities import CapabilityManifest, CapabilityUnavailable
+    from whaxon.core.providers import BoundProviderRouter
+    from whaxon.core.scheduler import WorkflowScheduler
+    from whaxon.core.store import JobStore
+    from whaxon.core.workflow import WorkflowPlan
+
+    class ContractProvider:
+        def __init__(self):
+            self.manifest = CapabilityManifest(
+                "service.contract", "trusted.contract", "1", ("local_process",),
+                input_schema={
+                    "type": "object", "properties": {"count": {"type": "integer", "minimum": 1}},
+                    "required": ["count"], "additionalProperties": False,
+                },
+                output_schema={
+                    "type": "object", "properties": {
+                        "provider_id": {"const": "trusted.contract"},
+                        "provider_version": {"const": "1"},
+                        "manifest_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "status": {"enum": ["succeeded", "blocked"]},
+                    },
+                    "required": ["provider_id", "provider_version", "manifest_fingerprint", "status"],
+                    "additionalProperties": False,
+                },
+            )
+            self.calls = 0
+            self.malformed_output = False
+
+        def bindings(self):
+            return (self.manifest,)
+
+        def resolve_task(self, task, *, require_installed=False):
+            return SimpleNamespace(manifest=self.manifest)
+
+        async def dispatch(self, task):
+            self.calls += 1
+            result = {
+                "provider_id": self.manifest.provider_id,
+                "provider_version": self.manifest.provider_version,
+                "manifest_fingerprint": self.manifest.fingerprint,
+                "status": "succeeded",
+            }
+            if self.malformed_output:
+                result["status"] = "pretended_success"
+            return result
+
+        def inventory(self):
+            return []
+
+    provider = ContractProvider()
+    router = BoundProviderRouter((provider,))
+    invalid = WorkflowTask(
+        "task", "service.contract", "example.test", inputs={"count": True},
+    )
+    with pytest.raises(CapabilityUnavailable, match="inputs violate"):
+        asyncio.run(router.dispatch(invalid))
+    assert provider.calls == 0
+
+    store = JobStore(tmp_path / "provider-schema-dispatch.db")
+    store.create_mission("schema-mission", "inert provider contract test")
+    store.save_workflow_plan("schema-plan", WorkflowPlan(
+        "schema-mission", (invalid,), metadata={
+            "provider_bindings": {
+                "task": {
+                    "provider_id": provider.manifest.provider_id,
+                    "provider_version": provider.manifest.provider_version,
+                    "manifest_fingerprint": provider.manifest.fingerprint,
+                },
+            },
+        },
+    ))
+
+    def authorize_before_claim(task):
+        try:
+            router.resolve_task(task)
+        except CapabilityUnavailable:
+            return False
+        return True
+
+    run = asyncio.run(WorkflowScheduler(
+        store, authorize=authorize_before_claim, dispatch=router.dispatch,
+    ).run("schema-plan"))
+    assert run["tasks"] == [{"id": "task", "status": "blocked"}]
+    assert provider.calls == 0
+
+    valid = WorkflowTask(
+        "task", "service.contract", "example.test", inputs={"count": 1},
+    )
+    provider.malformed_output = True
+    with pytest.raises(RuntimeError, match="output contract"):
+        asyncio.run(router.dispatch(valid))
+    assert provider.calls == 1
+
+    store.save_workflow_plan("malformed-output-plan", WorkflowPlan(
+        "schema-mission", (valid,), metadata={
+            "provider_bindings": {
+                "task": {
+                    "provider_id": provider.manifest.provider_id,
+                    "provider_version": provider.manifest.provider_version,
+                    "manifest_fingerprint": provider.manifest.fingerprint,
+                },
+            },
+        },
+    ))
+    run = asyncio.run(WorkflowScheduler(
+        store, authorize=authorize_before_claim, dispatch=router.dispatch,
+    ).run("malformed-output-plan"))
+    assert run["tasks"] == [{"id": "task", "status": "uncertain"}]
+    assert provider.calls == 2
 
 
 def test_router_rejects_duplicate_capabilities_and_untrusted_registry_only(monkeypatch):
@@ -993,7 +1203,8 @@ def test_multi_provider_execution_requires_approval_bound_manifest(tmp_path):
         def __init__(self, provider_id):
             self.manifest = CapabilityManifest(
                 "service.http.enumerate", provider_id, "1", ("local_process",),
-                target_types=("hostname",), impact="low",
+            target_types=("hostname",), impact="low",
+            scope_mode="pinned_network",
             )
 
         def bindings(self):
@@ -1021,7 +1232,7 @@ def test_multi_provider_execution_requires_approval_bound_manifest(tmp_path):
         preferred_providers={"service.http.enumerate": "trusted.beta"},
     )
     core.scope = SimpleNamespace(
-        check_for_execution=lambda _target: SimpleNamespace(allowed=True),
+            check_for_pinned_execution=lambda _target: SimpleNamespace(allowed=True),
     )
     core.store.save_workflow_plan("unpinned", WorkflowPlan("m", (task,)))
     assert core.authorize_workflow_task_for_plan("unpinned", task) is False
@@ -1030,6 +1241,7 @@ def test_multi_provider_execution_requires_approval_bound_manifest(tmp_path):
         "provider_bindings": {
             "http": {
                 "provider_id": second.manifest.provider_id,
+                "provider_version": second.manifest.provider_version,
                 "manifest_fingerprint": second.manifest.fingerprint,
             },
         },
@@ -1098,6 +1310,7 @@ def test_provider_pin_remains_required_after_alternative_is_removed(monkeypatch)
     assert router.plan_binding_valid(task, {
         "provider_bindings": {
             "scan": {"provider_id": selected.provider_id,
+                     "provider_version": selected.provider_version,
                      "manifest_fingerprint": selected.fingerprint},
         },
     }) is True
@@ -1218,11 +1431,20 @@ def test_e4_optional_portfolio_audit_preserves_minimal_provider_contract():
 
     router = BoundProviderRouter((MinimalProvider(),))
     report = router.portfolio_audit()
-    assert report == {
-        "schema_version": "whaxon.portfolio-audit.v1",
-        "provider_audits": [],
-        "execution_enabled_by_audit": False,
-    }
+    assert report["schema_version"] == "whaxon.portfolio-audit.v1"
+    assert report["provider_audits"] == []
+    assert report["execution_enabled_by_audit"] is False
+    capability_provider = report["capability_providers"][0]
+    assert capability_provider["capability_id"] == "operation.example"
+    assert capability_provider["provider_id"] == "trusted.minimal"
+    assert capability_provider["provider_version"] == "1"
+    assert capability_provider["manifest_fingerprint"]
+    assert capability_provider["manifest"]["capability_id"] == "operation.example"
+    assert capability_provider["declared_readiness"] == "registered"
+    assert capability_provider["live_readiness"] == "unknown"
+    assert capability_provider["state"] == "registered"
+    assert capability_provider["authorization_required"] is True
+    assert capability_provider["execution_enabled_by_audit"] is False
 
 
 
@@ -1257,6 +1479,7 @@ def test_semantic_operation_and_legacy_alias_use_same_guarded_runner(monkeypatch
     assert router.plan_binding_valid(task, {
         "provider_bindings": {
             "scan": {"provider_id": selected.provider_id,
+                     "provider_version": selected.provider_version,
                      "manifest_fingerprint": selected.fingerprint},
         },
     }) is True
@@ -1343,3 +1566,232 @@ def test_e4_catalog_audit_does_not_claim_bound_after_registry_drift(monkeypatch)
     assert report["rows"][0]["state"] == "stale_binding"
     assert report["rows"][0]["v2_provider_bound"] is False
     assert report["execution_enabled_by_audit"] is False
+
+
+def _followup_auth_core(tmp_path):
+    import time
+    from types import SimpleNamespace
+
+    from whaxon.core import Core
+    from whaxon.core.capabilities import CapabilityManifest
+    from whaxon.core.providers import BoundProviderRouter
+    from whaxon.core.store import JobStore
+    from whaxon.core.workflow import WorkflowPlan, WorkflowTask
+
+    class Provider:
+        manifest = CapabilityManifest(
+            "service.http.enumerate", "trusted.http", "1", ("local_process",),
+            target_types=("hostname",), permissions=("network.scan",),
+            side_effects=("network_traffic",), impact="moderate",
+            scope_mode="pinned_network",
+        )
+
+        def bindings(self):
+            return (self.manifest,)
+
+        def resolve_task(self, task, *, require_installed=False):
+            return SimpleNamespace(manifest=self.manifest)
+
+        async def dispatch(self, task):
+            raise AssertionError("authorization regression must block dispatch")
+
+        def inventory(self):
+            return []
+
+    core = Core.__new__(Core)
+    core.store = JobStore(tmp_path / "followup-cancel.db")
+    core.store.create_mission("mission", "controlled authorization regression")
+    provider = Provider()
+    core.providers = BoundProviderRouter((provider,))
+    core.scope = SimpleNamespace(
+        check_for_pinned_execution=lambda _target: SimpleNamespace(allowed=True),
+    )
+
+    def save_plan(plan_id, source_plan_id=None, source_digest=None):
+        task_id = f"task-{plan_id}"
+        task = WorkflowTask(
+            task_id, provider.manifest.capability_id, "example.test",
+            permissions=provider.manifest.permissions,
+            impact=provider.manifest.impact,
+        )
+        metadata = {
+            "provider_bindings": {
+                task_id: {
+                    "provider_id": provider.manifest.provider_id,
+                    "provider_version": provider.manifest.provider_version,
+                    "manifest_fingerprint": provider.manifest.fingerprint,
+                },
+            },
+        }
+        if source_plan_id is not None:
+            metadata["source_plan"] = source_plan_id
+            metadata["source_digest"] = source_digest
+        plan = WorkflowPlan("mission", (task,), metadata=metadata)
+        core.store.save_workflow_plan(plan_id, plan)
+        core.store.grant_workflow_approval(
+            plan_id, task_id, f"approval-{plan_id}", "operator",
+            expires_at=time.time() + 3600,
+        )
+        return plan, task
+
+    source, _ = save_plan("source")
+    child, child_task = save_plan(
+        "child", "source", source.digest,
+    )
+    grandchild, grandchild_task = save_plan(
+        "grandchild", "child", child.digest,
+    )
+    return core, source, child, grandchild, child_task, grandchild_task
+
+
+def test_approved_followup_is_denied_after_source_cancellation(tmp_path):
+    """An approved child cannot dispatch once its source is cancelled."""
+    from types import SimpleNamespace
+
+    core, _source, _child, _grandchild, child_task, _grandchild_task = (
+        _followup_auth_core(tmp_path)
+    )
+    core.workflow_requests = SimpleNamespace(cancel_queued=lambda _plan_id: None)
+
+    assert core.authorize_workflow_task_for_plan("child", child_task) is True
+
+    # Model cancellation racing with a child's second dispatch-boundary
+    # authorization. The child remains pending here so only ancestor fencing
+    # can deny it; the scheduler must therefore never call its provider.
+    core.store.request_workflow_cancellation("source")
+    assert core.store.get_workflow_plan("child")["status"] != "cancel_requested"
+    assert core.authorize_workflow_task_for_plan("child", child_task) is False
+
+
+def test_source_cancellation_cascades_through_approved_followups(tmp_path):
+    """Stop intent reaches persisted children and grandchildren without cycles."""
+    from types import SimpleNamespace
+
+    core, _source, _child, _grandchild, child_task, grandchild_task = (
+        _followup_auth_core(tmp_path)
+    )
+    cancelled_queues = []
+    core.workflow_requests = SimpleNamespace(
+        cancel_queued=lambda plan_id: cancelled_queues.append(plan_id),
+    )
+
+    assert core.authorize_workflow_task_for_plan("child", child_task) is True
+    assert core.authorize_workflow_task_for_plan("grandchild", grandchild_task) is True
+
+    core.cancel_workflow_plan("source")
+
+    assert core.store.get_workflow_plan("source")["status"] == "cancel_requested"
+    assert core.store.get_workflow_plan("child")["status"] == "cancel_requested"
+    assert core.store.get_workflow_plan("grandchild")["status"] == "cancel_requested"
+    assert set(cancelled_queues) == {"source", "child", "grandchild"}
+    assert core.authorize_workflow_task_for_plan("child", child_task) is False
+    assert core.authorize_workflow_task_for_plan(
+        "grandchild", grandchild_task,
+    ) is False
+
+
+
+ADMITTED_CATALOG_PROVIDERS = (
+    "arjun", "dig", "dnsrecon", "ffuf", "gobuster", "nikto",
+    "nmap", "nuclei", "sqlmap", "theharvester", "whois", "wpscan",
+)
+
+
+def test_admitted_catalog_binary_presence_never_claims_provider_qualification(monkeypatch):
+    import whaxon.adapters
+    import whaxon.core.providers as provider_module
+
+    monkeypatch.setattr(whaxon.adapters, "get_adapter", lambda tool_id: object())
+    monkeypatch.setattr(provider_module.shutil, "which", lambda binary: f"/fake/{binary}")
+    catalog = _Catalog([
+        SimpleNamespace(
+            id=tool_id, available=True, binary=f"fake-{tool_id}",
+            category="recon", transport="cli",
+        )
+        for tool_id in ADMITTED_CATALOG_PROVIDERS
+    ])
+    provider = CatalogAdapterProvider(
+        catalog=catalog, runner=_Runner(), store=_Store(),
+        registry=CapabilityRegistry(),
+    )
+
+    rows = {row["capability_id"]: row for row in provider.inventory()}
+    assert set(rows) == {f"tool.{tool_id}" for tool_id in ADMITTED_CATALOG_PROVIDERS}
+    for row in rows.values():
+        # This fixture proves only catalog binding and PATH resolution. It is
+        # deliberately insufficient to claim smoke, lab, or E2E qualification.
+        assert row["installed"] is True
+        assert row["executable"] is True
+        assert row["readiness"] == "installed"
+        assert row["reason"] == "installed_unverified"
+        assert row["qualification_status"] == "not_qualified"
+        assert row["readiness_basis"] == "catalog_contract_and_binary_presence_only"
+        assert row["smoke_tested"] is False
+        assert row["lab_validated"] is False
+        assert row["end_to_end_verified"] is False
+
+
+
+def test_approved_followup_reauthorizes_ancestor_at_scheduler_dispatch(tmp_path):
+    """Ancestor cancellation racing with dispatch-bound auth prevents effects."""
+    import asyncio
+    from types import SimpleNamespace
+
+    core, _source, _child, _grandchild, child_task, _grandchild_task = (
+        _followup_auth_core(tmp_path)
+    )
+    core.workflow_requests = SimpleNamespace(cancel_queued=lambda _plan_id: None)
+    original_authorize = core.authorize_workflow_task_for_plan
+    calls = 0
+
+    def cancel_source_on_dispatch_check(plan_id, task):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            core.store.request_workflow_cancellation("source")
+        return original_authorize(plan_id, task)
+
+    core.authorize_workflow_task_for_plan = cancel_source_on_dispatch_check
+    result = asyncio.run(core.run_workflow_plan("child", max_attempts=1))
+
+    assert calls == 2
+    assert result["tasks"] == [{"id": child_task.id, "status": "blocked"}]
+    assert not [
+        event for event in core.store.list_workflow_events("child")
+        if event["event_type"] == "dispatch_started"
+    ]
+
+
+def test_catalog_provider_dispatch_passes_sanitized_environment(monkeypatch):
+    import asyncio
+
+    import whaxon.adapters
+
+    monkeypatch.setattr(whaxon.adapters, "get_adapter", lambda tool_id: object())
+    monkeypatch.setenv("PATH", "/fixture/bin")
+    for name in (
+        "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+        "ALL_PROXY", "all_proxy", "FTP_PROXY", "ftp_proxy",
+        "NO_PROXY", "no_proxy",
+    ):
+        monkeypatch.setenv(name, "http://proxy.example:8080")
+
+    runner = _Runner()
+    provider = CatalogAdapterProvider(
+        catalog=_Catalog([_tool()]), runner=runner, store=_Store(),
+        registry=CapabilityRegistry(),
+    )
+
+    asyncio.run(provider.dispatch(WorkflowTask(
+        "scan", "tool.nmap", "192.0.2.10",
+        permissions=("network.scan",), impact="moderate",
+    )))
+
+    environment = runner.calls[0]["env"]
+    assert environment["PATH"] == "/fixture/bin"
+    assert not any(
+        key.upper() in {
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY",
+        }
+        for key in environment
+    )

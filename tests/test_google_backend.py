@@ -32,7 +32,7 @@ def test_google_chat_uses_header_not_query_param() -> None:
             "candidates": [{"content": {"parts": [{"text": "ok"}]}}]
         })
 
-    with patch("urllib.request.urlopen", fake_urlopen):
+    with patch("whaxon.ai.providers.backends.google.provider_urlopen", fake_urlopen):
         out = backend.chat([{"role": "user", "content": "hi"}])
 
     assert out == "ok"
@@ -53,7 +53,7 @@ def test_google_chat_url_shape() -> None:
             "candidates": [{"content": {"parts": [{"text": "ok"}]}}]
         })
 
-    with patch("urllib.request.urlopen", fake_urlopen):
+    with patch("whaxon.ai.providers.backends.google.provider_urlopen", fake_urlopen):
         backend.chat([{"role": "user", "content": "hi"}])
 
     assert captured["url"].endswith("/v1beta/models/gemini-2.5-flash:generateContent")

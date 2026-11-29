@@ -119,9 +119,13 @@
 <span id="scopeStatusLabel" class="font-label-sm text-label-sm text-outline tracking-wide uppercase font-semibold">Waiting for scope configuration</span>
 </div>
 <div class="flex items-center justify-between gap-space-sm font-label-sm text-label-sm text-outline border-t border-outline-variant/20 pt-space-xs">
+<div class="flex items-center gap-space-xs">
 <span>Scope API</span>
+<button id="scopeEpochInspectBtn" type="button" class="px-1.5 py-0.5 rounded border border-outline-variant/40 bg-surface-container hover:bg-surface-variant text-secondary font-code-sm text-code-sm" title="Inspect active authorization epoch" disabled>Epoch 1</button>
+</div>
 <button id="toggleScopeEnforcementBtn" type="button" class="px-2 py-1 rounded border border-outline-variant/50 bg-surface-container-high text-on-surface font-code-sm text-code-sm hover:bg-surface-variant disabled:opacity-50" disabled aria-pressed="false">Waiting for scope</button>
 </div>
+
 </div>
 </div>
 <!-- Main Workspace: Split Content Grid -->
@@ -185,7 +189,9 @@
 <button id="runScopeCheckBtn" type="button" class="px-3 py-1 rounded bg-secondary-container text-on-secondary font-code-sm font-semibold">Check</button>
 <button id="copyCliBtn" type="button" class="px-2 py-1 text-secondary border border-outline-variant/30 rounded text-[11px]">Copy CLI</button>
 </div>
+<div id="scopeCheckCanonicalPreview" class="font-code-sm text-[11px] text-secondary min-h-[1rem]" aria-live="polite"></div>
 <div id="scopeCheckResult" class="text-on-surface-variant" role="status">No scope check has been run in this session.</div>
+
 </div>
 </div>
 </div>
@@ -294,6 +300,7 @@
 <div class="flex flex-col gap-1">
 <label class="font-label-sm text-label-sm text-outline uppercase tracking-wider font-semibold">Target Specifier (FQDN or Subnet)</label>
 <input class="w-full h-8 px-2 bg-surface-container-lowest border border-outline-variant/50 focus:border-secondary rounded font-code-sm text-code-sm text-on-surface placeholder:text-outline focus:outline-none" id="modalTargetInput" aria-label="Authorized target hostname, IP address, or CIDR" placeholder="e.g. secure.target-org.corp or 10.24.0.0/16" type="text"/>
+<div id="modalTargetCanonicalPreview" class="font-code-sm text-[11px] text-secondary min-h-[1.1rem] mt-0.5" aria-live="polite"></div>
 </div>
 <div class="grid grid-cols-2 gap-space-md">
 <div class="flex flex-col gap-1">
@@ -453,7 +460,7 @@
   const scopeActionIds = [
     "openTargetModalBtn", "openImportDrawerBtn", "saveTargetBtn",
     "addDenyRuleBtn", "runScopeCheckBtn", "copyCliBtn", "executeImportBtn",
-    "toggleScopeEnforcementBtn"
+    "toggleScopeEnforcementBtn", "scopeEpochInspectBtn"
   ];
   function setScopeActionsEnabled(enabled) {
     scopeActionIds.forEach(id => {
@@ -489,9 +496,11 @@
     const status = $("scopePreflightStatus");
     const indicator = $("scopePreflightIndicator");
     const result = $("scopeCheckResult");
+    const canonical = $("scopeCheckCanonicalPreview");
     if (status) { status.textContent = "NO CHECK RUN"; status.className = "font-label-sm text-label-sm text-outline uppercase font-bold"; }
     if (indicator) indicator.className = "h-2 w-2 rounded-full bg-outline";
     if (result) { result.textContent = "No scope check has been run in this session."; result.className = "text-on-surface-variant"; }
+    if (canonical) canonical.textContent = "";
   }
   async function api(url, options) {
     const response = await fetch(url, options);
@@ -620,6 +629,12 @@
     setMetric(0, String(ruleList("in_scope").length), "Configured rules", "Engagement: " + (scope.engagement || "Unnamed"), "From active config");
     setMetric(1, String(cidrs), "CIDR rules", "Host rules: " + (ruleList("in_scope").length - cidrs), "No route claims");
     setMetric(2, String(ruleList("out_of_scope").length), "Explicit deny rules", "Out-of-scope rules", "Evaluated first");
+    const epochBtn = $("scopeEpochInspectBtn");
+    if (epochBtn) {
+      epochBtn.disabled = saveInFlight;
+      epochBtn.textContent = "Epoch " + (scope.auth_epoch || 1);
+      epochBtn.title = "Active Authorization Epoch " + (scope.auth_epoch || 1) + " (Click to inspect or advance)";
+    }
     const enforcementToggle = $("toggleScopeEnforcementBtn");
     if (enforcementToggle) {
       enforcementToggle.disabled = saveInFlight;
@@ -631,6 +646,7 @@
         ? "Disabling scope enforcement requires explicit confirmation"
         : "Re-enable scope enforcement for subsequent runner actions";
     }
+
     const statusLabel = $("scopeStatusLabel");
     if (statusLabel) {
       statusLabel.textContent = !enforcementEnabled
@@ -694,10 +710,11 @@
     if (footer) {
       const liveStatus = footer.querySelector("#scopeTableStatus");
       if (liveStatus) liveStatus.textContent = "LIVE CONFIGURATION · " + ruleList("in_scope").length +
-        " in-scope · " + ruleList("out_of_scope").length + " excluded";
+        " in-scope · " + ruleList("out_of_scope").length + " excluded · Auth Epoch " + (scope.auth_epoch || 1);
       const label = footer.querySelector(":scope > span");
       if (label) label.textContent = "Persisted scope rules";
     }
+
     // Remove unsupported navigation and all demo-only panels that claim invented hosts or metrics.
     document.querySelectorAll("a[data-path]").forEach(a => {
       const routes = {"dashboard-zero-state":"/ui-v2","scope-and-targets":"/ui-v2/scope","run-and-orchestration":"/ui-v2/run","trust-layer-and-findings":"/ui-v2/findings","ptes-coverage-and-reports":"/ui-v2/report","ai-strategy-gate":"/ui-v2/ai","remediation-retest-studio":"/ui-v2/retest","correlated-attack-chains":"/ui-v2/chains","job-execution-history":"/ui-v2/history","evidence-file-inspector":"/ui-v2/evidence","cryptographic-audit-log":"/ui-v2/audit","system-diagnostics-and-health":"/ui-v2/diagnostics","adapter-and-plugin-manager":"/ui-v2/adapters","settings-and-api-explorer":"/ui-v2/settings"};
@@ -852,8 +869,69 @@
       const rules = ruleList("in_scope");
       if (!rules.includes(target)) rules.push(target);
       const saved = await save({in_scope: rules});
-      if (saved) { $("modalTargetInput").value = ""; $("authConfirmCheckbox").checked = false; close(); }
+      if (saved) {
+        $("modalTargetInput").value = "";
+        $("authConfirmCheckbox").checked = false;
+        const preview = $("modalTargetCanonicalPreview");
+        if (preview) preview.textContent = "";
+        close();
+      }
     } catch (error) { say(error.message, false); }
+  });
+  let modalCanonicalTimer = null;
+  $("modalTargetInput")?.addEventListener("input", () => {
+    window.clearTimeout(modalCanonicalTimer);
+    const preview = $("modalTargetCanonicalPreview");
+    const val = $("modalTargetInput")?.value.trim();
+    if (!val) { if (preview) preview.textContent = ""; return; }
+    modalCanonicalTimer = window.setTimeout(async () => {
+      try {
+        const res = await api("/api/v2/scope/canonicalize", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({target: val})
+        });
+        if (preview && $("modalTargetInput")?.value.trim() === val) {
+          preview.textContent = res.valid
+            ? "Canonical target: " + res.canonical + " (" + res.kind + ")"
+            : "Invalid target identity or format";
+          preview.className = "font-code-sm text-[11px] min-h-[1.1rem] mt-0.5 " +
+            (res.valid ? "text-secondary" : "text-error");
+        }
+      } catch (_) {
+        if (preview && $("modalTargetInput")?.value.trim() === val) {
+          preview.textContent = "Invalid target identity or format";
+          preview.className = "font-code-sm text-[11px] text-error min-h-[1.1rem] mt-0.5";
+        }
+      }
+    }, 120);
+  });
+  $("scopeEpochInspectBtn")?.addEventListener("click", async () => {
+    if (!scope || saveInFlight) return;
+    try {
+      const authInfo = await api("/api/v2/scope/authorization");
+      const advance = window.confirm(
+        "Active Authorization Epoch: " + authInfo.auth_epoch +
+        "\nEngagement: " + authInfo.engagement +
+        "\nStatus: " + (authInfo.revocation_in_flight ? "Revocation in flight" : "Sealed & active") +
+        "\nIn-scope rules: " + authInfo.in_scope_rules.length +
+        "\n\nDo you want to increment / advance the authorization epoch for this scope?"
+      );
+      if (advance) {
+        const updated = await api("/api/v2/scope/authorization/epoch/advance", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({reason: "Operator rotated scope authorization epoch"})
+        });
+        scope.auth_epoch = updated.auth_epoch;
+        render();
+        say("Authorization epoch advanced to Epoch " + updated.auth_epoch + ".");
+      } else {
+        say("Inspected Authorization Epoch " + authInfo.auth_epoch + " (active).");
+      }
+    } catch (error) {
+      say("Could not inspect authorization epoch: " + error.message, false);
+    }
   });
   $("toggleScopeEnforcementBtn")?.addEventListener("click", async () => {
     if (!scope || saveInFlight) return;
@@ -886,7 +964,10 @@
       if (!isObject(verdict) || typeof verdict.allowed !== "boolean") throw new Error("Scope check returned an invalid verdict.");
       if (requestId !== preflightRequestId || $("scopeCheckTarget")?.value.trim() !== checkedTarget) return;
       if (result) {
-        result.textContent = (verdict.allowed ? "ALLOWED — " : "BLOCKED — ") + target + " — " +
+        const canonicalPreview = (verdict.canonical_target && verdict.canonical_target !== target)
+          ? " (Canonical: " + verdict.canonical_target + ")"
+          : "";
+        result.textContent = (verdict.allowed ? "ALLOWED — " : "BLOCKED — ") + target + canonicalPreview + " — " +
           (verdict.reason || "No reason recorded") +
           (verdict.matched_rule ? " · Rule: " + verdict.matched_rule : "");
         result.className = verdict.allowed ? "text-primary font-semibold" : "text-error font-semibold";
@@ -903,10 +984,39 @@
       if (indicator) indicator.className = "h-2 w-2 rounded-full bg-error";
     }
   });
-  $("scopeCheckTarget")?.addEventListener("input", resetPreflightStatus);
+  let checkCanonicalTimer = null;
+  $("scopeCheckTarget")?.addEventListener("input", () => {
+    resetPreflightStatus();
+    window.clearTimeout(checkCanonicalTimer);
+    const preview = $("scopeCheckCanonicalPreview");
+    const val = $("scopeCheckTarget")?.value.trim();
+    if (!val) { if (preview) preview.textContent = ""; return; }
+    checkCanonicalTimer = window.setTimeout(async () => {
+      try {
+        const res = await api("/api/v2/scope/canonicalize", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({target: val})
+        });
+        if (preview && $("scopeCheckTarget")?.value.trim() === val) {
+          preview.textContent = res.valid
+            ? "Canonical target: " + res.canonical + " (" + res.kind + ")"
+            : "Invalid target identity or format";
+          preview.className = "font-code-sm text-[11px] min-h-[1rem] " +
+            (res.valid ? "text-secondary" : "text-error");
+        }
+      } catch (_) {
+        if (preview && $("scopeCheckTarget")?.value.trim() === val) {
+          preview.textContent = "Invalid target identity or format";
+          preview.className = "font-code-sm text-[11px] text-error min-h-[1rem]";
+        }
+      }
+    }, 120);
+  });
   $("scopeCheckTarget")?.addEventListener("keydown", event => {
     if (event.key === "Enter") $("runScopeCheckBtn")?.click();
   });
+
   $("copyCliBtn")?.addEventListener("click", async () => {
     const target = ruleList("in_scope")[0];
     if (!target) { say("Add an in-scope rule before copying a scope-check command.", false); return; }

@@ -154,6 +154,7 @@ def test_lab_critical_impact_requires_exact_persisted_plan_approval(
     plan = WorkflowPlan("lab-mission", (task,), metadata={
         "provider_bindings": {task.id: {
             "provider_id": provider.PROVIDER_ID,
+            "provider_version": provider.manifest.provider_version,
             "manifest_fingerprint": provider.manifest.fingerprint,
         }},
     })
@@ -206,6 +207,78 @@ async def test_lab_access_does_not_reuse_a_preexisting_matching_session(
     assert "msf-remote-23" in " ".join(
         line["text"] for line in store.get(row["id"])["lines"]
     )
+
+
+@pytest.mark.asyncio
+async def test_lab_access_cancellation_waits_for_rpc_job_id_then_cleans(
+    lab_provider, monkeypatch,
+):
+    import asyncio
+    import threading
+
+    provider, store, msf = lab_provider
+    rpc_started = threading.Event()
+    release_rpc = threading.Event()
+    execute_rpc = msf.execute_rpc
+
+    def delayed_execute_rpc(*args, **kwargs):
+        rpc_started.set()
+        assert release_rpc.wait(timeout=3)
+        return execute_rpc(*args, **kwargs)
+
+    monkeypatch.setattr(msf, "execute_rpc", delayed_execute_rpc)
+    dispatch = asyncio.create_task(provider.dispatch(_task()))
+    assert await asyncio.wait_for(asyncio.to_thread(rpc_started.wait, 2), timeout=3)
+    dispatch.cancel()
+    await asyncio.sleep(0.02)
+    release_rpc.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await dispatch
+
+    assert msf.stopped_jobs == ["msf-remote-23"]
+    assert msf.stopped == ["7"]
+    row = store.history(limit=10)[0]
+    assert row["status"] == "failed"
+    lines = " ".join(line["text"] for line in store.get(row["id"])["lines"])
+    assert "dispatch cancelled during Metasploit RPC" in lines
+    assert "cleanup_errors=none" in lines
+
+
+@pytest.mark.asyncio
+async def test_lab_access_cancellation_during_session_poll_cleans_remote_effect(
+    lab_provider, monkeypatch,
+):
+    import asyncio
+
+    provider, store, msf = lab_provider
+    poll_started = asyncio.Event()
+    never = asyncio.Event()
+    real_snapshot = provider._session_snapshot
+    snapshots = 0
+
+    async def block_during_poll():
+        nonlocal snapshots
+        snapshots += 1
+        if snapshots == 2:
+            poll_started.set()
+            await never.wait()
+        return await real_snapshot()
+
+    monkeypatch.setattr(provider, "_session_snapshot", block_during_poll)
+    dispatch = asyncio.create_task(provider.dispatch(_task()))
+    await asyncio.wait_for(poll_started.wait(), timeout=2)
+    dispatch.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await dispatch
+
+    assert msf.stopped_jobs == ["msf-remote-23"]
+    assert msf.stopped == ["7"]
+    row = store.history(limit=10)[0]
+    assert row["status"] == "failed"
+    lines = " ".join(line["text"] for line in store.get(row["id"])["lines"])
+    assert "dispatch cancelled during session polling" in lines
+    assert "cleanup_errors=none" in lines
 
 
 @pytest.mark.asyncio

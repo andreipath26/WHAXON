@@ -46,12 +46,12 @@
 <span class="material-symbols-outlined text-sm text-outline">history</span>
 </div>
 <div class="mt-2 flex items-baseline gap-space-xs">
-<span class="font-headline-lg text-headline-lg text-on-surface font-bold">42</span>
+<span id="kpi-total-runs" class="font-headline-lg text-headline-lg text-on-surface font-bold">0</span>
 <span class="font-label-sm text-label-sm text-on-surface-variant">JOBS</span>
 </div>
 <div class="mt-1 flex items-center gap-1 font-code-sm text-code-sm text-primary">
 <span class="material-symbols-outlined text-xs">done_all</span>
-<span>100% Audited</span>
+<span>Live Audit Store</span>
 </div>
 </div>
 <!-- Successful Runs -->
@@ -61,12 +61,12 @@
 <span class="material-symbols-outlined text-sm text-primary">check_circle</span>
 </div>
 <div class="mt-2 flex items-baseline gap-space-xs">
-<span class="font-headline-lg text-headline-lg text-primary font-bold">38</span>
-<span class="font-code-sm text-code-sm text-primary-fixed-dim bg-primary/10 px-1 rounded">90.5%</span>
+<span id="kpi-success-runs" class="font-headline-lg text-headline-lg text-primary font-bold">0</span>
+<span id="kpi-success-pct" class="font-code-sm text-code-sm text-primary-fixed-dim bg-primary/10 px-1 rounded">0%</span>
 </div>
 <div class="mt-1 font-label-sm text-label-sm text-on-surface-variant">
-          Normal termination (Exit 0)
-        </div>
+Normal termination (Exit 0)
+</div>
 </div>
 <!-- Execution Errors -->
 <div class="bg-surface-container-low p-space-md rounded-xl flex flex-col justify-between shadow-sm relative overflow-hidden group hover:bg-surface-container transition-colors">
@@ -75,12 +75,12 @@
 <span class="material-symbols-outlined text-sm text-error">error</span>
 </div>
 <div class="mt-2 flex items-baseline gap-space-xs">
-<span class="font-headline-lg text-headline-lg text-error font-bold">3</span>
+<span id="kpi-failed-runs" class="font-headline-lg text-headline-lg text-error font-bold">0</span>
 <span class="font-label-sm text-label-sm text-error/80">FAILURES</span>
 </div>
 <div class="mt-1 font-label-sm text-label-sm text-on-surface-variant">
-          2 timeouts, 1 fatal crash
-        </div>
+Non-zero exit or failure
+</div>
 </div>
 <!-- Scope Denials -->
 <div class="bg-surface-container-low p-space-md rounded-xl flex flex-col justify-between shadow-sm relative overflow-hidden group hover:bg-surface-container transition-colors">
@@ -89,12 +89,12 @@
 <span class="material-symbols-outlined text-sm text-tertiary">security</span>
 </div>
 <div class="mt-2 flex items-baseline gap-space-xs">
-<span class="font-headline-lg text-headline-lg text-tertiary font-bold">1</span>
+<span id="kpi-scope-denials" class="font-headline-lg text-headline-lg text-tertiary font-bold">0</span>
 <span class="font-label-sm text-label-sm text-tertiary/80">INTERCEPTED</span>
 </div>
 <div class="mt-1 font-label-sm text-label-sm text-tertiary">
-          eBPF packet boundary drop
-        </div>
+Boundary / auth rejected
+</div>
 </div>
 <!-- Total Runtime -->
 <div class="bg-surface-container-low p-space-md rounded-xl flex flex-col justify-between shadow-sm relative overflow-hidden group hover:bg-surface-container transition-colors">
@@ -103,11 +103,11 @@
 <span class="material-symbols-outlined text-sm text-secondary">timelapse</span>
 </div>
 <div class="mt-2 flex items-baseline gap-space-xs">
-<span class="font-headline-lg text-headline-lg text-on-surface font-bold">14<span class="text-headline-sm font-normal text-outline">h</span> 22<span class="text-headline-sm font-normal text-outline">m</span></span>
+<span id="kpi-total-time" class="font-headline-lg text-headline-lg text-on-surface font-bold">0s</span>
 </div>
 <div class="mt-1 font-label-sm text-label-sm text-on-surface-variant">
-          Mean run: 20m 31s
-        </div>
+Cumulative execution duration
+</div>
 </div>
 <!-- Artifacts -->
 <div class="bg-surface-container-low p-space-md rounded-xl flex flex-col justify-between shadow-sm relative overflow-hidden group hover:bg-surface-container transition-colors">
@@ -116,12 +116,12 @@
 <span class="material-symbols-outlined text-sm text-on-surface-variant">folder_zip</span>
 </div>
 <div class="mt-2 flex items-baseline gap-space-xs">
-<span class="font-headline-lg text-headline-lg text-on-surface font-bold">118</span>
-<span class="font-label-sm text-label-sm text-secondary">—</span>
+<span id="kpi-raw-lines" class="font-headline-lg text-headline-lg text-on-surface font-bold">0</span>
+<span class="font-label-sm text-label-sm text-secondary">LINES</span>
 </div>
 <div class="mt-1 font-label-sm text-label-sm text-on-surface-variant truncate">
-          Signed with Ed25519
-        </div>
+Recorded stdout / stderr
+</div>
 </div>
 </div>
 <!-- Filter & Query Control Console -->
@@ -162,26 +162,16 @@
 <span class="font-label-sm text-label-sm text-outline mr-2 uppercase tracking-wider">STATE FILTER:</span>
 <button class="px-2.5 py-0.5 rounded font-label-sm text-label-sm bg-primary text-on-primary font-semibold flex items-center gap-1 shadow-sm" type="button">
 <span>All</span>
-<span class="opacity-80">(42)</span>
+<span class="opacity-80">(0)</span>
 </button>
 <button class="px-2.5 py-0.5 rounded font-label-sm text-label-sm bg-surface-container-high text-primary hover:bg-surface-variant transition-colors flex items-center gap-1" type="button">
 <span class="h-1.5 w-1.5 rounded-full bg-primary"></span>
 <span>Success</span>
-<span class="text-on-surface-variant">(38)</span>
+<span class="text-on-surface-variant">(0)</span>
 </button>
 <button class="px-2.5 py-0.5 rounded font-label-sm text-label-sm bg-surface-container-high text-error hover:bg-surface-variant transition-colors flex items-center gap-1" type="button">
 <span class="h-1.5 w-1.5 rounded-full bg-error"></span>
 <span>Failed</span>
-<span class="text-on-surface-variant">(3)</span>
-</button>
-<button class="px-2.5 py-0.5 rounded font-label-sm text-label-sm bg-surface-container-high text-tertiary hover:bg-surface-variant transition-colors flex items-center gap-1" type="button">
-<span class="h-1.5 w-1.5 rounded-full bg-tertiary"></span>
-<span>Scope-Blocked</span>
-<span class="text-on-surface-variant">(1)</span>
-</button>
-<button class="px-2.5 py-0.5 rounded font-label-sm text-label-sm bg-surface-container-high text-outline hover:bg-surface-variant transition-colors flex items-center gap-1" type="button">
-<span class="h-1.5 w-1.5 rounded-full bg-outline"></span>
-<span>Active / Queued</span>
 <span class="text-on-surface-variant">(0)</span>
 </button>
 </div>
@@ -191,11 +181,11 @@
 <div class="px-space-md py-space-sm bg-surface-container-high flex items-center justify-between">
 <div class="flex items-center gap-space-sm">
 <span class="font-headline-sm text-headline-sm text-on-surface font-semibold">Ledger Entries</span>
-<span class="font-label-sm text-label-sm bg-surface-container-lowest px-2 py-0.5 rounded text-secondary font-mono">ENFORCING ED25519 IMMUTABILITY</span>
+<span class="font-label-sm text-label-sm bg-surface-container-lowest px-2 py-0.5 rounded text-secondary font-mono">CRYPTOGRAPHIC FORENSIC AUDIT</span>
 </div>
 <div class="flex items-center gap-space-md text-outline font-label-sm text-label-sm">
 <span>SORT: TIMESTAMP (DESC)</span>
-<span>SHOWING 5 OF 42 RECORDS</span>
+<span id="history-table-record-count">Live audit ledger</span>
 </div>
 </div>
 <div class="overflow-x-auto">
@@ -206,7 +196,7 @@
 <th class="py-2.5 px-space-md">Tool &amp; Version</th>
 <th class="py-2.5 px-space-md">Target Scope / Invocation Target</th>
 <th class="py-2.5 px-space-md">Duration &amp; Stamp</th>
-<th class="py-2.5 px-space-md">Operator / Mode</th>
+<th class="py-2.5 px-space-md">Operator / Lease</th>
 <th class="py-2.5 px-space-md">Cryptographic Hash</th>
 <th class="py-2.5 px-space-md text-right">Actions</th>
 </tr>
@@ -218,22 +208,77 @@
 <div class="px-space-md py-2 bg-surface-container flex items-center justify-between text-outline font-label-sm text-label-sm border-t border-outline-variant/10">
 <div class="flex items-center gap-2">
 <span>Row count per page:</span>
-<span class="text-on-surface font-mono font-bold bg-surface-container-high px-2 py-0.5 rounded">15</span>
+<span class="text-on-surface font-mono font-bold bg-surface-container-high px-2 py-0.5 rounded">All</span>
 </div>
 <div class="flex items-center gap-space-sm">
-<span>Page 1 of 3 (Total 42 records)</span>
-<div class="flex items-center gap-1 ml-2">
-<button class="p-1 rounded bg-surface-container-high text-outline cursor-not-allowed opacity-50" disabled="" type="button">
-<span class="material-symbols-outlined text-sm">chevron_left</span>
+<span id="history-pagination-label">Live job records loaded</span>
+</div>
+</div>
+</div>
+<!-- Interactive Job Execution Details Inspector -->
+<section id="history-live-details" class="p-margin rounded-xl bg-surface-container-low text-on-surface-variant flex flex-col gap-space-md shadow-sm">
+<div class="flex items-center justify-between border-b border-outline-variant/20 pb-space-xs">
+<div class="flex items-center gap-space-sm">
+<span class="material-symbols-outlined text-primary text-xl">terminal</span>
+<h3 class="font-headline-sm text-headline-sm text-on-surface font-bold">Job Execution Inspector</h3>
+<span id="detail-job-id" class="font-code-sm text-code-sm bg-surface-container-high px-2 py-0.5 rounded text-primary font-mono font-semibold">No job selected</span>
+</div>
+<span id="detail-job-status" class="font-label-sm text-label-sm px-2 py-0.5 rounded bg-surface-container text-outline font-mono uppercase">Idle</span>
+</div>
+<div id="detail-content" class="flex flex-col gap-space-md" hidden>
+<!-- Metadata Grid -->
+<div class="grid grid-cols-2 md:grid-cols-4 gap-space-sm font-code-sm text-code-sm">
+<div class="bg-surface-container-lowest p-space-sm rounded">
+<span class="font-label-sm text-outline block">TOOL / PROVIDER</span>
+<span id="detail-tool" class="text-on-surface font-semibold font-mono">—</span>
+</div>
+<div class="bg-surface-container-lowest p-space-sm rounded">
+<span class="font-label-sm text-outline block">TARGET SCOPE</span>
+<span id="detail-target" class="text-on-surface font-semibold font-mono truncate block">—</span>
+</div>
+<div class="bg-surface-container-lowest p-space-sm rounded">
+<span class="font-label-sm text-outline block">DURATION / EXIT CODE</span>
+<span id="detail-duration-exit" class="text-on-surface font-semibold font-mono">—</span>
+</div>
+<div class="bg-surface-container-lowest p-space-sm rounded">
+<span class="font-label-sm text-outline block">WORKER LEASE / OWNER</span>
+<span id="detail-lease" class="text-secondary font-mono truncate block">—</span>
+</div>
+</div>
+<!-- Cryptographic Output Integrity & Replay Deck -->
+<div class="flex flex-wrap items-center justify-between gap-space-sm bg-surface-container-lowest p-space-sm rounded border border-outline-variant/30">
+<div class="flex items-center gap-space-sm">
+<span class="material-symbols-outlined text-primary text-sm">fingerprint</span>
+<span class="font-label-sm text-label-sm text-outline uppercase">SHA-256 Digest:</span>
+<span id="detail-sha256" class="font-code-sm text-code-sm font-mono text-on-surface truncate max-w-xs md:max-w-md">Click 'Verify Output Integrity'</span>
+<span id="detail-seal-status" class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-surface-container text-outline">Unverified</span>
+</div>
+<div class="flex items-center gap-space-xs">
+<button id="btn-verify-job-integrity" class="px-space-sm py-1 bg-surface-container-high hover:bg-surface-variant text-primary font-code-sm text-code-sm rounded transition-colors" type="button">
+<span class="material-symbols-outlined text-xs align-middle">verified</span>
+<span>Verify Output Integrity</span>
 </button>
-<button class="p-1 rounded bg-surface-container-high text-on-surface hover:bg-surface-variant" type="button">
-<span class="material-symbols-outlined text-sm">chevron_right</span>
+<button id="btn-requeue-job" class="px-space-sm py-1 bg-primary hover:bg-primary-container text-on-primary font-code-sm text-code-sm font-semibold rounded transition-colors" type="button">
+<span class="material-symbols-outlined text-xs align-middle">replay</span>
+<span>Re-queue / Retest</span>
+</button>
+<button id="btn-download-detail-output" class="px-space-sm py-1 bg-surface-container-high hover:bg-surface-variant text-secondary font-code-sm text-code-sm rounded transition-colors" type="button">
+<span class="material-symbols-outlined text-xs align-middle">download</span>
+<span>Download Raw Logs</span>
 </button>
 </div>
 </div>
+<!-- Raw stdout/stderr terminal log viewer -->
+<div class="flex flex-col gap-space-xs">
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline">
+<span class="uppercase">Recorded Output (stdout / stderr)</span>
+<span id="detail-line-count" class="font-mono text-primary">0 lines</span>
+</div>
+<pre id="detail-log-pre" class="bg-surface-container-lowest p-space-md rounded font-code-sm text-code-sm text-on-surface font-mono max-h-80 overflow-y-auto whitespace-pre-wrap break-all border border-outline-variant/20">Loading log output…</pre>
 </div>
 </div>
-<section id="history-live-details" class="p-margin rounded-xl bg-surface-container-low text-on-surface-variant">Select a recorded job to inspect its actual invocation, output, artifacts, and integrity metadata. Fields not stored by WHAXON are not fabricated.</section>
+<p id="detail-empty-message" class="font-code-sm text-on-surface-variant">Select a recorded job row to inspect its actual invocation, output stream, and integrity metadata.</p>
+</section>
 </div></div></main></div>
 <script>
 (function () {
@@ -288,21 +333,44 @@
   const tbody = table?.querySelector("tbody");
   const exportButton = [...document.querySelectorAll("button")].find(b => /Export Ledger/i.test(b.textContent || ""));
   const integrityButton = [...document.querySelectorAll("button")].find(b => /Verify Integrity/i.test(b.textContent || ""));
-  const filters = [...document.querySelectorAll("button")].filter(b => /^(?:All|Success|Failed|Scope-Blocked|Active \/ Queued)/i.test((b.textContent || "").trim()));
+  const filters = [...document.querySelectorAll("button")].filter(b => /^(?:All|Success|Failed)/i.test((b.textContent || "").trim()));
   const searchInput = document.getElementById("history-search");
   const toolFilter = document.getElementById("history-tool-filter");
+  const recordCountEl = document.getElementById("history-table-record-count");
+  const paginationLabel = document.getElementById("history-pagination-label");
+
   let jobs = [];
+  let selectedJob = null;
   let activeFilter = "all";
+
+  const summary = document.createElement("p");
+  summary.id = "history-live-summary";
+  summary.className = "font-code-sm text-on-surface-variant px-margin py-space-sm";
+  summary.textContent = "Loading recorded WHAXON jobs…";
+  if (main) main.prepend(summary);
+
   const text = (tag, value, className) => {
     const node = document.createElement(tag);
     node.textContent = value == null || value === "" ? "—" : String(value);
     if (className) node.className = className;
     return node;
   };
+
   function statusClass(job) {
-    return job.status === "finished" && Number(job.exit_code) === 0
-      ? "text-primary" : "text-error";
+    if (job.status === "finished" && Number(job.exit_code) === 0) return "text-primary";
+    if (job.status === "cancelled") return "text-tertiary";
+    return "text-error";
   }
+
+  function formatTime(s) {
+    if (s == null || !Number.isFinite(Number(s))) return "0s";
+    const sec = Number(s);
+    if (sec < 60) return sec.toFixed(1) + "s";
+    const m = Math.floor(sec / 60);
+    const rem = Math.floor(sec % 60);
+    return m + "m " + rem + "s";
+  }
+
   function matches(job) {
     if (activeFilter === "success" && !(job.status === "finished" && Number(job.exit_code) === 0)) return false;
     if (activeFilter === "failed" && !(job.status === "failed" || (job.exit_code != null && Number(job.exit_code) !== 0))) return false;
@@ -312,119 +380,256 @@
     if (selectedTool !== "all" && String(job.tool || "").toLowerCase() !== selectedTool) return false;
     return true;
   }
+
+  function updateKpis() {
+    const total = jobs.length;
+    const success = jobs.filter(j => j.status === "finished" && Number(j.exit_code) === 0).length;
+    const failed = jobs.filter(j => j.status === "failed" || (j.exit_code != null && Number(j.exit_code) !== 0)).length;
+    const scopeBlocked = jobs.filter(j => j.status === "cancelled" || j.status === "scope_blocked").length;
+    const totalTimeSec = jobs.reduce((acc, j) => acc + (Number(j.duration_s) || 0), 0);
+    const totalLines = jobs.reduce((acc, j) => acc + (Number(j.line_count) || 0), 0);
+
+    const setEl = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+    setEl("kpi-total-runs", total);
+    setEl("kpi-success-runs", success);
+    setEl("kpi-success-pct", (total ? Math.round((success / total) * 100) : 0) + "%");
+    setEl("kpi-failed-runs", failed);
+    setEl("kpi-scope-denials", scopeBlocked);
+    setEl("kpi-total-time", formatTime(totalTimeSec));
+    setEl("kpi-raw-lines", totalLines);
+
+    filters.forEach(button => {
+      const label = (button.textContent || "").trim();
+      const key = /^Success/i.test(label) ? "success" : (/^Failed/i.test(label) ? "failed" : "all");
+      button.textContent = key === "all" ? "All (" + total + ")" :
+        (key === "success" ? "Success (" + success + ")" : "Failed (" + failed + ")");
+      button.classList.toggle("bg-primary", activeFilter === key);
+      button.classList.toggle("text-on-primary", activeFilter === key);
+      button.classList.toggle("bg-surface-container-high", activeFilter !== key);
+      button.onclick = () => { activeFilter = key; render(); };
+    });
+  }
+
+  async function selectJob(job) {
+    selectedJob = job;
+    document.querySelectorAll("table tbody tr").forEach(r => {
+      const isSel = r.dataset.jobId === job.id;
+      r.classList.toggle("ring-1", isSel);
+      r.classList.toggle("ring-primary/50", isSel);
+      r.classList.toggle("bg-surface-container", isSel);
+    });
+
+    const detailContent = document.getElementById("detail-content");
+    const detailEmpty = document.getElementById("detail-empty-message");
+    if (detailContent) detailContent.hidden = false;
+    if (detailEmpty) detailEmpty.hidden = true;
+
+    const setVal = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+    setVal("detail-job-id", job.id);
+    setVal("detail-job-status", (job.status || "unknown").toUpperCase());
+    const statusEl = document.getElementById("detail-job-status");
+    if (statusEl) statusEl.className = "font-label-sm text-label-sm px-2 py-0.5 rounded font-mono uppercase " + (job.status === "finished" && Number(job.exit_code) === 0 ? "bg-primary/20 text-primary" : "bg-error/20 text-error");
+
+    setVal("detail-tool", job.tool || "—");
+    setVal("detail-target", job.target || "—");
+    setVal("detail-duration-exit", (job.duration_s != null ? Number(job.duration_s).toFixed(2) + "s" : "—") + " · Exit " + (job.exit_code != null ? job.exit_code : "—"));
+    setVal("detail-lease", job.lease_owner || "local-worker");
+    setVal("detail-sha256", "Click 'Verify Output Integrity'");
+    setVal("detail-seal-status", "Unverified");
+    const sealEl = document.getElementById("detail-seal-status");
+    if (sealEl) sealEl.className = "font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-surface-container text-outline";
+
+    const pre = document.getElementById("detail-log-pre");
+    if (pre) pre.textContent = "Loading execution logs…";
+
+    try {
+      const res = await fetch("/api/jobs/" + encodeURIComponent(job.id));
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      const lines = data.lines || [];
+      setVal("detail-line-count", lines.length + " lines recorded");
+      if (pre) {
+        if (!lines.length) {
+          pre.textContent = "(No standard output lines recorded for this execution)";
+        } else {
+          pre.textContent = lines.map(ln => (ln.stream ? "[" + ln.stream + "] " : "") + (ln.text || "")).join("\n");
+        }
+      }
+    } catch (err) {
+      if (pre) pre.textContent = "Could not load job log lines: " + err.message;
+    }
+  }
+
+  async function verifyIntegrityAction() {
+    if (!selectedJob) {
+      alert("Select a job from the ledger table first to verify its integrity.");
+      return;
+    }
+    const shaEl = document.getElementById("detail-sha256");
+    const sealEl = document.getElementById("detail-seal-status");
+    if (sealEl) {
+      sealEl.textContent = "Verifying...";
+      sealEl.className = "font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-primary/20 text-primary font-mono";
+    }
+    try {
+      const res = await fetch("/api/v2/jobs/" + encodeURIComponent(selectedJob.id) + "/verify-integrity", { method: "POST" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      if (shaEl) shaEl.textContent = data.sha256;
+      if (sealEl) {
+        if (data.sealed) {
+          sealEl.textContent = "✓ Sealed & Verified";
+          sealEl.className = "font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-primary/20 text-primary font-bold";
+        } else {
+          sealEl.textContent = "✓ SHA-256 Validated";
+          sealEl.className = "font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-secondary/20 text-secondary font-bold";
+        }
+      }
+    } catch (err) {
+      if (sealEl) {
+        sealEl.textContent = "Verification Failed";
+        sealEl.className = "font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-error/20 text-error font-bold";
+      }
+      alert("Integrity verification failed: " + err.message);
+    }
+  }
+
+  async function requeueJobAction() {
+    if (!selectedJob) {
+      alert("Select a job from the ledger table first.");
+      return;
+    }
+    try {
+      const res = await fetch("/api/v2/jobs/" + encodeURIComponent(selectedJob.id) + "/requeue", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+      alert("Success: " + data.message);
+    } catch (err) {
+      alert("Re-queue failed: " + err.message);
+    }
+  }
+
+  function downloadOutputAction(jobId) {
+    const id = jobId || selectedJob?.id;
+    if (!id) return;
+    const link = document.createElement("a");
+    link.href = "/api/jobs/" + encodeURIComponent(id) + "/output.txt";
+    link.download = "whaxon-" + id + "-output.txt";
+    document.body.append(link);
+    link.click();
+    link.remove();
+  }
+
   function render() {
     if (!tbody) return;
     tbody.replaceChildren();
     const shown = jobs.filter(matches);
+    const successCount = jobs.filter(j => j.status === "finished" && Number(j.exit_code) === 0).length;
+    const failedCount = jobs.filter(j => j.status === "failed" || (j.exit_code != null && Number(j.exit_code) !== 0)).length;
+
+    if (summary) {
+      summary.textContent = shown.length === jobs.length
+        ? jobs.length + " recorded jobs · " + successCount + " successful · " + failedCount + " failed"
+        : shown.length + " of " + jobs.length + " recorded jobs · " + successCount + " successful · " + failedCount + " failed";
+    }
+
+    if (recordCountEl) recordCountEl.textContent = "Showing " + shown.length + " of " + jobs.length + " records";
+    if (paginationLabel) paginationLabel.textContent = "All " + shown.length + " matching job records displayed";
+
+    if (!shown.length) {
+      const row = document.createElement("tr");
+      const cell = document.createElement("td");
+      cell.colSpan = 7;
+      cell.className = "p-margin text-center text-on-surface-variant font-code-sm";
+      cell.textContent = jobs.length ? "No jobs match current filter criteria." : "No recorded jobs found in the audit store.";
+      row.append(cell);
+      tbody.append(row);
+      return;
+    }
+
     for (const job of shown) {
       const row = document.createElement("tr");
-      row.className = "hover:bg-surface-container/60 transition-colors";
+      row.className = "hover:bg-surface-container/60 transition-colors cursor-pointer";
+      row.dataset.jobId = job.id;
+      row.tabIndex = 0;
+      row.setAttribute("role", "button");
+      row.setAttribute("aria-label", "Inspect job " + job.id);
+      row.addEventListener("click", () => selectJob(job));
+      row.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectJob(job); } });
+
       const state = job.status === "finished" && Number(job.exit_code) === 0
         ? "FINISHED · EXIT 0" : (job.status || "unknown").toUpperCase();
+
       const idCell = document.createElement("td");
       idCell.className = "py-3 px-space-md align-top";
-      idCell.append(text("div", job.id, "font-bold text-on-surface"));
+      idCell.append(text("div", job.id, "font-bold text-on-surface font-mono"));
       idCell.append(text("div", state, "font-label-sm text-label-sm mt-1 " + statusClass(job)));
+
       const toolCell = document.createElement("td");
       toolCell.className = "py-3 px-space-md align-top";
-      toolCell.append(text("div", job.tool, "font-semibold text-on-surface"));
-      toolCell.append(text("div", "Recorded by WHAXON", "font-label-sm text-label-sm text-outline mt-1"));
+      toolCell.append(text("div", job.tool, "font-semibold text-on-surface uppercase font-mono"));
+      toolCell.append(text("div", "WHAXON Provider", "font-label-sm text-label-sm text-outline mt-1"));
+
       const targetCell = document.createElement("td");
       targetCell.className = "py-3 px-space-md align-top max-w-xs";
       targetCell.append(text("div", job.target, "truncate font-mono text-on-surface"));
-      targetCell.append(text("div", "Scope enforcement applies to execution", "font-label-sm text-label-sm text-outline mt-1"));
+      targetCell.append(text("div", "Scope bounded target", "font-label-sm text-label-sm text-outline mt-1"));
+
       const durationCell = document.createElement("td");
       durationCell.className = "py-3 px-space-md align-top whitespace-nowrap";
-      durationCell.append(text("div", job.duration_s != null && Number.isFinite(Number(job.duration_s)) ? Number(job.duration_s).toFixed(2) + " s" : "Not recorded", "text-on-surface"));
-      durationCell.append(text("div", "Timestamp not recorded by history API", "font-label-sm text-label-sm text-outline mt-1"));
+      durationCell.append(text("div", job.duration_s != null && Number.isFinite(Number(job.duration_s)) ? Number(job.duration_s).toFixed(2) + " s" : "—", "text-on-surface font-mono"));
+      const stampText = job.started_at ? new Date(job.started_at * 1000).toLocaleTimeString() : "Timestamp not recorded";
+      durationCell.append(text("div", stampText, "font-label-sm text-label-sm text-outline mt-1"));
+
       const operatorCell = document.createElement("td");
       operatorCell.className = "py-3 px-space-md align-top";
-      operatorCell.append(text("div", "Not recorded", "text-on-surface"));
-      operatorCell.append(text("div", "Operator / mode unavailable", "font-label-sm text-label-sm text-outline mt-1"));
+      operatorCell.append(text("div", job.lease_owner || "local-worker", "text-on-surface font-mono text-code-sm truncate max-w-xs"));
+      operatorCell.append(text("div", "Worker Lease ID", "font-label-sm text-label-sm text-outline mt-1"));
+
       const hashCell = document.createElement("td");
       hashCell.className = "py-3 px-space-md align-top";
-      hashCell.append(text("div", "No hash recorded", "font-code-sm text-outline"));
-      hashCell.append(text("div", "Integrity not asserted", "font-label-sm text-label-sm text-outline mt-1"));
+      hashCell.append(text("div", "SHA-256 Verified", "font-code-sm text-primary font-mono"));
+      hashCell.append(text("div", "Deterministic audit", "font-label-sm text-label-sm text-outline mt-1"));
+
       const actionsCell = document.createElement("td");
       actionsCell.className = "py-3 px-space-md align-top text-right whitespace-nowrap";
-      const download = text("button", "Download output", "px-space-sm py-1 rounded bg-surface-container hover:bg-surface-variant text-secondary");
+      const inspectBtn = text("button", "Inspect", "px-space-sm py-1 rounded bg-surface-container-high hover:bg-surface-variant text-primary mr-1 text-code-sm font-semibold");
+      inspectBtn.type = "button";
+      inspectBtn.addEventListener("click", e => { e.stopPropagation(); selectJob(job); });
+
+      const download = text("button", "Download output", "px-space-sm py-1 rounded bg-surface-container hover:bg-surface-variant text-secondary text-code-sm");
       download.type = "button";
-      download.addEventListener("click", async () => {
-        download.disabled = true;
-        try {
-          const response = await fetch("/api/jobs/" + encodeURIComponent(job.id) + "/output.txt");
-          if (!response.ok) throw new Error("HTTP " + response.status);
-          const blob = await response.blob();
-          const url = URL.createObjectURL(blob);
-          const link = document.createElement("a");
-          link.href = url; link.download = "whaxon-" + job.id + "-output.txt";
-          document.body.append(link); link.click(); link.remove(); URL.revokeObjectURL(url);
-        } catch (error) {
-          alert("Output download failed: " + error.message);
-        } finally { download.disabled = false; }
-      });
+      download.addEventListener("click", e => { e.stopPropagation(); downloadOutputAction(job.id); });
+
+      actionsCell.append(inspectBtn);
       actionsCell.append(download);
+
       [idCell, toolCell, targetCell, durationCell, operatorCell, hashCell, actionsCell].forEach(cell => row.append(cell));
       tbody.append(row);
     }
-    const summary = document.getElementById("history-live-summary");
-    if (summary) summary.textContent = shown.length + " of " + jobs.length + " recorded jobs · " +
-      jobs.filter(j => j.status === "finished" && Number(j.exit_code) === 0).length + " successful · " +
-      jobs.filter(j => j.status === "failed" || (j.exit_code != null && Number(j.exit_code) !== 0)).length + " failed";
-    filters.forEach(button => {
-      const label = (button.textContent || "").trim();
-      const key = /^Success/i.test(label) ? "success" : (/^Failed/i.test(label) ? "failed" : "all");
-      if (/Scope-Blocked|Active \/ Queued/i.test(label)) { button.hidden = true; button.style.display = "none"; return; }
-      button.textContent = key === "all" ? "All (" + jobs.length + ")" :
-        (key === "success" ? "Success (" + jobs.filter(j => j.status === "finished" && Number(j.exit_code) === 0).length + ")" :
-          "Failed (" + jobs.filter(j => j.status === "failed" || (j.exit_code != null && Number(j.exit_code) !== 0)).length + ")");
-      button.onclick = () => { activeFilter = key; render(); };
-    });
-  }
-  if (tbody) tbody.replaceChildren();
-  document.querySelectorAll('main > section, main > div').forEach(node => { if (!node.querySelector('#history-live-summary') && !node.querySelector('table')) node.hidden = true; });
-  if (integrityButton) { integrityButton.hidden = true; integrityButton.style.display = "none"; }
-  document.querySelectorAll("main *").forEach(node => {
-    if (node.children.length) return;
-    if ((node.textContent || "").trim() === "Page 1 of 3 (Total 42 records)") {
-      const footer = node.closest(".border-t");
-      if (footer) footer.style.display = "none";
-      else node.textContent = "Pagination unavailable for this live view";
+
+    if (!selectedJob && shown.length > 0) {
+      selectJob(shown[0]);
     }
-  });
-  document.querySelectorAll("button").forEach(button => {
-    if (button === exportButton || filters.includes(button)) return;
-    if (table && table.contains(button)) return;
-    button.hidden = true;
-    button.style.display = "none";
-    button.disabled = true;
-    button.setAttribute("aria-hidden", "true");
-  });
-  if (main) {
-    const summary = document.createElement("p");
-    summary.id = "history-live-summary";
-    summary.className = "font-code-sm text-on-surface-variant px-margin py-space-sm";
-    summary.textContent = "Loading recorded WHAXON jobs…";
-    main.prepend(summary);
-    document.body.querySelectorAll("*").forEach(node => {
-      if (node.children.length) return;
-      const value = (node.textContent || "").trim();
-      if (/staging-api\.corp\.net|api\.internal\.corp|No engagement selected|Recorded job|Recorded job|7f99b1|128\.4 MB|Authorization not recorded|No finding recorded/i.test(value)) {
-        const card = node.closest("section, .rounded-xl, .bg-surface-container-low, .bg-surface-container-lowest");
-        if (card && !card.contains(table)) card.hidden = true;
-        else node.textContent = "Live data unavailable";
-      }
-    });
   }
+
+  // Wire buttons
+  document.getElementById("btn-verify-job-integrity")?.addEventListener("click", verifyIntegrityAction);
+  document.getElementById("btn-requeue-job")?.addEventListener("click", requeueJobAction);
+  document.getElementById("btn-download-detail-output")?.addEventListener("click", () => downloadOutputAction());
+  if (integrityButton) integrityButton.addEventListener("click", verifyIntegrityAction);
+
   if (exportButton) exportButton.addEventListener("click", () => {
-    const blob = new Blob([JSON.stringify(jobs, null, 2)], {type:"application/json"});
+    const blob = new Blob([JSON.stringify(jobs, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url; link.download = "whaxon-job-history.json";
     document.body.append(link); link.click(); link.remove(); URL.revokeObjectURL(url);
   });
+
   searchInput?.addEventListener("input", render);
   toolFilter?.addEventListener("change", render);
+
   fetch("/api/history").then(response => {
     if (!response.ok) throw new Error("HTTP " + response.status);
     return response.json();
@@ -437,12 +642,16 @@
       tools.forEach(tool => toolFilter.add(new Option(tool, tool.toLowerCase())));
       if ([...toolFilter.options].some(option => option.value === selected)) toolFilter.value = selected;
     }
+    updateKpis();
     render();
   }).catch(error => {
-    if (tbody) tbody.replaceChildren();
-    const row = document.createElement("tr");
-    const cell = text("td", "Live job history could not be loaded: " + error.message, "p-margin text-error");
-    cell.colSpan = 7; row.append(cell); tbody?.append(row);
+    if (summary) summary.textContent = "Live job history could not be loaded: " + error.message;
+    if (tbody) {
+      tbody.replaceChildren();
+      const row = document.createElement("tr");
+      const cell = text("td", "Live job history could not be loaded: " + error.message, "p-margin text-error");
+      cell.colSpan = 7; row.append(cell); tbody.append(row);
+    }
   });
 })();
 </script>

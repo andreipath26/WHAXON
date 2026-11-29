@@ -129,3 +129,24 @@ def test_retest_cli_blocks_legacy_execution_by_default(tmp_path, monkeypatch, ca
     assert "no request was sent" in capsys.readouterr().err
     assert core.store.get_findings("job1")[0]["verification_status"] == "verified"
 
+
+def test_revalidate_handles_unknown_status_and_exceptions_conservatively():
+    v = Validator(PAYLOAD_DIR)
+    f = Finding(kind="sqli", severity="high", source="test", data={"parameter": "id"}, raw_line="test")
+
+    # Injected unknown status
+    v.validate = lambda finding, target_url=None: ("unrecognized_status", "unexpected engine verdict")
+    status, reason = v.revalidate(f, target_url="http://127.0.0.1:8080/test")
+    assert status == "inconclusive"
+    assert "unexpected revalidation status (unrecognized_status)" in reason
+
+    # Injected exception
+    def crash_validate(finding, target_url=None):
+        raise RuntimeError("simulated parser fault")
+
+    v.validate = crash_validate
+    status, reason = v.revalidate(f, target_url="http://127.0.0.1:8080/test")
+    assert status == "inconclusive"
+    assert "revalidation failed safely: simulated parser fault" in reason
+
+

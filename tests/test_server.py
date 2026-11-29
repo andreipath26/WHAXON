@@ -226,6 +226,58 @@ def test_job_findings(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------- /api/report
 
+def test_ui_v2_findings_endpoint_returns_stable_pages_without_report_enrichment(
+    tmp_path, monkeypatch,
+):
+    app, core = _make_app(tmp_path, monkeypatch)
+    for index in range(3):
+        _seed_job(
+            core, f"page-job-{index}",
+            findings=[_finding(port=8000 + index)],
+        )
+    conn = core.store._conn()
+    try:
+        conn.executemany(
+            "UPDATE jobs SET started_at=? WHERE id=?",
+            [(float(index), f"page-job-{index}") for index in range(3)],
+        )
+    finally:
+        conn.close()
+
+    def report_must_not_run(*_args, **_kwargs):
+        raise AssertionError("findings projection must not build a full report")
+
+    def separate_findings_read_must_not_run(*_args, **_kwargs):
+        raise AssertionError("page findings must come from the history snapshot")
+
+    monkeypatch.setattr("whaxon.core.report._load", report_must_not_run)
+    monkeypatch.setattr(core.store, "get_findings", separate_findings_read_must_not_run)
+    client = app.test_client()
+    first = client.get("/api/ui-v2/findings?limit=2&offset=0")
+    assert first.status_code == 200
+    first_data = first.get_json()
+    assert [entry["job"]["id"] for entry in first_data["jobs"]] == [
+        "page-job-2", "page-job-1",
+    ]
+    assert first_data["page"] == {
+        "limit": 2, "offset": 0, "total_jobs": 3, "returned_jobs": 2,
+        "total_findings": 3, "returned_findings": 2, "has_more": True,
+        "next_offset": 2,
+    }
+
+    second = client.get("/api/ui-v2/findings?limit=2&offset=2")
+    assert second.status_code == 200
+    second_data = second.get_json()
+    assert [entry["job"]["id"] for entry in second_data["jobs"]] == ["page-job-0"]
+    assert second_data["page"]["has_more"] is False
+    assert second_data["page"]["next_offset"] is None
+
+    for query in (
+        "limit=0", "limit=501", "limit=1&limit=2", "offset=-1", "offset=1&offset=2",
+        "limit=" + "9" * 5000, "offset=" + "9" * 11,
+    ):
+        assert client.get("/api/ui-v2/findings?" + query).status_code == 400
+
 def test_report_md(tmp_path, monkeypatch):
     app, core = _make_app(tmp_path, monkeypatch)
     _seed_job(core, "j1", findings=[_finding()])
@@ -526,8 +578,8 @@ def test_run_defaults_to_v2_plan_response_and_ignores_json_opt_in(tmp_path, monk
     assert submitted == []
 
 
-def test_run_legacy_execution_requires_server_operator_opt_in(tmp_path, monkeypatch):
-    """Only the server-side operator setting can retain the compatibility path."""
+def test_run_legacy_operator_opt_in_cannot_reopen_retired_route(tmp_path, monkeypatch):
+    """A stale opt-in cannot dispatch through the retired direct-execution path."""
     from types import SimpleNamespace
 
     monkeypatch.setenv("WHAXON_LEGACY_TOOL_EXECUTION_ENABLED", "true")
@@ -547,9 +599,45 @@ def test_run_legacy_execution_requires_server_operator_opt_in(tmp_path, monkeypa
         json={"tool_id": "echo", "target": "127.0.0.1"},
     )
 
-    assert response.status_code == 202
-    assert response.get_json()["job_id"]
-    assert len(submitted) == 1
+    assert response.status_code == 410
+    payload = response.get_json()
+    assert payload["legacy_execution_enabled"] is False
+    assert payload["v2_proposal_endpoint"] == "/api/v2/workflow-proposals"
+    assert payload["approval_granted"] is False
+    assert payload["execution_submitted"] is False
+    assert submitted == []
+
+
+def test_run_legacy_opt_in_does_not_override_scope_denial(tmp_path, monkeypatch):
+    """An operator legacy flag cannot authorize an out-of-scope request."""
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("WHAXON_LEGACY_TOOL_EXECUTION_ENABLED", "true")
+    app, core = _make_app(tmp_path, monkeypatch)
+    client = app.test_client()
+    submitted = []
+    monkeypatch.setattr(
+        core.scope,
+        "check",
+        lambda target: SimpleNamespace(
+            allowed=False,
+            reason="target is not in scope",
+            matched_rule=None,
+        ),
+    )
+    monkeypatch.setattr(core.catalog, "get", lambda tool_id: object())
+    monkeypatch.setattr(AsyncRunner, "submit", lambda self, task: submitted.append(task))
+
+    before = core.store.history()
+    response = client.post(
+        "/api/run",
+        json={"tool_id": "nmap", "target": "198.51.100.25"},
+    )
+
+    assert response.status_code == 403
+    assert "out of scope" in response.get_json()["error"]
+    assert core.store.history() == before
+    assert submitted == []
 
 
 def test_run_refuses_to_start_when_scope_check_raises(tmp_path, monkeypatch):
@@ -705,8 +793,9 @@ def test_web_validation_refuses_out_of_scope_job_target(tmp_path, monkeypatch):
         "/api/validate/outside/0",
         environ_base={"REMOTE_ADDR": "127.0.0.1"},
     )
-    assert response.status_code == 403
-    assert "out of scope" in response.get_json()["error"].lower()
+    assert response.status_code == 410
+    assert response.get_json()["legacy_validation_enabled"] is False
+    assert response.get_json()["replay_attempted"] is False
 
 
 def test_legacy_validation_api_is_default_denied_before_read_or_replay(tmp_path, monkeypatch):
@@ -730,32 +819,42 @@ def test_legacy_validation_api_is_default_denied_before_read_or_replay(tmp_path,
     assert read_findings("j1")[0]["verification_status"] == "candidate"
 
 
-def test_legacy_validation_api_runs_only_with_explicit_opt_in(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
+def test_stale_legacy_validation_flag_cannot_read_or_replay(tmp_path, monkeypatch):
     from whaxon.core.validator import Validator
 
     monkeypatch.setenv("WHAXON_LEGACY_VALIDATION_ENABLED", "true")
     app, core = _make_app(tmp_path, monkeypatch)
     _seed_job(core, findings=[_finding(kind="sqli")])
+    core.store.update_verification("j1", 0, "verified", by="test", reason="seeded proof")
+    calls = []
+    read_findings = core.store.get_findings
     monkeypatch.setattr(
-        core.scope, "check",
-        lambda target: SimpleNamespace(allowed=True, reason="in scope", matched_rule="test"),
+        core.store, "get_findings",
+        lambda *_: calls.append("read") or [],
     )
-    replayed = []
     monkeypatch.setattr(
         Validator, "validate",
-        lambda _self, finding, target_url=None: (
-            replayed.append((finding.kind, target_url)) or ("verified", "synthetic proof")
-        ),
+        lambda *_a, **_k: calls.append("validate"),
+    )
+    monkeypatch.setattr(
+        Validator, "revalidate",
+        lambda *_a, **_k: calls.append("retest"),
     )
 
-    response = app.test_client().post("/api/validate/j1/0")
+    client = app.test_client()
+    responses = [
+        client.post("/api/validate/j1/0"),
+        client.post("/api/retest/j1/0"),
+    ]
 
-    assert response.status_code == 200
-    assert response.get_json() == {"status": "verified", "reason": "synthetic proof"}
-    assert replayed == [("sqli", "http://10.0.0.5")]
-    assert core.store.get_findings("j1")[0]["verification_status"] == "verified"
+    assert [response.status_code for response in responses] == [410, 410]
+    for response in responses:
+        body = response.get_json()
+        assert body["legacy_validation_enabled"] is False
+        assert body["approval_granted"] is False
+        assert body["replay_attempted"] is False
+    assert calls == []
+    assert read_findings("j1")[0]["verification_status"] == "verified"
 
 
 def test_legacy_retest_api_is_default_denied_before_read_or_replay(tmp_path, monkeypatch):
@@ -848,26 +947,7 @@ def test_evidence_download_rejects_path_traversal(tmp_path, monkeypatch):
     assert response.status_code == 403
     assert response.get_json()["error"] == "unsafe evidence path"
 
-def test_msf_session_exec_refuses_out_of_scope_session(tmp_path, monkeypatch):
-    monkeypatch.setenv("WHAXON_LEGACY_MSF_EXECUTION_ENABLED", "true")
-    app, core = _make_app(tmp_path, monkeypatch)
-    monkeypatch.setattr(core.msf, "is_up", lambda: True)
-    monkeypatch.setattr(core.msf, "sessions", lambda: {
-        "9": {"target_host": "8.8.8.8", "type": "shell"}
-    })
-    executed = []
-    monkeypatch.setattr(core.msf, "session_exec", lambda *a, **kw: executed.append(a))
-
-    response = app.test_client().post(
-        "/api/msf/sessions/9/exec",
-        json={"command": "id"},
-        environ_base={"REMOTE_ADDR": "127.0.0.1"},
-    )
-    assert response.status_code == 403
-    assert executed == []
-
-
-def test_msf_port_forward_refuses_out_of_scope_destination(tmp_path, monkeypatch):
+def test_legacy_msf_routes_stay_blocked_with_stale_opt_in(tmp_path, monkeypatch):
     from whaxon.core import portfwd
 
     monkeypatch.setenv("WHAXON_LEGACY_MSF_EXECUTION_ENABLED", "true")
@@ -876,28 +956,35 @@ def test_msf_port_forward_refuses_out_of_scope_destination(tmp_path, monkeypatch
     monkeypatch.setattr(core.msf, "sessions", lambda: {
         "9": {"target_host": "127.0.0.1", "type": "shell"}
     })
-    created = []
-    monkeypatch.setattr(portfwd, "add_forward", lambda *a, **kw: created.append(a))
-
-    response = app.test_client().post(
-        "/api/msf/sessions/9/portfwd",
-        json={"lport": 4444, "rhost": "8.8.8.8", "rport": 80},
-        environ_base={"REMOTE_ADDR": "127.0.0.1"},
+    session_calls = []
+    portfwd_calls = []
+    monkeypatch.setattr(
+        core.msf, "session_exec",
+        lambda *a, **kw: session_calls.append(a),
     )
-    assert response.status_code == 403
-    assert created == []
-
-
-def test_msf_run_rejects_path_traversal_module_path(tmp_path, monkeypatch):
-    monkeypatch.setenv("WHAXON_LEGACY_MSF_EXECUTION_ENABLED", "true")
-    app, _ = _make_app(tmp_path, monkeypatch)
-    response = app.test_client().post(
-        "/api/msf/run",
-        json={"module_type": "exploit", "module_path": "../arbitrary", "target": "127.0.0.1"},
-        environ_base={"REMOTE_ADDR": "127.0.0.1"},
+    monkeypatch.setattr(
+        portfwd, "add_forward",
+        lambda *a, **kw: portfwd_calls.append(a),
     )
-    assert response.status_code == 400
-    assert "module path" in response.get_json()["error"]
+    client = app.test_client()
+
+    responses = [
+        client.post("/api/msf/sessions/9/exec", json={"command": "id"}),
+        client.post("/api/msf/sessions/9/portfwd", json={
+            "lport": 4444, "rhost": "127.0.0.1", "rport": 80,
+        }),
+        client.post("/api/msf/run", json={
+            "module_type": "exploit",
+            "module_path": "unix/example",
+            "target": "127.0.0.1",
+        }),
+    ]
+
+    assert [response.status_code for response in responses] == [410, 410, 410]
+    assert all(response.get_json()["execution_submitted"] is False for response in responses)
+    assert session_calls == []
+    assert portfwd_calls == []
+
 
 def test_loopback_listener_rejects_cross_site_get_requests(tmp_path, monkeypatch):
     monkeypatch.setenv("WHAXON_HOST", "127.0.0.1")
@@ -1133,57 +1220,7 @@ def test_dependency_audit_integrity_endpoint_fails_on_corruption(tmp_path, monke
     assert response.get_json()["valid"] is False
 
 
-# ---------------------------------------------------------------- G03 API retest eligibility and conservative outcomes
-
-def test_retest_api_refuses_candidate_without_replay(tmp_path, monkeypatch):
-    from whaxon.core.validator import Validator
-
-    monkeypatch.setenv("WHAXON_LEGACY_VALIDATION_ENABLED", "true")
-    app, core = _make_app(tmp_path, monkeypatch)
-    _seed_job(core, findings=[_finding()])
-    called = []
-    monkeypatch.setattr(
-        Validator, "revalidate",
-        lambda *args, **kwargs: called.append(True),
-    )
-
-    response = app.test_client().post("/api/retest/j1/0")
-
-    assert response.status_code == 400
-    assert response.get_json()["error"] == "not verified"
-    assert called == []
-    assert core.store.get_findings("j1")[0]["verification_status"] == "candidate"
-
-
-def test_retest_api_persists_inconclusive_instead_of_fixed(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from whaxon.core.validator import Validator
-
-    monkeypatch.setenv("WHAXON_LEGACY_VALIDATION_ENABLED", "true")
-    app, core = _make_app(tmp_path, monkeypatch)
-    _seed_job(core, findings=[_finding()])
-    core.store.update_verification("j1", 0, "verified", by="test", reason="seeded proof")
-    monkeypatch.setattr(
-        core.scope, "check",
-        lambda target: SimpleNamespace(allowed=True, reason="in scope", matched_rule="test"),
-    )
-    monkeypatch.setattr(
-        Validator, "revalidate",
-        lambda *args, **kwargs: ("inconclusive", "replay unavailable; no fix inferred"),
-    )
-
-    response = app.test_client().post("/api/retest/j1/0")
-
-    assert response.status_code == 200
-    assert response.get_json() == {
-        "status": "inconclusive",
-        "reason": "replay unavailable; no fix inferred",
-    }
-    stored = core.store.get_findings("j1")[0]
-    assert stored["verification_status"] == "inconclusive"
-    assert stored["verification_reason"] == "replay unavailable; no fix inferred"
-
+# ---------------------------------------------------------------- G03 API retest remains retired
 
 # ---------------------------------------------------------------- G04 API report coverage
 
@@ -1219,3 +1256,25 @@ def test_api_engagement_reports_include_persisted_coverage_gaps(tmp_path, monkey
     assert "Coverage and untested work" in html
     assert "scope_blocked" in html
     assert "out of scope; no request was sent" in html
+
+
+
+def test_legacy_human_resolution_route_returns_conflict_without_mutation(
+    tmp_path, monkeypatch,
+):
+    """Human adjudication cannot bypass the plan-bound V2 verification workflow."""
+    app, core = _make_app(tmp_path, monkeypatch)
+    _seed_job(core, findings=[_finding(kind="sqli")])
+    before = core.store.get_findings("j1")[0]
+
+    response = app.test_client().post(
+        "/api/approvals/j1/0/resolve",
+        json={"status": "verified", "user": "operator"},
+    )
+
+    assert response.status_code == 409
+    payload = response.get_json()
+    assert payload["approval_granted"] is False
+    assert payload["verification_updated"] is False
+    assert "plan-bound" in payload["error"]
+    assert core.store.get_findings("j1")[0] == before

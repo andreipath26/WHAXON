@@ -320,15 +320,24 @@ def test_run_page_exposes_one_truthful_dispatch_action(page, live_server):
     assert 'fetch("/api/run"' not in response.text()
 
 
-def test_v2_run_page_evidence_report_and_followups_are_preview_only(page, live_server):
-    """UI uses the shared V2 endpoints and never saves or executes proposals."""
-    page.goto(f"{live_server}/ui-v2/run")
-    report_button = page.locator("#v2-inspect-report")
-    followup_button = page.locator("#v2-propose-followups")
-    assert report_button.is_disabled()
-    assert followup_button.is_disabled()
-
+def test_v2_run_page_previews_and_saves_followups_without_approval_or_execution(page, live_server):
+    """UI uses V2 follow-up services; saving persists review-only work."""
     requests = []
+    api_requests = []
+    def track_api_request(request):
+        if "/api/v2/" in request.url:
+            api_requests.append((request.method, request.url))
+
+    page.on("request", track_api_request)
+    persisted_plans = [{"id": "ui-test-plan", "status": "draft", "digest": "source-digest"}]
+    def missions(route):
+        route.fulfill(status=200, content_type="application/json", body=json.dumps([
+            {"id": "m", "objective": "Mission", "status": "active"},
+        ]))
+
+    def mission_plans(route):
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(persisted_plans))
+
     def details(route):
         route.fulfill(status=200, content_type="application/json", body=(
             '{"plan":{"mission_id":"m","tasks":[]},"tasks":[]}'
@@ -345,16 +354,33 @@ def test_v2_run_page_evidence_report_and_followups_are_preview_only(page, live_s
         ))
 
     def followups(route):
-        requests.append(("followups", route.request.post_data_json))
-        route.fulfill(status=200, content_type="application/json", body=(
-            '{"plan":null,"plan_id":null,"blocked":[],"created":false,'
-            '"execution_started":false,"approval_granted":false}'
-        ))
+        payload = route.request.post_data_json
+        requests.append(("followups", payload))
+        saved = payload.get("save") is True
+        if saved:
+            persisted_plans.append({"id": "followup-plan", "status": "draft", "digest": "followup-digest"})
+        route.fulfill(status=200, content_type="application/json", body=json.dumps({
+            "plan": {"tasks": [{"id": "followup-task"}]} if saved else None,
+            "plan_id": "followup-plan" if saved else None,
+            "blocked": [],
+            "created": saved,
+            "execution_started": False,
+            "approval_granted": False,
+        }))
 
+    page.route("**/api/v2/missions?limit=100", missions)
+    page.route("**/api/v2/missions/m/plans", mission_plans)
     page.route("**/api/v2/workflows/ui-test-plan/approvals", approvals)
     page.route("**/api/v2/workflows/ui-test-plan/report?limit=100", report)
     page.route("**/api/v2/workflows/ui-test-plan/followups", followups)
     page.route("**/api/v2/workflows/ui-test-plan", details)
+    page.goto(f"{live_server}/ui-v2/run")
+    report_button = page.locator("#v2-inspect-report")
+    followup_button = page.locator("#v2-propose-followups")
+    save_button = page.locator("#v2-save-followups")
+    assert report_button.is_disabled()
+    assert followup_button.is_disabled()
+    assert save_button.is_disabled()
     page.locator("#v2-plan-id").fill("ui-test-plan")
     page.locator("#v2-load-plan").click()
     page.wait_for_function(
@@ -372,10 +398,93 @@ def test_v2_run_page_evidence_report_and_followups_are_preview_only(page, live_s
         "() => document.querySelector('#v2-evidence-preview')?.textContent.includes('Preview only')",
         timeout=8000,
     )
-    assert requests == [
-        ("report", "GET"),
-        ("followups", {"max_tasks": 16, "save": False}),
-    ]
     assert "nothing was saved, approved or submitted" in page.locator(
         "#v2-evidence-preview"
     ).inner_text()
+    save_request_start = len(api_requests)
+    save_button.click()
+    page.wait_for_function(
+        "() => document.querySelector('#v2-evidence-preview')?.textContent.includes('Saved follow-up plan followup-plan')",
+        timeout=8000,
+    )
+    page.wait_for_function(
+        "() => document.querySelector('#v2-plan-select')?.value === 'followup-plan'",
+        timeout=8000,
+    )
+    assert page.locator("#v2-plan-select").locator("option[value='followup-plan']").count() == 1
+    saved_message = page.locator("#v2-evidence-preview").inner_text()
+    assert "selected in the mission plan list for review" in saved_message
+    assert "no approval or run request was created" in saved_message
+    save_requests = api_requests[save_request_start:]
+    assert any(method == "GET" and url.endswith("/api/v2/missions/m/plans") for method, url in save_requests)
+    assert not any("/approvals" in url or url.endswith("/run") for _, url in save_requests)
+    assert requests == [
+        ("report", "GET"),
+        ("followups", {"max_tasks": 16, "save": False}),
+        ("followups", {"max_tasks": 16, "save": True}),
+    ]
+
+
+def test_replacing_reviewed_plan_invalidates_dispatch_until_new_plan_is_loaded(page, live_server):
+    """Changing the plan ID cannot leave an earlier plan ready to dispatch."""
+    requests = []
+
+    def record_request(request):
+        if "/api/v2/" in request.url:
+            requests.append((request.method, request.url))
+
+    def valid_plan(route):
+        route.fulfill(status=200, content_type="application/json", body=json.dumps({
+            "plan": {"mission_id": "mission-1", "tasks": [{"id": "task-1"}]},
+            "tasks": [{
+                "id": "task-1",
+                "task_key": "task-1",
+                "capability_id": "dns.recon.passive",
+                "target": "example.test",
+                "impact": "low",
+            }],
+        }))
+
+    def approvals(route):
+        route.fulfill(status=200, content_type="application/json", body="[]")
+
+    def missing_plan(route):
+        route.fulfill(status=404, content_type="application/json", body=json.dumps({
+            "error": "Workflow plan not found",
+        }))
+
+    page.on("request", record_request)
+    page.route("**/api/v2/workflows/valid-plan/approvals", approvals)
+    page.route("**/api/v2/workflows/valid-plan", valid_plan)
+    page.route("**/api/v2/workflows/missing-plan", missing_plan)
+    page.goto(f"{live_server}/ui-v2/run")
+
+    plan_id = page.locator("#v2-plan-id")
+    submit = page.locator("#v2-submit-run")
+    plan_id.fill("valid-plan")
+    page.locator("#v2-load-plan").click()
+    page.wait_for_function(
+        "() => document.querySelector('#v2-run-message')?.textContent.includes('Plan valid-plan reviewed')",
+        timeout=8000,
+    )
+    assert not submit.is_disabled()
+
+    plan_id.fill("missing-plan")
+    assert submit.is_disabled()
+    assert page.locator("#v2-plan-tasks").inner_text() == ""
+    assert page.locator("#v2-evidence-preview").is_hidden()
+
+    page.locator("#v2-load-plan").click()
+    page.wait_for_function(
+        "() => document.querySelector('#v2-run-message')?.textContent.includes('Could not review plan')",
+        timeout=8000,
+    )
+    assert submit.is_disabled()
+    run_requests_before_disabled_click = [
+        request for request in requests if request[0] == "POST" and request[1].endswith("/run")
+    ]
+    page.evaluate("document.querySelector('#v2-submit-run').click()")
+    run_requests_after_disabled_click = [
+        request for request in requests if request[0] == "POST" and request[1].endswith("/run")
+    ]
+    assert run_requests_after_disabled_click == run_requests_before_disabled_click == []
