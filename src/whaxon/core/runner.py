@@ -789,6 +789,28 @@ class ToolRunner:
         clean.setdefault("PATH", os.defpath)
         return clean
 
+    @staticmethod
+    def _resolver_allow_cidrs() -> set[str]:
+        """Allow only configured local DNS stub addresses, never all loopback."""
+        import ipaddress
+
+        allowed = set()
+        try:
+            lines = Path("/etc/resolv.conf").read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return allowed
+        for line in lines:
+            fields = line.strip().split()
+            if len(fields) >= 2 and fields[0] == "nameserver":
+                try:
+                    address = ipaddress.ip_address(fields[1].split("%", 1)[0])
+                except ValueError:
+                    continue
+                allowed.add(
+                    f"{address.compressed}/{32 if address.version == 4 else 128}",
+                )
+        return allowed
+
     def _sandbox_tool_argv(self, argv: Sequence[str], target: str) -> list[str]:
         """Launch a scanner under an exact one-task IP allowlist."""
         import ipaddress
@@ -810,7 +832,7 @@ class ToolRunner:
         addresses = getattr(resolution, "addresses", ())
         if not addresses:
             raise RuntimeError("scope returned no pinned scanner destinations")
-        cidrs = set()
+        cidrs = set(self._resolver_allow_cidrs())
         for address in addresses:
             sockaddr = getattr(address, "sockaddr", None)
             if not isinstance(sockaddr, tuple) or not sockaddr:
@@ -821,7 +843,6 @@ class ToolRunner:
         command = [
             systemd_run, "--user", "--scope", "--wait", "--collect", "--pipe",
             "--quiet", "--property=IPAddressDeny=any",
-            "--property=IPAddressAllow=localhost",
         ]
         command.extend(
             f"--property=IPAddressAllow={cidr}" for cidr in sorted(cidrs)
