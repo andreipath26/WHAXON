@@ -75,7 +75,7 @@ def provider_urlopen(
         if not isinstance(authorization_context, ProviderAuthorizationContext):
             raise BackendError("external provider request requires broker authorization")
         from whaxon.core.provider_egress_broker import ProviderBrokerClient
-        return ProviderBrokerClient(authorization_context.socket_path, timeout=timeout).open(
+        return ProviderBrokerClient(timeout=timeout).open(
             request, authorization_context=authorization_context,
         )
 
