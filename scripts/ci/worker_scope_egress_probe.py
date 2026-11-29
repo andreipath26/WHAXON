@@ -24,7 +24,7 @@ def _scanner_command(
         "--unit=whaxon-egress-probe-" + uuid.uuid4().hex + ".service",
         "--property=IPAddressDeny=any",
         "--property=RestrictAddressFamilies=AF_INET AF_INET6",
-        "--property=InaccessiblePaths=/run/whaxon-egress",
+        "--property=InaccessiblePaths=/run/whaxon-egress /run/whaxon-core",
         f"--property=BindReadOnlyPaths={hosts_path}:/etc/hosts",
         "--property=BindReadOnlyPaths=/dev/null:/etc/resolv.conf",
     ]
@@ -85,7 +85,9 @@ def _worker(port: int, hosts_path: str, broker_socket_path: str) -> int:
             if arg.startswith("--property=BindReadOnlyPaths=") and "whaxon-hosts-" in arg
         )
         tool_hosts_path = tool_hosts_bind.split("=", 1)[1].split(":", 1)[0]
-        if Path(tool_hosts_path).read_text(encoding="ascii") != "127.0.0.1 pinned.test\\n":
+        if not tool_hosts_path.startswith("/run/whaxon-scanner/"):
+            raise RuntimeError("packaged ToolRunner did not use the scanner runtime directory")
+        if Path(tool_hosts_path).read_text(encoding="ascii") != "127.0.0.1 pinned.test\n":
             raise RuntimeError("packaged ToolRunner did not create exact pinned hosts data")
         pinned = subprocess.run(
             pinned_argv, capture_output=True, text=True, timeout=30,
@@ -131,7 +133,7 @@ def _connect(host: str, port: int, broker_socket_path: str) -> int:
             # InaccessiblePaths is an independent denial if socket creation is
             # permitted by a future policy change.
             return 0
-        raise RuntimeError("scanner service reached the broker-like Unix listener")
+        raise RuntimeError("scanner service reached the user-manager bus")
     finally:
         broker.close()
 
@@ -141,19 +143,23 @@ def _orchestrate() -> int:
         raise SystemExit("run this probe as root so it can start a constrained system service")
     account = pwd.getpwnam("whaxon")
     uid = account.pw_uid
-    runtime = f"/run/user/{uid}"
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline and not os.path.exists(os.path.join(runtime, "bus")):
-        time.sleep(0.25)
-    if not os.path.exists(os.path.join(runtime, "bus")):
-        raise SystemExit("whaxon user manager bus did not become ready")
-
     core_runtime = Path("/run/whaxon-core")
+    scanner_runtime = Path("/run/whaxon-scanner")
+    bus_path = core_runtime / "bus"
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not bus_path.exists():
+        time.sleep(0.25)
+    if not bus_path.exists():
+        raise SystemExit("whaxon bus at /run/whaxon-core/bus did not become ready")
+
     core_runtime.mkdir(mode=0o750, parents=True, exist_ok=True)
+    scanner_runtime.mkdir(mode=0o750, parents=True, exist_ok=True)
     os.chown(core_runtime, uid, account.pw_gid)
+    os.chown(scanner_runtime, uid, account.pw_gid)
     os.chmod(core_runtime, 0o750)
+    os.chmod(scanner_runtime, 0o750)
     fd, hosts_path = tempfile.mkstemp(
-        prefix="whaxon-hosts-probe-", dir=core_runtime,
+        prefix="whaxon-hosts-probe-", dir=scanner_runtime,
     )
     with os.fdopen(fd, "w", encoding="ascii") as hosts:
         hosts.write("127.0.0.1 pinned.test\n")
@@ -169,14 +175,7 @@ def _orchestrate() -> int:
     listener.settimeout(0.5)
     port = listener.getsockname()[1]
     accepted: list[bytes] = []
-    broker_dir = Path("/run/whaxon-egress")
-    broker_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
-    broker_path = str(broker_dir / f"ci-probe-{uuid.uuid4().hex}.sock")
-    broker_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    broker_listener.bind(broker_path)
-    broker_listener.listen(2)
-    broker_listener.settimeout(0.5)
-    broker_accepted: list[bool] = []
+    broker_path = str(bus_path)
     stop = threading.Event()
 
     def accept_loop() -> None:
@@ -190,21 +189,8 @@ def _orchestrate() -> int:
             except OSError:
                 return
 
-    def broker_accept_loop() -> None:
-        while not stop.is_set():
-            try:
-                conn, _peer = broker_listener.accept()
-                broker_accepted.append(True)
-                conn.close()
-            except TimeoutError:
-                continue
-            except OSError:
-                return
-
     thread = threading.Thread(target=accept_loop, daemon=True)
-    broker_thread = threading.Thread(target=broker_accept_loop, daemon=True)
     thread.start()
-    broker_thread.start()
     command = [
         "systemd-run", "--system", "--wait", "--collect", "--quiet",
         "--unit=whaxon-worker-egress-probe-" + uuid.uuid4().hex + ".service",
@@ -215,13 +201,12 @@ def _orchestrate() -> int:
         "--property=PrivateTmp=true",
         "--property=ProtectSystem=strict",
         "--property=ProtectHome=true",
-        "--property=ReadWritePaths=/run/whaxon-core",
-        f"--property=BindReadOnlyPaths=-{runtime}:/run/whaxon-core/user-runtime",
+        "--property=ReadWritePaths=/run/whaxon-core /run/whaxon-scanner",
         "--property=ProtectControlGroups=true",
         "--property=RestrictNamespaces=true",
-        "--property=Environment=XDG_RUNTIME_DIR=/run/whaxon-core/user-runtime",
-        "--property=Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/user-runtime/bus",
-        "--property=Environment=WHAXON_CORE_RUNTIME_DIR=/run/whaxon-core",
+        "--property=Environment=XDG_RUNTIME_DIR=/run/whaxon-core",
+        "--property=Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus",
+        "--property=Environment=WHAXON_SCANNER_RUNTIME_DIR=/run/whaxon-scanner",
         "--", sys.executable, __file__, "--worker",
         str(port), hosts_path, broker_path,
     ]
@@ -236,18 +221,13 @@ def _orchestrate() -> int:
         time.sleep(0.3)
         if accepted != [b"x"]:
             raise SystemExit(f"expected one authorized pinned connection; got {accepted!r}")
-        if broker_accepted:
-            raise SystemExit("scanner child connected to the broker-like Unix listener")
         print("worker Unix DNS succeeded; direct IP denied; pinned hostname connected; "
-              "unmapped DNS and unpinned target blocked; broker UDS denied")
+              "unmapped DNS and unpinned target blocked; user bus UDS denied")
     finally:
         stop.set()
         listener.close()
-        broker_listener.close()
         thread.join(timeout=2)
-        broker_thread.join(timeout=2)
         Path(hosts_path).unlink(missing_ok=True)
-        Path(broker_path).unlink(missing_ok=True)
     return 0
 
 

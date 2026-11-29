@@ -879,8 +879,8 @@ class ToolRunner:
         else:
             hosts_lines = []
         runtime_dir = os.environ.get(
-            "WHAXON_CORE_RUNTIME_DIR",
-            os.environ.get("XDG_RUNTIME_DIR", ""),
+            "WHAXON_SCANNER_RUNTIME_DIR",
+            os.environ.get("WHAXON_CORE_RUNTIME_DIR", ""),
         )
         runtime_path = Path(runtime_dir)
         try:
@@ -914,7 +914,7 @@ class ToolRunner:
             "--quiet", "--unit=whaxon-scan-" + uuid.uuid4().hex + ".service",
             "--property=IPAddressDeny=any",
             "--property=RestrictAddressFamilies=AF_INET AF_INET6",
-            "--property=InaccessiblePaths=/run/whaxon-egress",
+            "--property=InaccessiblePaths=/run/whaxon-egress /run/whaxon-core",
             f"--property=BindReadOnlyPaths={hosts_path}:/etc/hosts",
             "--property=BindReadOnlyPaths=/dev/null:/etc/resolv.conf",
         ]

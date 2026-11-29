@@ -23,7 +23,7 @@ def _private_runtime_dir(tmp_path, monkeypatch):
     runtime.mkdir(mode=0o700)
     runtime.chmod(0o700)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
-    monkeypatch.setenv("WHAXON_CORE_RUNTIME_DIR", str(runtime))
+    monkeypatch.setenv("WHAXON_SCANNER_RUNTIME_DIR", str(runtime))
 
 
 @dataclass
@@ -62,6 +62,7 @@ def test_tool_runner_launches_child_with_only_exact_resolved_ip_allowlist(monkey
     assert "--property=IPAddressDeny=any" in argv
     assert not any(arg.startswith("--property=IPAddressAllow=127.") for arg in argv)
     assert "--property=BindReadOnlyPaths=/dev/null:/etc/resolv.conf" in argv
+    assert "--property=InaccessiblePaths=/run/whaxon-egress /run/whaxon-core" in argv
     hosts_bind = next(arg for arg in argv if arg.startswith("--property=BindReadOnlyPaths=") and "whaxon-hosts-" in arg)
     hosts_path = hosts_bind.split("=", 1)[1].split(":", 1)[0]
     assert Path(hosts_path).read_text(encoding="ascii") == (
@@ -144,7 +145,7 @@ def test_live_systemd_scope_allows_only_the_resolved_scanner_ip():
         systemd_run, "--user", "--wait", "--collect", "--pipe", "--quiet",
         "--property=IPAddressDeny=any",
         "--property=RestrictAddressFamilies=AF_INET AF_INET6",
-        "--property=InaccessiblePaths=/run/whaxon-egress",
+        "--property=InaccessiblePaths=/run/whaxon-egress /run/whaxon-core",
     ]
     allowed = subprocess.run(
         [*common, f"--property=IPAddressAllow={host_ip}/32", "--", sys.executable, "-c", probe],
@@ -222,7 +223,7 @@ def test_explicit_scope_pinned_loopback_is_the_only_loopback_allow(monkeypatch):
             arg for arg in argv
             if arg.startswith(
                 "--property=BindReadOnlyPaths="
-                + os.environ["WHAXON_CORE_RUNTIME_DIR"]
+                + os.environ["WHAXON_SCANNER_RUNTIME_DIR"]
                 + "/whaxon-hosts-"
             )
         )
@@ -240,9 +241,11 @@ def test_worker_service_denies_direct_network_and_configures_user_manager():
     assert "IPAddressDeny=any" in unit
     assert "RestrictAddressFamilies=AF_UNIX" in unit
     assert "IPAddressAllow=localhost" not in unit
-    assert "XDG_RUNTIME_DIR=/run/whaxon-core/user-runtime" in unit
-    assert "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/user-runtime/bus" in unit
-    assert "BindReadOnlyPaths=-/run/user/%U:/run/whaxon-core/user-runtime" in unit
+    assert "RuntimeDirectory=whaxon-core whaxon-scanner" in unit
+    assert "XDG_RUNTIME_DIR=/run/whaxon-core" in unit
+    assert "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus" in unit
+    assert "WHAXON_SCANNER_RUNTIME_DIR=/run/whaxon-scanner" in unit
+    assert "BindReadOnlyPaths=-/run/user/" not in unit
     # Scanner services run in the whaxon user manager; this requires the
     # deployment's whaxon user manager to be enabled and reachable.
     assert "ExecStart=" in unit

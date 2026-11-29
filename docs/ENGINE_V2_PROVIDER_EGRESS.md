@@ -30,12 +30,12 @@ therefore requires the host NSS configuration to provide the local systemd-resol
 Unix socket (the `resolve` NSS module); if that trusted Unix resolver is unavailable,
 DNS resolution fails closed. The worker launches each scanner task in a transient
 `systemd-run --user --service-type=exec` service. Enable lingering for the `whaxon`
-account. The worker unit keeps `ProtectHome=true` and mounts the dedicated service account's
-user runtime directory read-only at `/run/whaxon-core/user-runtime`. It points
-`XDG_RUNTIME_DIR` and D-Bus at that alias; pinned hosts data stays in
-`/run/whaxon-core`. If the user runtime directory is unavailable, the bind is skipped
-and scanner dispatch fails closed. If the user manager or cgroup IP filter is
-unavailable, the scanner is not started.
+account. The worker keeps `ProtectHome=true` and uses `/run/whaxon-core` only for the
+user-manager bus. It does not expose any `/run/user` directory. Per-task pinned hosts
+files live under `/run/whaxon-scanner` and are bind-mounted into scanner children.
+Each child masks `/run/whaxon-core` and `/run/whaxon-egress`, so it cannot reach the
+user-manager bus or provider broker. If either runtime directory, user manager, or
+cgroup IP filter is unavailable, scanner dispatch fails closed.
 
 ## Per-task scanner policy
 
@@ -54,7 +54,7 @@ port-level policy need an additional port-aware firewall or isolated network
 namespace and must not treat this address-only filter as port enforcement.
 
 The scanner child service is restricted to AF_INET/AF_INET6, cannot open AF_UNIX
-sockets, and has `/run/whaxon-egress` inaccessible. That prevents a same-UID scanner
+sockets, and has `/run/whaxon-egress` and `/run/whaxon-core` inaccessible. That prevents a same-UID scanner
 from presenting forged workflow identifiers to the provider broker over its UDS.
 
 On Linux, standalone CLI, TUI, and GUI launchers use a transient user-systemd service

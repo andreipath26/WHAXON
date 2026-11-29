@@ -32,18 +32,15 @@ systemctl daemon-reload
 systemctl enable --now whaxon-provider-egress.service
 ```
 
-The workflow worker uses a transient per-task systemd service through the `whaxon` user manager.
-Enable the persistent user manager so system services can reach its bus:
+The workflow worker uses a transient per-task systemd service through the `whaxon` user manager. Install a user-unit drop-in at `/etc/systemd/user/dbus.socket.d/whaxon-core.conf` with `[Socket]`, an empty `ListenStream=`, and `ListenStream=/run/whaxon-core/bus`, plus `SocketUser=whaxon` and `SocketMode=0660`. Enable the socket for user managers with `systemctl --global enable dbus.socket`, create `/run/whaxon-core` owned by `whaxon` mode 0750 before starting the manager, and set `XDG_RUNTIME_DIR=/run/whaxon-core` and `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus` for the manager. Enable lingering so the manager starts at boot:
 
 ```sh
 loginctl enable-linger whaxon
 ```
 
-The worker unit sets `XDG_RUNTIME_DIR` and D-Bus to the read-only alias
-`/run/whaxon-core/user-runtime`. With `ProtectHome=true`, it mounts the dedicated
-`whaxon` account's user runtime directory there; pinned host files stay in the
-protected `/run/whaxon-core` runtime directory. If the user runtime directory or
-manager is unavailable, scanner dispatch fails closed.
+The worker keeps `ProtectHome=true` and exposes no `/run/user` directory. Pinned host
+files are kept separately under `/run/whaxon-scanner`; scanner children cannot access
+the manager bus runtime. If the bus or manager is unavailable, scanner dispatch fails closed.
 Its `RestrictAddressFamilies=AF_UNIX` policy requires hostname resolution through
 the host's systemd-resolved NSS Unix socket; direct DNS over IP is blocked. Verify
 `resolve` is configured in `/etc/nsswitch.conf` and systemd-resolved is active.
@@ -55,7 +52,7 @@ before enabling workflow dispatch.
 ## Scanner policy boundary
 
 Each scanner task resolves its target once through the V2 scope resolver. The runner
-creates the pinned hosts file under the protected `/run/whaxon-core` runtime directory, then starts a
+creates the pinned hosts file under `/run/whaxon-scanner`, then starts a
 transient user service so systemd applies its mount namespace and cgroup policy. It
 mounts a private `/etc/hosts` containing only that task's returned hostname-to-IP
 pins, masks `/etc/resolv.conf`, and creates a unique service cgroup that denies IP
