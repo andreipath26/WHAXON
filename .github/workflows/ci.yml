@@ -807,15 +807,16 @@ jobs:
         run: |
           set -eu
           whaxon setup --profile core --json > setup-plan.json
+          cat setup-plan.json
           python - <<'PY'
           import json
           from pathlib import Path
           plan = json.loads(Path("setup-plan.json").read_text(encoding="utf-8"))
-          assert plan["profile"] == "core"
-          assert plan["execution"]["commands_executed"] is False
-          assert plan["execution"]["network_accessed"] is False
-          assert plan["execution"]["privilege_escalation_attempted"] is False
-          assert plan["dependency_plan"]["plan_id"].startswith("plan-")
+          assert plan["profile"] == "core", plan
+          assert plan["execution"]["commands_executed"] is False, plan
+          assert plan["execution"]["network_accessed"] is False, plan
+          assert plan["execution"]["privilege_escalation_attempted"] is False, plan
+          assert plan["dependency_plan"]["plan_id"].startswith("plan-"), plan
           PY
           whaxon setup --create-venv --venv-path .ci-setup-venv
           python - <<'PY'
