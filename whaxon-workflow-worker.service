@@ -16,6 +16,8 @@ RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=restart
 EnvironmentFile=-/etc/whaxon.env
 Environment=WHAXON_DATA=/var/lib/whaxon/data
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus
 ExecStart=/opt/whaxon/.venv/bin/whaxon workflow plan serve-requests --poll-interval 1 --max-runs-per-batch 20
 Restart=on-failure
 RestartSec=5
@@ -37,7 +39,6 @@ RestrictSUIDSGID=true
 # Block worker and scanner egress by default. Operators must add the exact
 # authorized target and resolver IP ranges in a systemd drop-in before scans.
 IPAddressDeny=any
-IPAddressAllow=localhost
 
 [Install]
 WantedBy=multi-user.target
