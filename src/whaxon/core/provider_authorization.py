@@ -285,3 +285,7 @@ class ProviderCapabilityAuthority:
 def create_provider_capability_nonce() -> str:
     """Return a cryptographically random nonce suitable for one request."""
     return _b64encode(secrets.token_bytes(32))
+
+
+# Backward-compatible spelling used by early capability callers.
+ProviderAuthorizationClaims = ProviderCapabilityClaims
