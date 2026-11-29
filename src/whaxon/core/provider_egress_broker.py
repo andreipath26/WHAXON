@@ -14,7 +14,9 @@ import socket
 import ssl
 import struct
 from collections.abc import Callable
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 from .provider_authorization import (
@@ -37,16 +39,25 @@ def _resolve_public(host: str, port: int, *, allow_loopback: bool = False) -> li
         literal = ipaddress.ip_address(host)
     except ValueError:
         literal = None
+    addresses: list[tuple[int, tuple[Any, ...]]] = []
     if literal is not None:
-        addresses = [(socket.AF_INET6 if literal.version == 6 else socket.AF_INET,
-                      (str(literal), port, 0, 0) if literal.version == 6
-                      else (str(literal), port))]
+        sockaddr = (
+            (str(literal), port, 0, 0) if literal.version == 6
+            else (str(literal), port)
+        )
+        addresses.append((
+            int(socket.AF_INET6 if literal.version == 6 else socket.AF_INET),
+            sockaddr,
+        ))
     else:
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except OSError as exc:
             raise ProviderEgressDenied("provider DNS resolution failed") from exc
-        addresses = [(family, sockaddr) for family, _kind, _proto, _canon, sockaddr in infos]
+        addresses.extend(
+            (int(family), cast(tuple[Any, ...], sockaddr))
+            for family, _kind, _proto, _canon, sockaddr in infos
+        )
     if not addresses:
         raise ProviderEgressDenied("provider DNS returned no addresses")
     for _family, sockaddr in addresses:
@@ -200,7 +211,7 @@ class ProviderEgressBroker:
             raise ValueError("provider broker requires explicit non-negative client UIDs")
         self.allowed_client_uids = frozenset(allowed_client_uids)
         self.timeout = timeout
-        self._server = None
+        self._server: _BrokerServer | None = None
 
     def _handle(self, payload: dict) -> tuple[int, dict[str, str], bytes]:
         if not isinstance(payload, dict):
@@ -214,7 +225,13 @@ class ProviderEgressBroker:
         encoded_body = payload.get("body", "")
         if not all(isinstance(value, str) and value for value in (plan_id, task_id, attempt_id, url)):
             raise ProviderEgressDenied("broker workflow identity or URL is missing")
-        if not isinstance(headers, dict):
+        plan_id, task_id, attempt_id, url = cast(
+            tuple[str, str, str, str], (plan_id, task_id, attempt_id, url),
+        )
+        if not isinstance(headers, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in headers.items()
+        ):
             raise ProviderEgressDenied("provider headers are malformed")
         if not isinstance(method, str) or not isinstance(encoded_body, str):
             raise ProviderEgressDenied("broker request is malformed")
@@ -222,8 +239,13 @@ class ProviderEgressBroker:
             body = bytes.fromhex(encoded_body)
             parsed = urlsplit(url)
             host = parsed.hostname
+            if (
+                not host or parsed.username is not None
+                or parsed.password is not None or parsed.fragment
+            ):
+                raise ProviderEgressDenied("provider URL is invalid")
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            origin_host = f"[{host}]" if host and ":" in host else host
+            origin_host = f"[{host}]" if ":" in host else host
             origin = f"{parsed.scheme}://{origin_host}" + (
                 f":{port}" if port != (443 if parsed.scheme == "https" else 80) else ""
             )
@@ -232,8 +254,6 @@ class ProviderEgressBroker:
                 path += "?" + parsed.query
         except (ValueError, TypeError) as exc:
             raise ProviderEgressDenied("provider URL is malformed") from exc
-        if not host or parsed.username is not None or parsed.password is not None or parsed.fragment:
-            raise ProviderEgressDenied("provider URL is invalid")
         request_digest = provider_request_fingerprint(url, method, headers, body)
         claims = self.grant_resolver(
             plan_id, task_id, attempt_id, url, method, headers, body,
@@ -307,11 +327,12 @@ class ProviderEgressBroker:
             def log_message(self, _format, *_args):
                 return
 
-        self._server = _BrokerServer(
+        server = _BrokerServer(
             self.socket_path, Handler, self.allowed_client_uids,
         )
+        self._server = server
         os.chmod(self.socket_path, 0o660)
-        self._server.serve_forever()
+        server.serve_forever()
 
     def shutdown(self) -> None:
         if self._server is not None:
@@ -363,12 +384,13 @@ class ProviderBrokerClient:
         conn.endheaders(payload)
         response = conn.getresponse()
         data = response.read()
-        headers = dict(response.getheaders())
+        response_headers = Message()
+        for name, value in response.getheaders():
+            response_headers.add_header(name, value)
         if response.status >= 400:
             raise urllib.error.URLError(
                 "provider egress broker denied request: " + data[:512].decode("utf-8", "replace")
             )
-        result = addinfourl(BytesIO(data), headers, request.full_url, response.status)
+        result = addinfourl(BytesIO(data), response_headers, request.full_url, response.status)
         result.code = response.status
-        result.msg = response.reason
         return result
