@@ -105,6 +105,7 @@ class LLMBackend(ABC):
     """
 
     name: str = "backend"
+    requires_broker_authorization: bool = True
 
     def __init__(self, model: str, **options: Any) -> None:
         self.model = model
