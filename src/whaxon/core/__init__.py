@@ -1854,6 +1854,8 @@ class Core:
             if len(tasks) != 1:
                 return False
             task = tasks[0]
+            if self.authorize_workflow_task_for_plan(claims.plan_id, task) is not True:
+                return False
             if task.target != claims.target:
                 return False
             if hashlib.sha256(task.target.encode("utf-8")).hexdigest() != claims.target_digest:
