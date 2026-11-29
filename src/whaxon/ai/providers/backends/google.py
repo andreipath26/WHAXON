@@ -26,7 +26,7 @@ class GoogleBackend(LLMBackend):
             return False, "GOOGLE_API_KEY (or GEMINI_API_KEY) not set"
         return True, ""
 
-    def chat(self, messages, timeout=60.0):
+    def chat(self, messages, timeout=60.0, authorization_context=None):
         if not self.api_key:
             raise BackendError("GOOGLE_API_KEY not set")
         # Gemini uses systemInstruction + contents[{role, parts:[{text}]}]
@@ -63,7 +63,7 @@ class GoogleBackend(LLMBackend):
             method="POST",
         )
         try:
-            with provider_urlopen(req, timeout=timeout) as resp:
+            with provider_urlopen(req, timeout=timeout, authorization_context=authorization_context) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as e:
             raise BackendError("google HTTP %s: %s" % (e.code, e.reason)) from e
