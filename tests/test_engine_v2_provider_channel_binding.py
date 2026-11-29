@@ -271,10 +271,10 @@ def test_systemd_egress_filter_allows_loopback_and_denies_nonloopback_when_suppo
         f"s=socket.create_connection(('127.0.0.1',{allowed_port}),timeout=2); s.close(); "
         "s=socket.socket(); s.settimeout(2); "
         f"\ntry: s.connect(({nonloopback_ip!r},{denied_port}))\n"
-        "except TimeoutError:\\n"
-        " pass  # cgroup BPF drops denied packets until connect timeout\\n"
-        "except OSError as e:\\n"
-        " assert e.errno in (errno.EACCES,errno.EPERM), repr(e)\\n"
+        "except TimeoutError:\n"
+        " pass  # cgroup BPF drops denied packets until connect timeout\n"
+        "except OSError as e:\n"
+        " assert e.errno in (errno.EACCES,errno.EPERM), repr(e)\n"
         "else:\n raise AssertionError('non-loopback egress was not denied')\n"
     )
     unit_name = "whaxon-g02-egress-" + uuid.uuid4().hex[:12]
