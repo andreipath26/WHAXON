@@ -63,3 +63,21 @@ def test_ollama_backend_allows_loopback_http_but_rejects_remote_http():
     )
     with pytest.raises(ValueError, match="loopback"):
         OllamaBackend(model="fixture", host="http://provider.example.test:11434")
+
+
+def test_workflow_worker_has_fail_closed_systemd_egress_filter():
+    from pathlib import Path
+
+    service = Path(__file__).resolve().parents[1] / "whaxon-workflow-worker.service"
+    unit = service.read_text(encoding="utf-8")
+
+    assert "IPAddressDeny=any" in unit
+    assert "IPAddressAllow=localhost" in unit
+
+    guidance = (
+        Path(__file__).resolve().parents[1]
+        / "docs"
+        / "ENGINE_V2_PROVIDER_EGRESS.md"
+    ).read_text(encoding="utf-8")
+    assert "authorized resolver and target IP" in guidance
+    assert "blocked destination" in guidance
