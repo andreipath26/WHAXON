@@ -856,7 +856,9 @@ def main(args: list[str] | None = None) -> int:
             import signal
 
             from whaxon.core.provider_authorization_ipc import (
-                BROKER_UID_FILE, CoreAuthorizationIPCServer, _read_uid,
+                BROKER_UID_FILE,
+                CoreAuthorizationIPCServer,
+                _read_uid,
             )
 
             stop = threading.Event()
