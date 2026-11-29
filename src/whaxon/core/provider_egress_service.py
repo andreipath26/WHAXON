@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import signal
+import pwd
 from pathlib import Path
 
 from .provider_authorization import ProviderCapabilityAuthority, SqliteCapabilityNonceStore
@@ -47,6 +48,7 @@ def main() -> int:
         nonce_store=SqliteCapabilityNonceStore(NONCE_DATABASE),
         revalidate=core.revalidate,
         grant_resolver=core.derive,
+        allowed_client_uids={pwd.getpwnam("whaxon").pw_uid},
     )
     previous = {}
 
