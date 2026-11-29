@@ -92,6 +92,12 @@ def test_core_derives_claims_and_context_from_persisted_active_approval(tmp_path
     assert core.store.mark_workflow_dispatch_started(
         "plan", task._attempt_id, approval_required=True,
     )
+    event = next(
+        event for event in core.store.list_workflow_events("plan", limit=1000)
+        if event.get("attempt_id") == task._attempt_id
+        and event.get("event_type") == "dispatch_started"
+    )
+    assert event["task_ref"] != task.id
 
     claims = core.derive_provider_capability_claims(
         task, request, "test-broker", "provider-egress",
