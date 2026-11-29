@@ -1488,13 +1488,23 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build and install packaged WHAXON runtime for worker probe
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade build
+          python -m build --wheel
+          sudo python3 -m venv /opt/whaxon-egress-probe
+          sudo /opt/whaxon-egress-probe/bin/pip install dist/*.whl
       - name: Provision user manager and local Unix DNS resolver
         run: |
           set -euo pipefail
           uid=0
           trap 'rc=$?; echo "egress probe provisioning failed at: ${BASH_COMMAND}"; sudo systemctl --no-pager status systemd-resolved "user-runtime-dir@${uid}.service" "user@${uid}.service" || true; sudo journalctl -u systemd-resolved -u "user-runtime-dir@${uid}.service" -u "user@${uid}.service" --no-pager -n 80 || true; exit "$rc"' ERR
           sudo apt-get update
-          sudo apt-get install -y libnss-resolve dbus-user-session
+          sudo apt-get install -y libnss-resolve dbus-user-session python3-venv
           sudo useradd --system --create-home --home-dir /var/lib/whaxon-user --shell /usr/sbin/nologin whaxon
           uid="$(id -u whaxon)"
           sudo loginctl enable-linger whaxon
@@ -1510,6 +1520,12 @@ jobs:
           [Service]
           Environment=XDG_RUNTIME_DIR=/run/user/%U
           Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus
+          EOF
+          sudo install -D -m 0644 /dev/stdin \
+            /etc/systemd/user/dbus.socket.d/whaxon-ci-runtime.conf <<EOF
+          [Socket]
+          ListenStream=
+          ListenStream=/run/user/%U/bus
           EOF
           sudo systemctl daemon-reload
           sudo systemctl restart "user-runtime-dir@$uid.service" "user@$uid.service"
@@ -1529,4 +1545,4 @@ jobs:
           done
           test -S "/run/user/$uid/bus"
       - name: Prove worker service resolution and per-task egress isolation
-        run: sudo /usr/bin/python3 /usr/local/libexec/whaxon-worker-egress-probe.py
+        run: sudo /opt/whaxon-egress-probe/bin/python /usr/local/libexec/whaxon-worker-egress-probe.py

@@ -57,14 +57,43 @@ def _worker(port: int, hosts_path: str, broker_socket_path: str) -> int:
     finally:
         direct.close()
 
-    pinned = subprocess.run(
-        _scanner_command(
-            "pinned.test", port, hosts_path, broker_socket_path, allow_loopback=True,
-        ),
-        capture_output=True, text=True, timeout=30,
+    from types import SimpleNamespace
+
+    from whaxon.core.events import EventBus
+    from whaxon.core.runner import ToolRunner
+
+    class PinnedScope:
+        def resolve_for_execution(self, target: str, *, port: int):
+            if target != "pinned.test" or port != 1:
+                return SimpleNamespace(allowed=False, addresses=())
+            return SimpleNamespace(
+                allowed=True,
+                addresses=(SimpleNamespace(sockaddr=("127.0.0.1", port)),),
+            )
+
+    runner = ToolRunner(EventBus(), scope=PinnedScope())
+    pinned_argv = runner._sandbox_tool_argv(
+        [
+            sys.executable, __file__, "--connect", "pinned.test", str(port),
+            broker_socket_path,
+        ],
+        "pinned.test",
     )
-    if pinned.returncode:
-        raise RuntimeError("pinned child service failed: " + pinned.stderr)
+    try:
+        tool_hosts_bind = next(
+            arg for arg in pinned_argv
+            if arg.startswith("--property=BindReadOnlyPaths=") and "whaxon-hosts-" in arg
+        )
+        tool_hosts_path = tool_hosts_bind.split("=", 1)[1].split(":", 1)[0]
+        if Path(tool_hosts_path).read_text(encoding="ascii") != "127.0.0.1 pinned.test\\n":
+            raise RuntimeError("packaged ToolRunner did not create exact pinned hosts data")
+        pinned = subprocess.run(
+            pinned_argv, capture_output=True, text=True, timeout=30,
+        )
+        if pinned.returncode:
+            raise RuntimeError("ToolRunner pinned child service failed: " + pinned.stderr)
+    finally:
+        ToolRunner._cleanup_sandbox_hosts(pinned_argv)
 
     unmapped = subprocess.run(
         _scanner_command(
@@ -186,11 +215,13 @@ def _orchestrate() -> int:
         "--property=PrivateTmp=true",
         "--property=ProtectSystem=strict",
         "--property=ProtectHome=true",
-        f"--property=BindReadOnlyPaths={runtime}/bus",
+        "--property=ReadWritePaths=/run/whaxon-core",
+        f"--property=BindReadOnlyPaths={runtime}/bus:/run/whaxon-core/bus",
         "--property=ProtectControlGroups=true",
         "--property=RestrictNamespaces=true",
-        f"--property=Environment=XDG_RUNTIME_DIR={runtime}",
-        f"--property=Environment=DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus",
+        "--property=Environment=XDG_RUNTIME_DIR=/run/whaxon-core",
+        "--property=Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus",
+        "--property=Environment=WHAXON_CORE_RUNTIME_DIR=/run/whaxon-core",
         "--", sys.executable, __file__, "--worker",
         str(port), hosts_path, broker_path,
     ]

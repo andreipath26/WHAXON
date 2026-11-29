@@ -16,8 +16,8 @@ RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=restart
 EnvironmentFile=-/etc/whaxon.env
 Environment=WHAXON_DATA=/var/lib/whaxon/data
-Environment=XDG_RUNTIME_DIR=/run/user/%U
-Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus
+Environment=XDG_RUNTIME_DIR=/run/whaxon-core
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus
 Environment=WHAXON_CORE_RUNTIME_DIR=/run/whaxon-core
 ExecStart=/opt/whaxon/.venv/bin/whaxon workflow --data-dir /var/lib/whaxon/data plan serve-requests --poll-interval 1 --max-runs-per-batch 20
 Restart=on-failure
@@ -29,7 +29,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-BindReadOnlyPaths=/run/user/%U/bus
+BindReadOnlyPaths=/run/user/%U/bus:/run/whaxon-core/bus
 ReadWritePaths=/var/lib/whaxon/data
 ProtectKernelTunables=true
 ProtectKernelModules=true

@@ -39,7 +39,10 @@ Enable the persistent user manager so system services can reach its bus:
 loginctl enable-linger whaxon
 ```
 
-The worker unit sets `XDG_RUNTIME_DIR=/run/user/%U` and the matching D-Bus address. Its systemd runtime directory is `/run/whaxon-core`; pinned host files are written there, while `ProtectHome=true` exposes only the user bus socket.
+The worker unit sets `XDG_RUNTIME_DIR=/run/whaxon-core` and points D-Bus to the
+read-only alias `/run/whaxon-core/bus`. With `ProtectHome=true`, it mounts only the
+user manager socket from `/run/user/%U/bus` at that alias. Pinned host files share
+the protected `/run/whaxon-core` runtime directory.
 Its `RestrictAddressFamilies=AF_UNIX` policy requires hostname resolution through
 the host's systemd-resolved NSS Unix socket; direct DNS over IP is blocked. Verify
 `resolve` is configured in `/etc/nsswitch.conf` and systemd-resolved is active.
