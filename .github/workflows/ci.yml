@@ -1528,17 +1528,25 @@ jobs:
           Environment=XDG_RUNTIME_DIR=/run/whaxon-core
           Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus
           EOF
-          sudo install -D -m 0644 /dev/stdin \
-            /etc/systemd/user/dbus.socket.d/whaxon-ci-runtime.conf <<EOF
+          for unit in dbus.socket dbus-broker.socket; do
+            sudo install -D -m 0644 /dev/stdin \
+              "/etc/systemd/user/${unit}.d/whaxon-ci-runtime.conf" <<EOF
           [Socket]
           ListenStream=
           ListenStream=/run/whaxon-core/bus
-          SocketUser=whaxon
           SocketMode=0660
           EOF
-          sudo systemctl --global enable dbus.socket
+          done
           sudo systemctl daemon-reload
           sudo systemctl restart "user-runtime-dir@$uid.service" "user@$uid.service"
+          sudo systemd-analyze cat-config systemd/user/dbus.socket | tee /tmp/whaxon-dbus-socket.config
+          grep -F "ListenStream=/run/whaxon-core/bus" /tmp/whaxon-dbus-socket.config
+          sudo systemd-analyze cat-config systemd/user/dbus-broker.socket | tee /tmp/whaxon-dbus-broker-socket.config || true
+          if grep -q "dbus-broker.socket" /tmp/whaxon-dbus-broker-socket.config 2>/dev/null; then
+            grep -F "ListenStream=/run/whaxon-core/bus" /tmp/whaxon-dbus-broker-socket.config
+          fi
+          sudo find /run/whaxon-core /run/user/$uid -maxdepth 2 -type s -ls 2>&1 || true
+          sudo systemctl --machine=whaxon@.host --user show dbus.socket --property=Listen || true
           for attempt in $(seq 1 40); do
             if [[ -S /run/whaxon-core/bus ]]; then
               break

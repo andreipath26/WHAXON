@@ -24,7 +24,7 @@ def _scanner_command(
         "--unit=whaxon-egress-probe-" + uuid.uuid4().hex + ".service",
         "--property=IPAddressDeny=any",
         "--property=RestrictAddressFamilies=AF_INET AF_INET6",
-        "--property=InaccessiblePaths=/run/whaxon-egress /run/whaxon-core",
+        "--property=InaccessiblePaths=/run/whaxon-egress /run/whaxon-core /run/whaxon-scanner",
         f"--property=BindReadOnlyPaths={hosts_path}:/etc/hosts",
         "--property=BindReadOnlyPaths=/dev/null:/etc/resolv.conf",
     ]
@@ -32,7 +32,7 @@ def _scanner_command(
         command.append("--property=IPAddressAllow=127.0.0.1/32")
     return [
         *command, "--", sys.executable, __file__,
-        "--connect", host, str(port), broker_socket_path,
+        "--connect", host, str(port), broker_socket_path, hosts_path,
     ]
 
 
@@ -89,6 +89,7 @@ def _worker(port: int, hosts_path: str, broker_socket_path: str) -> int:
             raise RuntimeError("packaged ToolRunner did not use the scanner runtime directory")
         if Path(tool_hosts_path).read_text(encoding="ascii") != "127.0.0.1 pinned.test\n":
             raise RuntimeError("packaged ToolRunner did not create exact pinned hosts data")
+        pinned_argv.append(tool_hosts_path)
         pinned = subprocess.run(
             pinned_argv, capture_output=True, text=True, timeout=30,
         )
@@ -117,7 +118,18 @@ def _worker(port: int, hosts_path: str, broker_socket_path: str) -> int:
     return 0
 
 
-def _connect(host: str, port: int, broker_socket_path: str) -> int:
+def _connect(host: str, port: int, broker_socket_path: str, hosts_path: str) -> int:
+    try:
+        Path(hosts_path).read_bytes()
+    except OSError:
+        pass
+    else:
+        raise RuntimeError("scanner child can read the worker pinned-host source file")
+    if Path("/run/whaxon-scanner").exists():
+        raise RuntimeError("scanner child can access the worker pinned-host directory")
+    resolved = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not resolved or not any(item[4][0].startswith("127.") for item in resolved):
+        raise RuntimeError("scanner child did not use the exact pinned hosts mapping")
     with socket.create_connection((host, port), timeout=3) as connection:
         connection.sendall(b"x")
     try:
@@ -235,12 +247,14 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--worker", nargs=3, metavar=("PORT", "HOSTS", "BROKER"))
-    modes.add_argument("--connect", nargs=3, metavar=("HOST", "PORT", "BROKER"))
+    modes.add_argument("--connect", nargs=4, metavar=("HOST", "PORT", "BUS", "HOSTS"))
     args = parser.parse_args()
     if args.worker:
         return _worker(int(args.worker[0]), args.worker[1], args.worker[2])
     if args.connect:
-        return _connect(args.connect[0], int(args.connect[1]), args.connect[2])
+        return _connect(
+            args.connect[0], int(args.connect[1]), args.connect[2], args.connect[3],
+        )
     return _orchestrate()
 
 

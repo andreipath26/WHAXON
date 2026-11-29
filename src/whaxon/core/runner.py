@@ -914,7 +914,7 @@ class ToolRunner:
             "--quiet", "--unit=whaxon-scan-" + uuid.uuid4().hex + ".service",
             "--property=IPAddressDeny=any",
             "--property=RestrictAddressFamilies=AF_INET AF_INET6",
-            "--property=InaccessiblePaths=/run/whaxon-egress /run/whaxon-core",
+            "--property=InaccessiblePaths=/run/whaxon-egress /run/whaxon-core /run/whaxon-scanner",
             f"--property=BindReadOnlyPaths={hosts_path}:/etc/hosts",
             "--property=BindReadOnlyPaths=/dev/null:/etc/resolv.conf",
         ]

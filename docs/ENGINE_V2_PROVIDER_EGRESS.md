@@ -33,7 +33,7 @@ DNS resolution fails closed. The worker launches each scanner task in a transien
 account. The worker keeps `ProtectHome=true` and uses `/run/whaxon-core` only for the
 user-manager bus. It does not expose any `/run/user` directory. Per-task pinned hosts
 files live under `/run/whaxon-scanner` and are bind-mounted into scanner children.
-Each child masks `/run/whaxon-core` and `/run/whaxon-egress`, so it cannot reach the
+Each child masks `/run/whaxon-core`, `/run/whaxon-egress`, and `/run/whaxon-scanner`, so it cannot reach the
 user-manager bus or provider broker. If either runtime directory, user manager, or
 cgroup IP filter is unavailable, scanner dispatch fails closed.
 
@@ -55,7 +55,7 @@ namespace and must not treat this address-only filter as port enforcement.
 
 The scanner child service is restricted to AF_INET/AF_INET6, cannot open AF_UNIX
 sockets, and has `/run/whaxon-egress` and `/run/whaxon-core` inaccessible. That prevents a same-UID scanner
-from presenting forged workflow identifiers to the provider broker over its UDS.
+from reading or tampering with pin files, or presenting forged workflow identifiers to the provider broker over its UDS.
 
 On Linux, standalone CLI, TUI, and GUI launchers use a transient user-systemd service
 with deny-all IP filtering when a user manager is available. If systemd or its user
