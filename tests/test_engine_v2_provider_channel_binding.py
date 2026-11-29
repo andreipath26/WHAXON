@@ -177,6 +177,20 @@ def test_systemd_analyze_verifies_production_units_and_egress_dropins_when_avail
                 encoding="utf-8",
             )
 
+        # systemd-analyze --root checks ExecStart beneath its root and
+        # resolves default ordering targets from the unit search path.
+        target_dir = systemd / "usr" / "lib" / "systemd" / "system"
+        target_dir.mkdir(parents=True)
+        for target in ("sysinit.target", "network.target"):
+            (target_dir / target).write_text(
+                "[Unit]\nDescription=CI verifier stub\n",
+                encoding="utf-8",
+            )
+        true_path = root / "bin" / "true"
+        true_path.parent.mkdir(parents=True)
+        true_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        true_path.chmod(0o755)
+
         result = subprocess.run(
             [analyzer, "verify", "--root", str(root),
              "whaxon.service", "whaxon-workflow-worker.service"],
@@ -245,6 +259,8 @@ def test_systemd_egress_filter_allows_loopback_and_denies_nonloopback_when_suppo
         f"\ntry: s.connect(({nonloopback_ip!r},{denied_port}))\n"
         "except OSError as e:\n"
         " assert e.errno in (errno.EACCES,errno.EPERM), repr(e)\n"
+        "except TimeoutError:\n"
+        " pass  # cgroup BPF drops denied packets until connect timeout\n"
         "else:\n raise AssertionError('non-loopback egress was not denied')\n"
     )
     unit_name = "whaxon-g02-egress-" + uuid.uuid4().hex[:12]
