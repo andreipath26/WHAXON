@@ -1108,7 +1108,20 @@ class JobStore:
             j = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if not j: return None
             lines = c.execute("SELECT stream, text FROM lines WHERE job_id=? ORDER BY seq", (job_id,)).fetchall()
-            return {"id": j["id"], "tool": j["tool"], "target": j["target"], "status": j["status"], "exit_code": j["exit_code"], "error": j["error"], "duration_s": j["duration_s"], "lines": [{"stream": ln["stream"], "text": ln["text"]} for ln in lines]}
+            return {
+                "id": j["id"],
+                "tool": j["tool"],
+                "target": j["target"],
+                "status": j["status"],
+                "exit_code": j["exit_code"],
+                "error": j["error"],
+                "duration_s": j["duration_s"],
+                "started_at": j["started_at"],
+                "finished_at": j["finished_at"],
+                "lease_owner": j["lease_owner"],
+                "heartbeat_at": j["heartbeat_at"],
+                "lines": [{"stream": ln["stream"], "text": ln["text"]} for ln in lines],
+            }
         finally: c.close()
     def get_findings(self, job_id):
         c = self._conn()
@@ -1173,18 +1186,18 @@ class JobStore:
         try:
             c.execute("BEGIN")
             total = c.execute(
-                "SELECT COUNT(*) FROM jobs WHERE status IN ('finished','failed')",
+                "SELECT COUNT(*) FROM jobs WHERE status IN ('finished','failed','cancelled','timed_out')",
             ).fetchone()[0]
             total_findings = (
                 c.execute(
                     "SELECT COUNT(*) FROM findings f JOIN jobs j ON j.id=f.job_id "
-                    "WHERE j.status IN ('finished','failed')",
+                    "WHERE j.status IN ('finished','failed','cancelled','timed_out')",
                 ).fetchone()[0]
                 if include_findings else None
             )
             rows = c.execute(
-                "SELECT id, tool, target, status, exit_code, duration_s, started_at "
-                "FROM jobs WHERE status IN ('finished','failed') "
+                "SELECT id, tool, target, status, exit_code, error, duration_s, started_at, finished_at, lease_owner "
+                "FROM jobs WHERE status IN ('finished','failed','cancelled','timed_out') "
                 "ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?",
                 (limit, offset),
             ).fetchall()
@@ -1202,8 +1215,11 @@ class JobStore:
                     "target": r["target"],
                     "status": r["status"],
                     "exit_code": r["exit_code"],
+                    "error": r["error"],
                     "duration_s": r["duration_s"],
                     "started_at": r["started_at"],
+                    "finished_at": r["finished_at"],
+                    "lease_owner": r["lease_owner"],
                     "line_count": line_count,
                     "findings_count": findings_count,
                 }

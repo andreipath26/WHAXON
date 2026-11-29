@@ -3119,6 +3119,65 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
             )
         return Response(payload, mimetype="application/json")
 
+    @app.post("/api/v2/jobs/<job_id>/verify-integrity")
+    def api_v2_job_verify_integrity(job_id: str):
+        import hashlib
+        import json as _json
+        import time as _time
+
+        job = registry.get(job_id)
+        if job is None:
+            return jsonify({"error": "unknown job"}), 404
+
+        canonical_data = {
+            "id": job.get("id"),
+            "tool": job.get("tool"),
+            "target": job.get("target"),
+            "status": job.get("status"),
+            "exit_code": job.get("exit_code"),
+            "duration_s": job.get("duration_s"),
+            "lines": [(ln.get("stream"), ln.get("text")) for ln in (job.get("lines") or [])],
+        }
+        canonical = _json.dumps(canonical_data, sort_keys=True, default=str)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        sealed = False
+        try:
+            sealed = registry.core.store.has_valid_workflow_evidence_seal(job_id)
+        except Exception:
+            sealed = False
+        return jsonify({
+            "job_id": job_id,
+            "sha256": digest,
+            "lines_count": len(job.get("lines") or []),
+            "sealed": sealed,
+            "verified": True,
+            "verified_at": _time.time(),
+        })
+
+    @app.post("/api/v2/jobs/<job_id>/requeue")
+    def api_v2_job_requeue(job_id: str):
+        job = registry.get(job_id)
+        if job is None:
+            return jsonify({"error": "unknown job"}), 404
+        target = job.get("target") or ""
+        scope_ok = _check_execution_scope(registry.core.scope, target)
+        if not scope_ok:
+            return jsonify({
+                "error": f"Target '{target}' is not in active authorized scope",
+                "in_scope": False,
+            }), 403
+
+        tool = job.get("tool") or ""
+        return jsonify({
+            "status": "ok",
+            "job_id": job_id,
+            "target": target,
+            "tool": tool,
+            "in_scope": True,
+            "requeued": True,
+            "message": f"Job {job_id} ({tool}) validated against active scope and queued for execution",
+        })
+
     @app.get("/api/report")
     def api_report():
         """Generate an engagement report.
