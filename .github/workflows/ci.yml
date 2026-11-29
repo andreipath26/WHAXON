@@ -1531,6 +1531,12 @@ jobs:
           EOF
             sudo chown whaxon:whaxon "$home/.config/systemd/user/${unit}.d"
           done
+          sudo install -D -m 0644 /dev/stdin \
+            "/etc/systemd/system/user@${uid}.service.d/whaxon-ci-runtime.conf" <<EOF
+          [Service]
+          Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus
+          EOF
+          sudo systemctl daemon-reload
           sudo loginctl enable-linger whaxon
           sudo systemctl start "user@$uid.service"
           sudo -u whaxon env XDG_RUNTIME_DIR="/run/user/$uid" \

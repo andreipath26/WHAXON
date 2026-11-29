@@ -20,7 +20,7 @@ def _scanner_command(
     allow_loopback: bool,
 ) -> list[str]:
     command = [
-        "systemd-run", "--user", "--wait", "--collect", "--pipe", "--quiet",
+        "systemd-run", "--user", "--wait", "--collect", "--pipe",
         "--unit=whaxon-egress-probe-" + uuid.uuid4().hex + ".service",
         "--property=IPAddressDeny=any",
         "--property=RestrictAddressFamilies=AF_INET AF_INET6",
@@ -204,7 +204,7 @@ def _orchestrate() -> int:
     thread = threading.Thread(target=accept_loop, daemon=True)
     thread.start()
     command = [
-        "systemd-run", "--system", "--wait", "--collect", "--quiet",
+        "systemd-run", "--system", "--wait", "--collect",
         "--unit=whaxon-worker-egress-probe-" + uuid.uuid4().hex + ".service",
         "--property=User=whaxon",
         "--property=IPAddressDeny=any",
@@ -225,10 +225,14 @@ def _orchestrate() -> int:
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=90)
         if result.returncode:
+            journal_proc = subprocess.run(
+                ["journalctl", "-u", command[3].split("=")[1], "--no-pager", "-n", "80"],
+                capture_output=True, text=True,
+            )
             raise SystemExit(
                 "worker service-context probe failed; Unix DNS, user-manager child "
-                "service, or pinned policy is unavailable:\\n"
-                + result.stdout + result.stderr
+                "service, or pinned policy is unavailable:\n"
+                + result.stdout + result.stderr + "\njournal:\n" + journal_proc.stdout
             )
         time.sleep(0.3)
         if accepted != [b"x"]:
