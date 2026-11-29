@@ -13,6 +13,7 @@ from whaxon.core.provider_authorization import (
     ProviderCapabilityClaims,
     SqliteCapabilityNonceStore,
     create_provider_capability_nonce,
+    provider_request_fingerprint,
 )
 from whaxon.core.provider_egress_broker import ProviderBrokerClient, ProviderEgressBroker
 
@@ -33,7 +34,7 @@ class _StubProviderHandler(BaseHTTPRequestHandler):
         pass
 
 
-def _claims(origin: str, port: int):
+def _claims(origin: str, port: int, *, body: bytes = b'{"prompt":"authorized test"}', headers=None):
     return ProviderCapabilityClaims(
         issuer="test-broker",
         audience="provider-egress",
@@ -47,6 +48,10 @@ def _claims(origin: str, port: int):
         manifest_fingerprint="b" * 64,
         target=origin + "/",
         target_digest="c" * 64,
+        request_digest=provider_request_fingerprint(
+            origin + "/v1/infer?mode=test", "POST",
+            headers if headers is not None else {"Content-type": "application/json"}, body,
+        ),
         scope_digest="d" * 64,
         origin=origin,
         method="POST",
@@ -66,7 +71,9 @@ def test_provider_request_is_served_by_unix_socket_broker(tmp_path):
     upstream_thread.start()
     port = upstream.server_address[1]
     origin = f"http://127.0.0.1:{port}"
-    claims = _claims(origin, port)
+    body = b'{"prompt":"authorized test"}'
+    headers = {"Content-type": "application/json"}
+    claims = _claims(origin, port, body=body, headers=headers)
     authority = ProviderCapabilityAuthority(
         b"broker-test-key-material-at-least-32-bytes",
         issuer="test-broker",
@@ -90,8 +97,8 @@ def test_provider_request_is_served_by_unix_socket_broker(tmp_path):
             time.sleep(0.01)
         req = Request(
             origin + claims.path,
-            data=b'{"prompt":"authorized test"}',
-            headers={"Content-Type": "application/json"},
+            data=body,
+            headers={"Content-type": "application/json"},
             method="POST",
         )
         context = ProviderAuthorizationContext(
@@ -119,7 +126,8 @@ def test_revoked_provider_capability_never_opens_upstream_socket(tmp_path):
     upstream_thread.start()
     port = upstream.server_address[1]
     origin = f"http://127.0.0.1:{port}"
-    claims = _claims(origin, port)
+    body = b"blocked"
+    claims = _claims(origin, port, body=body, headers={})
     authority = ProviderCapabilityAuthority(
         b"broker-test-key-material-at-least-32-bytes",
         issuer="test-broker",
@@ -141,7 +149,7 @@ def test_revoked_provider_capability_never_opens_upstream_socket(tmp_path):
             if (tmp_path / "revoked.sock").exists():
                 break
             time.sleep(0.01)
-        req = Request(origin + claims.path, data=b"blocked", method="POST")
+        req = Request(origin + claims.path, data=body, method="POST")
         context = ProviderAuthorizationContext(
             capability=token, socket_path=str(tmp_path / "revoked.sock"), claims=claims,
         )
