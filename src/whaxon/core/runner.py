@@ -310,27 +310,29 @@ class ToolRunner:
         """
         match = self._check_execution_scope(target)
         hard_deny = match.overridable is False
-            if not match.allowed and (hard_deny or not allow_out_of_scope):
-                from .events import CoverageSkipped
-                jid = job_id or uuid.uuid4().hex[:12]
-                self._bus.publish(CoverageSkipped(
-                    job_id=jid, tool_id=tool_id, target=target,
-                    kind="scope_blocked", detail=match.reason or "out of scope",
-                    phase=phase,
-                ))
-                raise OutOfScopeError(
-                    target, match.reason, match.matched_rule,
-                    overridable=not hard_deny,
+        if not match.allowed and (hard_deny or not allow_out_of_scope):
+            from .events import CoverageSkipped
+            jid = job_id or uuid.uuid4().hex[:12]
+            self._bus.publish(CoverageSkipped(
+                job_id=jid, tool_id=tool_id, target=target,
+                kind="scope_blocked", detail=match.reason or "out of scope",
+                phase=phase,
+            ))
+            raise OutOfScopeError(
+                target, match.reason, match.matched_rule,
+                overridable=not hard_deny,
+            )
+        if not match.allowed and allow_out_of_scope:
+            # Explicit overrides must be auditable. If the log cannot be
+            # written, refuse the bypass rather than silently lose the trail.
+            from .override_log import log_override
+            scope_path = getattr(self._scope, "path", None)
+            if scope_path is None or not log_override(
+                scope_path.parent, tool_id, target
+            ):
+                raise RuntimeError(
+                    "scope override could not be audited; refusing out-of-scope execution"
                 )
-            if not match.allowed and allow_out_of_scope:
-                # Explicit overrides must be auditable. If the log cannot be
-                # written, refuse the bypass rather than silently lose the trail.
-                from .override_log import log_override
-                scope_path = getattr(self._scope, "path", None)
-                if scope_path is None or not log_override(scope_path.parent, tool_id, target):
-                    raise RuntimeError(
-                        "scope override could not be audited; refusing out-of-scope execution"
-                    )
 
         outfile: Path | None = None
         outdir: Path | None = None
