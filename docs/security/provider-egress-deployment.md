@@ -1,0 +1,75 @@
+# Provider and scanner egress deployment
+
+The provider broker is the only component that opens remote provider sockets. Install
+`whaxon-provider-egress.service` and the sysusers file shipped with the package.
+The broker uses a separate `whaxon-egress` UID and reads its signing key only through
+systemd credentials.
+
+## Install the broker key
+
+Create the key on the deployment host as root. Keep it outside source control and do
+not put it in an environment file:
+
+```sh
+install -d -o root -g root -m 0755 /etc/whaxon
+umask 077
+openssl rand -out /etc/whaxon/provider-egress.key 32
+chown root:root /etc/whaxon/provider-egress.key
+chmod 0400 /etc/whaxon/provider-egress.key
+```
+
+The system service uses `LoadCredential=capability-key:/etc/whaxon/provider-egress.key`;
+systemd presents a private read-only credential to the broker. The broker refuses to
+start if the credential is missing, too short, or has unsafe runtime ownership/mode.
+Never copy the credential into `/var/lib/whaxon`, a task record, command arguments,
+or scanner environment.
+
+Install and start the unit and its account:
+
+```sh
+systemd-sysusers /usr/lib/sysusers.d/whaxon-provider-egress.conf
+systemctl daemon-reload
+systemctl enable --now whaxon-provider-egress.service
+```
+
+The workflow worker uses a transient per-task scope through the `whaxon` user manager.
+Enable the persistent user manager so system services can reach its bus:
+
+```sh
+loginctl enable-linger whaxon
+```
+
+The worker unit sets `XDG_RUNTIME_DIR=/run/user/%U` and the matching D-Bus address.
+If the user manager or its IP filtering is unavailable, scanner process creation fails
+closed. Confirm the installed worker unit has `IPAddressDeny=any`, and confirm that
+the broker service is active before enabling workflow dispatch.
+
+## Scanner policy boundary
+
+Each scanner task resolves its target once through the V2 scope resolver. The runner
+mounts a private `/etc/hosts` containing only that task's returned hostname-to-IP
+pins, masks `/etc/resolv.conf`, and creates a unique systemd scope that denies IP
+traffic by default and allows only those exact IPs. Tools cannot issue arbitrary DNS
+queries from the task scope; rebinding to any different address, including loopback,
+is blocked. Loopback is reachable only when the exact loopback address is explicitly
+returned by the authorized V2 scope resolution.
+
+systemd's `IPAddressAllow` filter is address based, not port aware. Therefore every
+TCP/UDP port on each explicitly authorized target IP is reachable by that scanner
+task. The scope policy does not claim per-port enforcement. Do not use this deployment
+when an engagement requires narrower destination-port control unless a port-aware
+firewall or network namespace policy is installed for each task.
+
+The standalone CLI, TUI, and GUI launchers apply deny-all IP filtering and do not
+allow direct loopback. Provider traffic uses the broker's Unix socket. Scanner tasks
+require the per-task scope above. Do not run these entry points on a host that lacks
+systemd IP filtering; they stop before executing tools.
+
+## Operational verification
+
+Use the repository's scanner sandbox and broker test suites, then verify installed
+units on the target host with `systemd-analyze verify`. CI's live scope test is
+conditional on a user systemd manager with IP filtering support. A passing unit test
+does not prove the deployed worker can create child scopes; run a live scanner scope
+check under the installed `whaxon-workflow-worker.service` account before enabling
+production jobs.
