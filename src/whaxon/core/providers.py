@@ -17,6 +17,20 @@ from urllib.parse import urlsplit
 
 
 
+from .capabilities import (
+    CapabilityManifest,
+    CapabilityRegistry,
+    CapabilityRequirements,
+    CapabilityResolution,
+    CapabilityUnavailable,
+)
+from .json_schema import SchemaContractError, validate_instance
+from .provider_execution import (
+    SEMANTIC_OPERATION_TO_TOOL,
+)
+from .provider_execution import provider_execution_job_id as _provider_execution_job_id
+from .workflow import WorkflowTask
+
 def _finding_verification_process(connection, payload_dir, finding_data, target_url, revalidate):
     """Run urllib validation in a killable child process.
 
@@ -67,20 +81,6 @@ async def _stop_validation_process(process):
         await asyncio.shield(asyncio.to_thread(process.join, 1.0))
     else:
         await asyncio.shield(asyncio.to_thread(process.join, 0.5))
-
-from .capabilities import (
-    CapabilityManifest,
-    CapabilityRegistry,
-    CapabilityRequirements,
-    CapabilityResolution,
-    CapabilityUnavailable,
-)
-from .json_schema import SchemaContractError, validate_instance
-from .provider_execution import (
-    SEMANTIC_OPERATION_TO_TOOL,
-)
-from .provider_execution import provider_execution_job_id as _provider_execution_job_id
-from .workflow import WorkflowTask
 
 # Conservative target formats supported by the actual packaged argv templates.
 # These are declarations, not authorization or proof of verified execution.
