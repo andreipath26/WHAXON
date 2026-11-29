@@ -95,6 +95,7 @@ class ProviderCapabilityClaims:
     manifest_fingerprint: str
     target: str
     target_digest: str
+    request_digest: str
     scope_digest: str
     origin: str
     method: str
@@ -116,7 +117,7 @@ class ProviderCapabilityClaims:
             value = getattr(self, name)
             if not isinstance(value, str) or not value or value != value.strip():
                 raise ValueError(f"provider capability {name} is invalid")
-        for name in ("plan_digest", "target_digest", "scope_digest"):
+        for name in ("plan_digest", "target_digest", "request_digest", "scope_digest"):
             if not isinstance(getattr(self, name), str) or not _SHA256_HEX.fullmatch(
                 getattr(self, name)
             ):
@@ -308,3 +309,23 @@ class ProviderAuthorizationContext:
         if not isinstance(self.claims, ProviderCapabilityClaims):
             raise ValueError("complete typed provider capability claims are required")
 
+
+
+def provider_request_fingerprint(url: str, method: str, headers: dict[str, str], body: bytes) -> str:
+    """Bind exact provider request bytes and headers into the authorization claims."""
+    if not isinstance(url, str) or not isinstance(method, str) or not isinstance(headers, dict):
+        raise TypeError("provider request fingerprint inputs are malformed")
+    normalized = []
+    for name, value in headers.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise TypeError("provider request headers must be strings")
+        if "\r" in name or "\n" in name or "\r" in value or "\n" in value:
+            raise ValueError("provider request headers contain line breaks")
+        normalized.append((name.casefold(), value))
+    normalized.sort()
+    payload = json.dumps(
+        {"url": url, "method": method.upper(), "headers": normalized,
+         "body_sha256": hashlib.sha256(body).hexdigest()},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
