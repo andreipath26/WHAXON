@@ -119,6 +119,8 @@ def test_real_ollama_backend_uses_core_context_and_broker_socket(tmp_path, monke
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     from whaxon.ai.providers.backends.ollama import OllamaBackend
+    from whaxon.ai.providers.llm import LLMProvider
+    from whaxon.ai.providers.llm import _slim_catalog, _slim_history
     import whaxon.core.provider_egress_broker as broker_module
     from whaxon.core.provider_authorization import (
         ProviderCapabilityAuthority, SqliteCapabilityNonceStore,
@@ -131,7 +133,9 @@ def test_real_ollama_backend_uses_core_context_and_broker_socket(tmp_path, monke
             type(self).hits += 1
             size = int(self.headers.get("Content-Length", "0"))
             self.rfile.read(size)
-            payload = json.dumps({"message": {"content": "brokered result"}}).encode()
+            payload = json.dumps({
+                "message": {"content": '{"kind":"stop","rationale":"brokered result"}'},
+            }).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -147,7 +151,31 @@ def test_real_ollama_backend_uses_core_context_and_broker_socket(tmp_path, monke
     upstream_thread.start()
     port = upstream.server_address[1]
     origin = f"http://127.0.0.1:{port}"
-    messages = [{"role": "user", "content": "approved"}]
+    backend = OllamaBackend("fixture-model")
+    llm = LLMProvider(backend)
+    goal, history, catalog, scope_summary = "approved goal", [], [], {}
+    step, max_steps, phase = 1, 1, "recon"
+    user = json.dumps({
+        "GOAL": goal,
+        "CATALOG": _slim_catalog(catalog),
+        "SCOPE": scope_summary,
+        "HISTORY": _slim_history(history),
+        "STEP": step,
+        "MAX_STEPS": max_steps,
+        "PHASE": phase,
+        "PRIOR_RUNS": {},
+        "PHASE_RULES": (
+            "To propose moving to a new kill-chain phase, emit an "
+            "ask_human Action with proposed_phase set to one of: "
+            "recon, enumeration, vulnerability, initial-access, "
+            "post-access, lateral, done. The human will approve or "
+            "reject; the current PHASE only changes on approval."
+        ),
+    }, default=str)
+    messages = [
+        {"role": "system", "content": llm._system},
+        {"role": "user", "content": user},
+    ]
     body = json.dumps({
         "model": "fixture-model",
         "messages": messages,
@@ -252,8 +280,14 @@ def test_real_ollama_backend_uses_core_context_and_broker_socket(tmp_path, monke
             if (tmp_path / "ollama-broker.sock").exists():
                 break
             _time.sleep(0.01)
-        backend = OllamaBackend("fixture-model", host=origin)
-        assert backend.chat(messages, authorization_context=context) == "brokered result"
+        backend.host = origin
+        object.__setattr__(task, "_provider_authorization_context", context)
+        action = llm.plan_step(
+            goal, history, catalog, scope_summary, step, max_steps,
+            workflow_task=task,
+        )
+        assert action.kind == "stop"
+        assert action.rationale == "brokered result"
         assert StubHandler.hits == 1
     finally:
         broker.shutdown()
