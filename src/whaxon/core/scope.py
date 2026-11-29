@@ -134,25 +134,21 @@ def _is_ip_rule(rule: str) -> bool:
         return False
 
 
-def _validate_scope_rule(rule: str) -> bool:
-    """Accept only valid IP/CIDR or hostname/wildcard rules."""
+def _canonical_scope_rule(rule: str) -> str:
+    """Canonicalize hostname rules using the same identity parser as targets."""
     if _is_ip_rule(rule):
-        return True
-    # A malformed network or address must not silently become a hostname rule.
-    if "/" in rule or ":" in rule or "[" in rule or "]" in rule:
-        return False
-    host = rule[2:] if rule.startswith("*.") else rule
-    if not host or "*" in host or len(host) > 253:
-        return False
-    labels = host.rstrip(".").split(".")
-    return not any(
-        not label
-        or len(label) > 63
-        or not label[0].isalnum()
-        or not label[-1].isalnum()
-        or any(not (char.isalnum() or char == "-") for char in label)
-        for label in labels
-    )
+        return rule
+    wildcard = rule.startswith("*.")
+    candidate = rule[2:] if wildcard else rule
+    host, kind = normalize_target(candidate)
+    if kind != "host" or not host:
+        return ""
+    return f"*.{host}" if wildcard else host
+
+
+def _validate_scope_rule(rule: str) -> bool:
+    """Accept only valid IP/CIDR or canonicalizable hostname rules."""
+    return bool(_canonical_scope_rule(rule))
 
 
 
@@ -280,7 +276,13 @@ class ScopeManager:
                     f"scope config at {self.path} has malformed '{key}' rule; "
                     "expected a valid hostname, wildcard, IP address, or CIDR"
                 )
-            return normalized
+            canonical = [_canonical_scope_rule(item) for item in normalized]
+            if any(not item for item in canonical):
+                raise RuntimeError(
+                    f"scope config at {self.path} has malformed '{key}' rule; "
+                    "expected a valid hostname, wildcard, IP address, or CIDR"
+                )
+            return canonical
 
         engagement = raw.get("engagement", "")
         notes = raw.get("notes", "")
