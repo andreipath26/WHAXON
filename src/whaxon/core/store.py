@@ -1597,8 +1597,14 @@ class JobStore:
                     raise ValueError(f"unknown workflow approval: {approval_id}")
                 now = time.time()
                 active_task = c.execute(
-                    "SELECT id FROM workflow_tasks WHERE plan_id=? AND task_key=? "
-                    "AND status='running' LIMIT 1",
+                    "SELECT task.id FROM workflow_tasks AS task "
+                    "JOIN workflow_events AS dispatched "
+                    "ON dispatched.plan_id=task.plan_id "
+                    "AND dispatched.task_ref=task.id "
+                    "AND dispatched.attempt_id=task.active_attempt_id "
+                    "AND dispatched.event_type='dispatch_started' "
+                    "WHERE task.plan_id=? AND task.task_key=? "
+                    "AND task.status='running' LIMIT 1",
                     (plan_id, approval["task_key"]),
                 ).fetchone()
                 changed = c.execute(
