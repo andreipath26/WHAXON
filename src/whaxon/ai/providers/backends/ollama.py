@@ -6,7 +6,7 @@ import os
 import urllib.error
 import urllib.request
 
-from .base import BackendError, LLMBackend
+from .base import BackendError, LLMBackend, provider_urlopen, validate_provider_endpoint
 
 DEFAULT_HOST = "http://127.0.0.1:11434"
 
@@ -16,7 +16,7 @@ class OllamaBackend(LLMBackend):
 
     def __init__(self, model: str, host: str | None = None, **options) -> None:
         super().__init__(model, **options)
-        self.host = (host or os.environ.get("WHAXON_OLLAMA_HOST") or DEFAULT_HOST).rstrip("/")
+        self.host = validate_provider_endpoint((host or os.environ.get("WHAXON_OLLAMA_HOST") or DEFAULT_HOST), allow_loopback_http=True)
 
     def chat(self, messages, timeout=180.0):
         payload = {
@@ -33,7 +33,7 @@ class OllamaBackend(LLMBackend):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with provider_urlopen(req, timeout=timeout, allow_loopback_http=True) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as e:
             raise BackendError("ollama HTTP %s: %s" % (e.code, e.reason)) from e
@@ -54,7 +54,7 @@ class OllamaBackend(LLMBackend):
     def available(self):
         try:
             req = urllib.request.Request(self.host + "/api/tags", method="GET")
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
+            with provider_urlopen(req, timeout=2.0, allow_loopback_http=True) as resp:
                 body = resp.read().decode("utf-8")
             obj = json.loads(body)
             names = [m.get("name", "") for m in obj.get("models", [])]

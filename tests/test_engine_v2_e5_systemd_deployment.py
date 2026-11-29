@@ -15,12 +15,13 @@ def _unit(filename):
 
 
 def test_systemd_worker_shares_web_identity_and_persistent_state():
-    web = _unit("whaxon.service")["Service"]
-    worker = _unit("whaxon-workflow-worker.service")["Service"]
+    web_unit = _unit("whaxon.service")
+    worker_unit = _unit("whaxon-workflow-worker.service")
+    web = web_unit["Service"]
+    worker = worker_unit["Service"]
     for key in (
         "User", "Group", "WorkingDirectory", "EnvironmentFile",
-        "ReadWritePaths", "StateDirectory",
-        "StateDirectoryMode", "RequiresMountsFor",
+        "ReadWritePaths", "StateDirectory", "StateDirectoryMode",
     ):
         assert worker[key] == web[key], key
     # Each unit has one Environment directive for this test parser. The
@@ -29,7 +30,8 @@ def test_systemd_worker_shares_web_identity_and_persistent_state():
     assert worker["Environment"] in web["Environment"].split()
     assert worker["StateDirectory"] == "whaxon"
     assert worker["StateDirectoryMode"] == "0700"
-    assert worker["RequiresMountsFor"] == "/var/lib/whaxon"
+    assert worker_unit["Unit"]["RequiresMountsFor"] == "/var/lib/whaxon"
+    assert web_unit["Unit"]["RequiresMountsFor"] == "/var/lib/whaxon"
     assert worker["Type"] == "simple"
     assert worker["Restart"] == "on-failure"
     assert worker["NoNewPrivileges"] == "true"

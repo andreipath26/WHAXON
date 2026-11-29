@@ -104,12 +104,8 @@ EXPECTED_SERVICE_CALLS = Counter(
 EXPECTED_EXTERNAL_SINKS = Counter(
     {
         ("adapters/hashcat.py", "run_module", "subprocess.run"): 1,
+        ("ai/providers/backends/base.py", "provider_urlopen", "opener.open"): 1,
         ("adapters/impacket.py", "_run", "subprocess.run"): 1,
-        ("ai/providers/backends/anthropic.py", "chat", "urllib.request.urlopen"): 1,
-        ("ai/providers/backends/google.py", "chat", "urllib.request.urlopen"): 1,
-        ("ai/providers/backends/ollama.py", "chat", "urllib.request.urlopen"): 1,
-        ("ai/providers/backends/ollama.py", "available", "urllib.request.urlopen"): 1,
-        ("ai/providers/backends/openai.py", "chat", "urllib.request.urlopen"): 1,
         ("core/bounty_ingest.py", "_public_ip", "socket.getaddrinfo"): 1,
         ("core/bounty_ingest.py", "connect", "socket.create_connection"): 1,
         ("core/bounty_ingest.py", "_request", "conn.request"): 1,
@@ -482,7 +478,7 @@ def test_direct_external_effect_sinks_are_classified() -> None:
         / "docs"
         / "ENGINE_V2_LEGACY_EXECUTION_INVENTORY.md"
     ).read_text(encoding="utf-8")
-    assert len(EXPECTED_EXTERNAL_SINKS) == 60
+    assert len(EXPECTED_EXTERNAL_SINKS) == 56
     for source_path in {path for path, _scope, _call in EXPECTED_EXTERNAL_SINKS}:
         assert Path(source_path).name in inventory, source_path
 

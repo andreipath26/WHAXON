@@ -62,7 +62,7 @@ def _write_fake_dig(directory: pathlib.Path) -> None:
     executable = directory / "dig"
     executable.write_text(
         "#!/bin/sh\n"
-        "printf 'invoked\\n' >> \"$DIG_INVOCATIONS\"\n"
+        "printf 'invoked\\n' >> \"$(dirname \"$0\")/../dig-invocations\"\n"
         "printf '203.0.113.10\\n'\n",
         encoding="utf-8",
     )
@@ -78,7 +78,6 @@ def test_catalog_dig_crash_after_seal_recovers_without_replay(
     monkeypatch.setenv(
         "PATH", str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
     )
-    monkeypatch.setenv("DIG_INVOCATIONS", str(invocations))
     (tmp_path / "scope.json").write_text(
         '{"engagement":"fixture","enabled":true,'
         '"in_scope":["recovery.fixture"],"out_of_scope":[],"notes":"test"}',
