@@ -139,6 +139,8 @@ class ProviderCapabilityClaims:
             raise ValueError("provider capability port is invalid")
         if self.protocol not in {"https", "http"}:
             raise ValueError("provider capability protocol is invalid")
+        if type(self.request_budget) is not int or self.request_budget != 1:
+            raise ValueError("provider capability request budget must be exactly one")
         parsed = urlsplit(self.origin)
         if parsed.scheme != self.protocol or (parsed.port or (
             443 if self.protocol == "https" else 80
