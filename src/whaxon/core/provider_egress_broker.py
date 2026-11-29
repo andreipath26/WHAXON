@@ -33,13 +33,18 @@ class ProviderEgressDenied(PermissionError):
     """The broker refused a request before opening an upstream socket."""
 
 
-def _resolve_public(host: str, port: int, *, allow_loopback: bool = False) -> list[tuple[int, tuple]]:
+ResolvedAddress = tuple[int, tuple[Any, ...]]
+
+
+def _resolve_public(
+    host: str, port: int, *, allow_loopback: bool = False,
+) -> list[ResolvedAddress]:
     """Resolve once, reject mixed/private answers, and return pinned socket addrs."""
     try:
         literal = ipaddress.ip_address(host)
     except ValueError:
         literal = None
-    addresses: list[tuple[int, tuple[Any, ...]]] = []
+    addresses: list[ResolvedAddress] = []
     if literal is not None:
         sockaddr = (
             (str(literal), port, 0, 0) if literal.version == 6
@@ -71,7 +76,7 @@ def _resolve_public(host: str, port: int, *, allow_loopback: bool = False) -> li
             raise ProviderEgressDenied("provider destination resolved to a non-public address")
     # Deduplicate while preserving resolver preference.
     seen = set()
-    unique = []
+    unique: list[ResolvedAddress] = []
     for family, sockaddr in addresses:
         key = (family, sockaddr)
         if key not in seen:
@@ -89,7 +94,7 @@ def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], b
         raise ProviderEgressDenied("provider origin has no host")
     addresses = _resolve_public(host, claims.port,
                                 allow_loopback=allow_loopback_http and claims.protocol == "http")
-    last_error = None
+    last_error: OSError | ssl.SSLError | http.client.HTTPException | None = None
     for family, sockaddr in addresses:
         if before_connect is not None and before_connect() is not True:
             raise ProviderEgressDenied("provider authorization changed before connect")
