@@ -169,7 +169,7 @@ def test_provider_store_outage_fails_before_upstream_socket(tmp_path, monkeypatc
         "url": "http://127.0.0.1:11434/api/chat",
         "method": "POST",
         "headers": {"Content-Type": "application/json"},
-        "body": "{}".encode().hex(),
+        "body": b"{}".hex(),
     }
 
     with pytest.raises(sqlite3.OperationalError, match="store unavailable"):
