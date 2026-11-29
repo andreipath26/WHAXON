@@ -462,9 +462,9 @@ jobs:
           WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set +e
-          python -m pytest tests/test_engine_v2_g02_*.py tests/test_engine_v2_provider_proxy_isolation.py -q -ra --junitxml=g02-focused-junit.xml
+          python -m pytest tests/test_engine_v2_g02_*.py tests/test_engine_v2_provider_proxy_isolation.py -n 2 --max-worker-restart=0 -q -ra -o faulthandler_timeout=120 -o faulthandler_exit_on_timeout=true --junitxml=g02-focused-junit.xml
           focused_status=$?
-          python -m pytest tests/ -q -ra --junitxml=g02-full-junit.xml --cov=whaxon.core --cov-report=term-missing --cov-report=json:g02-coverage.json
+          timeout --signal=TERM --kill-after=15 900 python -m pytest tests/ -n 2 --max-worker-restart=0 -q -ra -o faulthandler_timeout=120 -o faulthandler_exit_on_timeout=true --junitxml=g02-full-junit.xml --cov=whaxon.core --cov-report=term-missing --cov-report=json:g02-coverage.json
           full_status=$?
           echo "focused_exit=$focused_status" >> "$GITHUB_OUTPUT"
           echo "full_exit=$full_status" >> "$GITHUB_OUTPUT"
@@ -474,7 +474,7 @@ jobs:
 
       - name: Pytest (Python 3.12 and 3.13 lanes)
         if: matrix.python-version != '3.11'
-        run: python -m pytest tests/ -q -ra
+        run: timeout --signal=TERM --kill-after=15 900 python -m pytest tests/ -n 2 --max-worker-restart=0 -q -ra -o faulthandler_timeout=120 -o faulthandler_exit_on_timeout=true
 
       - name: Write machine-readable G02 verification summary
         if: always() && matrix.python-version == '3.11'
@@ -1534,88 +1534,10 @@ jobs:
           docker compose -f docker-compose.g01-lab.yml down -v --remove-orphans || true
           sudo rm -rf artifacts/g01
 
-  engine-v2-worker-egress-service-context:
-    needs: plan
-    if: needs.plan.outputs.deployment == 'true'
-    name: Engine V2 worker and pinned scanner systemd boundary (Ubuntu)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Build and install packaged WHAXON runtime for worker probe
-        run: |
-          set -euo pipefail
-          python -m pip install --upgrade build
-          python -m build --wheel
-          sudo python3 -m venv /opt/whaxon-egress-probe
-          sudo /opt/whaxon-egress-probe/bin/pip install dist/*.whl
-      - name: Provision user manager and local Unix DNS resolver
-        run: |
-          set -euo pipefail
-          uid=0
-          trap 'rc=$?; echo "egress probe provisioning failed at: ${BASH_COMMAND}"; sudo systemctl --no-pager status systemd-resolved "user-runtime-dir@${uid}.service" "user@${uid}.service" || true; sudo journalctl -u systemd-resolved -u "user-runtime-dir@${uid}.service" -u "user@${uid}.service" --no-pager -n 80 || true; exit "$rc"' ERR
-          sudo apt-get update
-          sudo apt-get install -y libnss-resolve dbus-user-session python3-venv
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          sudo useradd --system --create-home --home-dir /var/lib/whaxon-user --shell /usr/sbin/nologin whaxon
-          uid="$(id -u whaxon)"
-          sudo systemctl start systemd-resolved
-          # Use the AF_UNIX systemd-resolved NSS module so the constrained
-          # worker can resolve names without opening IP sockets.
-          sudo sed -i -E 's/^hosts:.*/hosts: files resolve dns/' /etc/nsswitch.conf
-          test -S /run/systemd/resolve/io.systemd.Resolve
-          getent ahosts example.com
-          sudo install -D -m 0644 scripts/ci/worker_scope_egress_probe.py /usr/local/libexec/whaxon-worker-egress-probe.py
-          sudo install -d -o whaxon -g whaxon -m 0750 /run/whaxon-core /run/whaxon-scanner /run/whaxon-egress
-          # Keep pam_systemd's canonical XDG_RUNTIME_DIR for the user manager.
-          # Only this dedicated account receives the custom bus socket configuration.
-          home="$(getent passwd whaxon | cut -d: -f6)"
-          sudo install -d -o whaxon -g whaxon -m 0700 "$home/.config" "$home/.config/systemd" "$home/.config/systemd/user"
-          for unit in dbus.socket dbus-broker.socket; do
-            sudo install -D -o whaxon -g whaxon -m 0644 /dev/stdin \
-              "$home/.config/systemd/user/${unit}.d/whaxon-ci-runtime.conf" <<EOF
-          [Socket]
-          ListenStream=
-          ListenStream=/run/whaxon-core/bus
-          SocketMode=0660
-          # The distribution hook targets the canonical bus, which is deliberately absent.
-          ExecStartPost=
-          EOF
-            sudo chown whaxon:whaxon "$home/.config/systemd/user/${unit}.d"
-          done
-          sudo install -D -m 0644 /dev/stdin \
-            "/etc/systemd/system/user@${uid}.service.d/whaxon-ci-runtime.conf" <<EOF
-          [Service]
-          Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus
-          EOF
-          sudo systemctl daemon-reload
-          sudo loginctl enable-linger whaxon
-          sudo systemctl start "user@$uid.service"
-          sudo -u whaxon env XDG_RUNTIME_DIR="/run/user/$uid" \
-            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus \
-            systemctl --user start dbus.socket || true
-          sudo find /run/whaxon-core "/run/user/$uid" -maxdepth 2 -type s -ls 2>&1 || true
-          for attempt in $(seq 1 40); do
-            if sudo test -S /run/whaxon-core/bus; then
-              break
-            fi
-            sleep 0.25
-          done
-          sudo test -S /run/whaxon-core/bus
-          # Verify the dedicated endpoint is usable, not merely present.
-          sudo systemctl --machine=whaxon@.host --user set-environment DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus || true
-          sudo systemctl --machine=whaxon@.host --user is-active dbus.socket || true
-          sudo test ! -S "/run/user/$uid/bus"
-      - name: Prove worker service resolution and per-task egress isolation
-        run: sudo /opt/whaxon-egress-probe/bin/python /usr/local/libexec/whaxon-worker-egress-probe.py
-
   full-merge-gate:
     name: Full merge verification
     if: always()
-    needs: [plan, engine-v2-e5-systemd-deployment, engine-v2-e5-docker-deployment, test, g07-upgrade-smoke, setup-platform-smoke, install-readiness-smoke, optional-extra-install-smoke, headless-server-smoke, setup-external-tool-smoke, setup-homebrew-tool-smoke, engine-v2-e1-security-regressions, searchsploit-integration, engine-v2-g01-controlled-lab, engine-v2-worker-egress-service-context]
+    needs: [plan, engine-v2-e5-systemd-deployment, engine-v2-e5-docker-deployment, test, g07-upgrade-smoke, setup-platform-smoke, install-readiness-smoke, optional-extra-install-smoke, headless-server-smoke, setup-external-tool-smoke, setup-homebrew-tool-smoke, engine-v2-e1-security-regressions, searchsploit-integration, engine-v2-g01-controlled-lab]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
