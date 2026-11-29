@@ -132,7 +132,6 @@ def test_revoked_provider_capability_never_opens_upstream_socket(tmp_path):
         issuer="test-broker",
         audience="provider-egress",
     )
-    token = authority.issue(claims, allow_loopback_http=True)
     broker = ProviderEgressBroker(
         str(tmp_path / "revoked.sock"),
         authority=authority,
@@ -375,6 +374,6 @@ def test_loopback_provider_host_with_any_public_dns_answer_is_rejected(monkeypat
         ]
 
     monkeypatch.setattr(socket, "getaddrinfo", mixed_answers)
-    with pytest.raises(ProviderEgressDenied, match="outside loopback"):
+    with pytest.raises(ProviderEgressDenied, match=r"outside loopback"):
         _resolve_public("localhost", 11434, allow_loopback=True)
     assert calls == [("localhost", 11434, socket.SOCK_STREAM)]
