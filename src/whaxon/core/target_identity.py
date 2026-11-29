@@ -48,6 +48,41 @@ def _canonical_hostname(value: str) -> str:
     return ascii_host
 
 
+def normalize_dns_name(raw: object) -> str:
+    """Canonicalize a DNS query name, including service labels such as _dmarc."""
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
+        return ""
+    if any(char.isspace() or ord(char) < 33 or ord(char) == 127 for char in raw):
+        return ""
+    if any(char in raw for char in "/?#@:%[]") or chr(92) in raw:
+        return ""
+    if raw.endswith(".."):
+        return ""
+    value = raw[:-1] if raw.endswith(".") else raw
+    labels = value.split(".")
+    if not labels or len(value) > 1024:
+        return ""
+    canonical: list[str] = []
+    for label in labels:
+        if label.startswith("_"):
+            service = label[1:].lower()
+            if not service or len(service) > 63 or not _LABEL.fullmatch(service):
+                return ""
+            canonical.append("_" + service)
+            continue
+        try:
+            encoded = label.encode("idna").decode("ascii").lower()
+        except (UnicodeError, ValueError):
+            return ""
+        if not _LABEL.fullmatch(encoded):
+            return ""
+        canonical.append(encoded)
+    name = ".".join(canonical)
+    if len(name) > 253 or not canonical[-1] or canonical[-1].isdigit():
+        return ""
+    return name
+
+
 def _canonical_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
     mapped = address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) else None
     return mapped.compressed if mapped is not None else address.compressed
