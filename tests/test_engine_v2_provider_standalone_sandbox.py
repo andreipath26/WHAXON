@@ -28,7 +28,7 @@ def test_standalone_launcher_applies_deny_all_ip_policy_and_scrubs_environment(m
     ) == 0
     assert "--scope" in captured["command"]
     assert "--property=IPAddressDeny=any" in captured["command"]
-    assert "--property=IPAddressAllow=localhost" in captured["command"]
+    assert not any("IPAddressAllow=" in arg for arg in captured["command"])
     assert "HTTP_PROXY" not in captured["env"]
     assert "OPENAI_API_KEY" not in captured["env"]
     assert captured["check"] is False
