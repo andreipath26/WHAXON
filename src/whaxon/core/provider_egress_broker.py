@@ -121,6 +121,12 @@ def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], b
             status = response.status
             conn.close()
             return status, result_headers, data
+        except ProviderEgressDenied:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
         except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
             last_error = exc
             try:
