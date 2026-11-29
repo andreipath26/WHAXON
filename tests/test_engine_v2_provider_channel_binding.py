@@ -160,6 +160,8 @@ def test_systemd_analyze_accepts_workflow_worker_unit_when_available():
 
 
 def test_systemd_egress_filter_allows_loopback_and_denies_other_addresses_when_supported():
+    from pathlib import Path
+
     if not Path("/run/systemd/system").exists() or shutil.which("systemd-run") is None:
         pytest.skip("systemd system manager is not available")
 
