@@ -773,6 +773,46 @@ class ToolRunner:
                 ))
         return job_id
 
+    def _sandbox_tool_argv(self, argv: Sequence[str], target: str) -> list[str]:
+        """Launch a scanner under an exact one-task IP allowlist."""
+        import ipaddress
+        import shutil
+
+        systemd_run = shutil.which("systemd-run")
+        if not systemd_run:
+            raise FileNotFoundError(
+                "systemd-run is required for per-task scanner egress confinement"
+            )
+        if self._scope is None or not isinstance(target, str) or not target.strip():
+            raise RuntimeError("scanner egress policy requires an authorized target")
+        resolver = getattr(self._scope, "resolve_for_execution", None)
+        if not callable(resolver):
+            raise RuntimeError("scope service cannot provide pinned network destinations")
+        resolution = resolver(target, port=1)
+        if not getattr(resolution, "allowed", False):
+            raise RuntimeError("scope denied scanner egress before process creation")
+        addresses = getattr(resolution, "addresses", ())
+        if not addresses:
+            raise RuntimeError("scope returned no pinned scanner destinations")
+        cidrs = set()
+        for address in addresses:
+            sockaddr = getattr(address, "sockaddr", None)
+            if not isinstance(sockaddr, tuple) or not sockaddr:
+                raise RuntimeError("scope returned malformed pinned socket address")
+            ip_text = str(sockaddr[0]).split("%", 1)[0]
+            ip = ipaddress.ip_address(ip_text)
+            cidrs.add(f"{ip.compressed}/{32 if ip.version == 4 else 128}")
+        command = [
+            systemd_run, "--user", "--scope", "--wait", "--collect", "--pipe",
+            "--quiet", "--property=IPAddressDeny=any",
+            "--property=IPAddressAllow=localhost",
+        ]
+        command.extend(
+            f"--property=IPAddressAllow={cidr}" for cidr in sorted(cidrs)
+        )
+        command.extend(["--", *argv])
+        return command
+
     async def _run_process(
         self,
         tool_id: str,
@@ -792,6 +832,7 @@ class ToolRunner:
         start = time.monotonic()
 
         try:
+            argv = self._sandbox_tool_argv(argv, target)
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
