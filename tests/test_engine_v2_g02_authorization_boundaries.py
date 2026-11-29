@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from whaxon.core.findings import Finding
 from whaxon.core.events import EventBus
+from whaxon.core.findings import Finding
 from whaxon.core.runner import ToolRunner
 from whaxon.core.scope import ScopeMatch
 from whaxon.core.validator import Validator
