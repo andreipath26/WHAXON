@@ -25,6 +25,7 @@ services:
       WHAXON_MSF_SSL: "0"
       WHAXON_DATA: /var/lib/whaxon
       WHAXON_ENABLE_V2_LAB_INITIAL_ACCESS: "1"
+      WHAXON_ISOLATED_CONTAINER_LAB: "1"
     volumes:
       - ./artifacts/g01:/artifacts
     networks:
