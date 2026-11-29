@@ -51,6 +51,30 @@ def validate_provider_endpoint(host: str, *, allow_loopback_http: bool = False) 
     return host.rstrip("/")
 
 
+class _RejectProviderRedirect:
+    """Prevent authenticated provider POSTs from crossing configured origins."""
+
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        return None
+
+
+def provider_urlopen(request, *, timeout: float = 60.0):
+    """Open a provider request without ambient proxies or cross-origin redirects.
+
+    HTTPS certificate and hostname verification remain enabled through urllib's
+    default HTTPS handler. Redirects fail as HTTP errors instead of forwarding
+    credentials or request bodies to another origin.
+    """
+    from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
+
+    class _NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, request, fp, code, msg, headers, newurl):
+            return None
+
+    opener = build_opener(ProxyHandler({}), _NoRedirect())
+    return opener.open(request, timeout=timeout)
+
+
 class LLMBackend(ABC):
     """One provider API behind a uniform chat interface.
 
