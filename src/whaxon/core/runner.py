@@ -411,7 +411,7 @@ class ToolRunner:
                 )
                 if current_binding != pivot_binding:
                     raise ValueError("pivot route or session changed before process creation")
-            return await self.run(
+            return await self._run_process(
                 tool_id=tool_id,
                 job_id=job_id,
                 argv=argv,
@@ -771,7 +771,7 @@ class ToolRunner:
                 ))
         return job_id
 
-    async def run(
+    async def _run_process(
         self,
         tool_id: str,
         job_id: str | None = None,
