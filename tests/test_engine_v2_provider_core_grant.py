@@ -8,6 +8,11 @@ from urllib.request import Request
 import pytest
 
 from whaxon.core import Core
+from whaxon.core.provider_authorization_ipc import (
+    CoreAuthorizationIPCClient,
+    CoreAuthorizationIPCServer,
+)
+from whaxon.core.provider_egress_broker import ProviderEgressBroker
 from whaxon.core.capabilities import CapabilityManifest
 from whaxon.core.provider_authorization import provider_request_fingerprint
 from whaxon.core.workflow import WorkflowPlan, WorkflowTask
@@ -303,6 +308,7 @@ def test_real_ollama_backend_uses_core_context_and_broker_socket(tmp_path, monke
 
 def test_core_authorization_ipc_rejects_wrong_peer_uid(tmp_path, monkeypatch):
     import threading
+
     import whaxon.core.provider_authorization_ipc as ipc_module
 
     core, task, request, _claim, _manifest = _core_with_approved_task(tmp_path, approve=True)
@@ -349,7 +355,7 @@ def test_ollama_prompt_without_core_context_fails_before_socket(monkeypatch):
 
     monkeypatch.setattr("socket.socket", forbidden_socket)
     backend = OllamaBackend("fixture-model", host="http://127.0.0.1:11434")
-    with pytest.raises(BackendError, match="requires broker authorization|requires broker"):
+    with pytest.raises(BackendError, match=r"requires broker authorization|requires broker"):
         backend.chat([{"role": "user", "content": "sensitive prompt"}])
 
 
