@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import stat
+from dataclasses import replace
 
 import pytest
 
@@ -39,4 +40,6 @@ def _claims(*, nonce=None, issued_at=1000, expires_at=1010):
     )
 
 
-def _expected(claims):\n    return claims\n
+def _expected(claims):
+    return claims
+
