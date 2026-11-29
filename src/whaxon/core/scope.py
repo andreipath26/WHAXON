@@ -32,7 +32,7 @@ import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from whaxon.core.target_identity import normalize_target
 
 
 @dataclass(frozen=True)
@@ -91,54 +91,8 @@ class OutOfScopeError(RuntimeError):
 
 
 def _normalize_target(raw: str) -> tuple[str, str]:
-    """Return (host, kind) where kind is 'host', 'ip', or 'url'.
-
-    - URLs are parsed and their host extracted.
-    - Hostnames are lowercased.
-    - Trailing dots are stripped.
-    - A scheme-less host with a port (host:port) keeps just the host.
-    """
-    if not raw:
-        return "", "host"
-    raw = raw.strip()
-    # Reject control characters and embedded whitespace in targets. URL parsers
-    # otherwise accept ambiguous authorities that external tools may reinterpret.
-    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in raw):
-        return "", "host"
-    if "://" in raw:
-        try:
-            parsed = urlparse(raw)
-            host = parsed.hostname or ""
-            # Reject malformed or credential-bearing authorities rather than
-            # authorizing a URL whose downstream tool may interpret user-info
-            # as credentials or whose invalid port may be parsed differently.
-            # Accessing .port validates malformed and out-of-range port text.
-            port = parsed.port
-            if (
-                not host
-                or any(c.isspace() for c in host)
-                or parsed.username is not None
-                or parsed.password is not None
-                or (port is not None and not 1 <= port <= 65535)
-            ):
-                return "", "url"
-            return host.lower().rstrip("."), "url"
-        except ValueError:
-            return "", "url"
-    # Bare host or IP, possibly with :port
-    host = raw.split("/", 1)[0]  # strip any path
-    if ":" in host and not _looks_like_ipv6(host):
-        host = host.rsplit(":", 1)[0]  # strip port
-    host = host.lower().rstrip(".")
-    try:
-        ipaddress.ip_address(host)
-        return host, "ip"
-    except ValueError:
-        return host, "host"
-
-
-def _looks_like_ipv6(s: str) -> bool:
-    return s.count(":") >= 2
+    """Use one canonical parser for all scope and pinned-network decisions."""
+    return normalize_target(raw)
 
 
 def _rule_matches_host(rule: str, host: str) -> bool:
@@ -696,6 +650,26 @@ class ScopeManager:
                         return ScopeResolution(ScopeMatch(
                             False, "resolved address matches out-of-scope rule", rule,
                         ))
+            ip_rules = [rule for rule in self._in if _is_ip_rule(rule)]
+            # Hostname permission alone must not turn DNS into a route to
+            # loopback, link-local, private, multicast, or reserved addresses.
+            # Internal targets remain available when the operator explicitly
+            # scopes the numeric address or containing CIDR.
+            for address_text in canonical_ips:
+                address = ipaddress.ip_address(address_text)
+                restricted = (
+                    address.is_private or address.is_loopback
+                    or address.is_link_local or address.is_multicast
+                    or address.is_unspecified or address.is_reserved
+                )
+                if restricted and not any(
+                    _rule_matches_ip(rule, address_text) for rule in ip_rules
+                ):
+                    return ScopeResolution(ScopeMatch(
+                        False,
+                        "resolved address is non-public and lacks an explicit IP/CIDR scope rule",
+                        host,
+                    ))
             host_rule = next(
                 (rule for rule in self._in if _rule_matches_host(rule, host)), "",
             )
