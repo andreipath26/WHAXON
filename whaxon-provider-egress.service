@@ -1,0 +1,39 @@
+[Unit]
+Description=WHAXON authorization-aware provider egress broker
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=whaxon-egress
+Group=whaxon-egress
+StateDirectory=whaxon-egress
+StateDirectoryMode=0700
+RuntimeDirectory=whaxon-egress
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
+LoadCredential=capability-key:/etc/whaxon/provider-egress.key
+ExecStart=/opt/whaxon/.venv/bin/python -m whaxon.core.provider_egress_service
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/whaxon-egress /run/whaxon-egress /run/whaxon-core
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+# This is the only unit permitted to open approved external provider sockets.
+# Its broker code pins destinations and validates each request at connect time.
+
+[Install]
+WantedBy=multi-user.target
