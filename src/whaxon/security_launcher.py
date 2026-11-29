@@ -16,6 +16,15 @@ def _safe_environment() -> dict[str, str]:
     return {key: value for key, value in os.environ.items() if key in allowed}
 
 
+def _has_user_manager() -> bool:
+    """Whether this process can reach a user manager for an OS egress unit."""
+    address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if address.startswith("unix:path="):
+        return os.path.exists(address[len("unix:path="):])
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    return bool(runtime and os.path.exists(os.path.join(runtime, "bus")))
+
+
 def run_hardened_entrypoint(module: str, *, app_name: str, argv=None) -> int:
     """Run a supported standalone UI inside a deny-all-IP transient systemd scope.
 
@@ -24,11 +33,6 @@ def run_hardened_entrypoint(module: str, *, app_name: str, argv=None) -> int:
     be spoofed to skip the wrapper.
     """
     systemd_run = shutil.which("systemd-run")
-    if not systemd_run:
-        raise RuntimeError(
-            "standalone WHAXON entrypoints require systemd-run IP filtering; "
-            "start the hardened systemd service instead"
-        )
     arguments = list(sys.argv[1:] if argv is None else argv)
     code = (
         "import sys; "
