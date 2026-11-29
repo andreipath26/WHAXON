@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from urllib.request import Request
 
@@ -298,3 +299,55 @@ def test_real_ollama_backend_uses_core_context_and_broker_socket(tmp_path, monke
         upstream.shutdown()
         upstream.server_close()
         upstream_thread.join(timeout=2)
+
+
+def test_core_authorization_ipc_rejects_wrong_peer_uid(tmp_path, monkeypatch):
+    import threading
+    import whaxon.core.provider_authorization_ipc as ipc_module
+
+    core, task, request, _claim, _manifest = _core_with_approved_task(tmp_path, approve=True)
+    assert core.store.mark_workflow_dispatch_started(
+        "plan", task._attempt_id, approval_required=True,
+    )
+    monkeypatch.setattr(
+        ipc_module, "CORE_UID_FILE", str(tmp_path / "core.uid"),
+    )
+    server = CoreAuthorizationIPCServer(
+        core,
+        socket_path=str(tmp_path / "restricted-core.sock"),
+        allowed_client_uids={os.getuid() + 1},
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        import time as _time
+        for _ in range(100):
+            if (tmp_path / "restricted-core.sock").exists():
+                break
+            _time.sleep(0.01)
+        client = CoreAuthorizationIPCClient(
+            socket_path=str(tmp_path / "restricted-core.sock"),
+            expected_core_uid=os.getuid(),
+        )
+        with pytest.raises(Exception):
+            client.derive(
+                "plan", task.id, task._attempt_id, request.full_url,
+                request.get_method(), dict(request.header_items()), request.data or b"",
+                "broker", "audience",
+            )
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+
+
+def test_ollama_prompt_without_core_context_fails_before_socket(monkeypatch):
+    from whaxon.ai.providers.backends.base import BackendError
+    from whaxon.ai.providers.backends.ollama import OllamaBackend
+
+    def forbidden_socket(*_args, **_kwargs):
+        raise AssertionError("unauthorized local prompt must not create a socket")
+
+    monkeypatch.setattr("socket.socket", forbidden_socket)
+    backend = OllamaBackend("fixture-model", host="http://127.0.0.1:11434")
+    with pytest.raises(BackendError, match="requires broker authorization|requires broker"):
+        backend.chat([{"role": "user", "content": "sensitive prompt"}])
