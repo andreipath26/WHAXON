@@ -123,7 +123,9 @@ class LLMProvider(Provider):
         last_err = ""
         for _attempt in range(self.max_retries + 1):
             try:
-                if authorization_context is None:\n                    raw = self.backend.chat(messages)\n                else:\n                    raw = self.backend.chat(messages, authorization_context=authorization_context)
+                if authorization_context is None:
+                    raw = self.backend.chat(messages)\n                else:
+                    raw = self.backend.chat(messages, authorization_context=authorization_context)
             except BackendError as e:
                 return Action.ask_human(
                     rationale="LLM backend error: %s" % (e,),
