@@ -52,6 +52,8 @@ services:
       - e5-state:/data
     command:
       - whaxon
+      - --data-dir
+      - /data
       - workflow
       - plan
       - serve-requests
