@@ -1914,6 +1914,10 @@ class Core:
                 or getattr(manifest, "fingerprint", None) != claims.manifest_fingerprint
             ):
                 return False
+            # The broker may be a separate process from the worker that
+            # originally loaded scope. Reload the persisted file at every
+            # socket-boundary revalidation so revocation/scope edits are visible.
+            self.scope.load()
             scope = self.scope.summary()
             scope_payload = {
                 "enabled": scope["enabled"],
