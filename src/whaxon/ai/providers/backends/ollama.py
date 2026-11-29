@@ -55,17 +55,5 @@ class OllamaBackend(LLMBackend):
         return content
 
     def available(self):
-        try:
-            req = urllib.request.Request(self.host + "/api/tags", method="GET")
-            with provider_urlopen(req, timeout=2.0, allow_loopback_http=True) as resp:
-                body = resp.read(1_048_577).decode("utf-8")
-            if len(body) > 1_048_576:
-                return False, "ollama health response exceeds size limit"
-            obj = json.loads(body)
-            names = [m.get("name", "") for m in obj.get("models", [])]
-            if self.model not in names:
-                return False, "model %s not found at %s (have: %s)" % (
-                    self.model, self.host, ", ".join(names[:5]) or "none")
-            return True, ""
-        except Exception as e:
-            return False, "ollama not reachable: %r" % (e,)
+        """Do not probe local services outside a persisted broker authorization."""
+        return False, "Ollama health probe requires an approved broker context"
