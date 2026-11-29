@@ -69,8 +69,16 @@ def provider_urlopen(
     origin = f"{parsed.scheme}://{parsed.netloc}"
     validate_provider_endpoint(origin, allow_loopback_http=allow_loopback_http)
     from whaxon.core.provider_authorization import ProviderAuthorizationContext
+    is_safe_health_probe = (
+        parsed.scheme == "http"
+        and allow_loopback_http
+        and parsed.path == "/api/tags"
+        and request.get_method() == "GET"
+    )
     if parsed.scheme == "https" or (
-        parsed.scheme == "http" and authorization_context is not None
+        parsed.scheme == "http"
+        and authorization_context is not None
+        and not is_safe_health_probe
     ):
         # Provider HTTP traffic is sent to the broker when workflow-bound.
         # Only an explicitly loopback Ollama call may use HTTP.
