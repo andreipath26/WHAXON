@@ -192,3 +192,40 @@ async def test_no_process_starts_when_sandbox_is_unavailable(monkeypatch):
             tool_id="fixture", argv=["scanner"], target="10.0.0.2",
         )
     assert started is False
+
+
+def test_explicit_scope_pinned_loopback_is_the_only_loopback_allow(monkeypatch):
+    scope = _Scope(_Resolution(True, (_Pinned(("127.0.0.1", 1)),)))
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/systemd-run")
+    runner = ToolRunner(EventBus(), scope=scope)
+    argv = runner._sandbox_tool_argv(
+        ["scanner", "http://loopback.example.test/"], "loopback.example.test",
+    )
+    try:
+        allow_properties = [
+            arg for arg in argv if arg.startswith("--property=IPAddressAllow=")
+        ]
+        hosts_bind = next(
+            arg for arg in argv
+            if arg.startswith("--property=BindReadOnlyPaths=/tmp/whaxon-hosts-")
+        )
+        hosts_path = hosts_bind.split("=", 1)[1].split(":", 1)[0]
+        assert allow_properties == ["--property=IPAddressAllow=127.0.0.1/32"]
+        assert open(hosts_path, encoding="ascii").read() == (
+            "127.0.0.1 loopback.example.test\\n"
+        )
+    finally:
+        ToolRunner._cleanup_sandbox_hosts(argv)
+
+
+def test_worker_service_denies_direct_network_and_configures_user_manager():
+    from pathlib import Path
+
+    unit = Path("whaxon-workflow-worker.service").read_text(encoding="utf-8")
+    assert "IPAddressDeny=any" in unit
+    assert "IPAddressAllow=localhost" not in unit
+    assert "XDG_RUNTIME_DIR=/run/user/%U" in unit
+    assert "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus" in unit
+    # Scanner scopes run in the whaxon user manager; this requires the
+    # deployment's whaxon user manager to be enabled and reachable.
+    assert "ExecStart=" in unit
