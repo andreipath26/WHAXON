@@ -73,7 +73,12 @@ def provider_urlopen(
         parsed.scheme == "http"
         and allow_loopback_http
         and parsed.path == "/api/tags"
+        and not parsed.query
+        and not parsed.fragment
         and request.get_method() == "GET"
+        and request.data is None
+        and not request.headers
+        and not request.unredirected_hdrs
     )
     if parsed.scheme == "https" or (
         parsed.scheme == "http"
