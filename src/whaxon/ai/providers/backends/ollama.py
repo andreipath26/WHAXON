@@ -37,7 +37,7 @@ class OllamaBackend(LLMBackend):
             with provider_urlopen(req, timeout=timeout, allow_loopback_http=True, authorization_context=authorization_context) as resp:
                 body = resp.read(1_048_577).decode("utf-8")
             if len(body) > 1_048_576:
-                return False, "ollama health response exceeds size limit"
+                raise BackendError("ollama response exceeds size limit")
         except urllib.error.HTTPError as e:
             raise BackendError("ollama HTTP %s: %s" % (e.code, e.reason)) from e
         except urllib.error.URLError as e:
@@ -58,7 +58,9 @@ class OllamaBackend(LLMBackend):
         try:
             req = urllib.request.Request(self.host + "/api/tags", method="GET")
             with provider_urlopen(req, timeout=2.0, allow_loopback_http=True) as resp:
-                body = resp.read().decode("utf-8")
+                body = resp.read(1_048_577).decode("utf-8")
+            if len(body) > 1_048_576:
+                return False, "ollama health response exceeds size limit"
             obj = json.loads(body)
             names = [m.get("name", "") for m in obj.get("models", [])]
             if self.model not in names:
