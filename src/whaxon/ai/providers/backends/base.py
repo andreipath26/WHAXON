@@ -69,43 +69,16 @@ def provider_urlopen(
     origin = f"{parsed.scheme}://{parsed.netloc}"
     validate_provider_endpoint(origin, allow_loopback_http=allow_loopback_http)
     from whaxon.core.provider_authorization import ProviderAuthorizationContext
-    is_safe_health_probe = (
-        parsed.scheme == "http"
-        and allow_loopback_http
-        and parsed.path == "/api/tags"
-        and not parsed.query
-        and not parsed.fragment
-        and request.get_method() == "GET"
-        and request.data is None
-        and not request.headers
-        and not request.unredirected_hdrs
+    if parsed.scheme not in {"http", "https"}:
+        raise BackendError("provider request protocol is unsupported")
+    if not isinstance(authorization_context, ProviderAuthorizationContext):
+        raise BackendError("provider request requires broker authorization")
+    # Even the bodyless local health check is brokered: a URL that is
+    # syntactically loopback can still name a sensitive local service.
+    from whaxon.core.provider_egress_broker import ProviderBrokerClient
+    return ProviderBrokerClient(timeout=timeout).open(
+        request, authorization_context=authorization_context,
     )
-    if parsed.scheme == "https" or (
-        parsed.scheme == "http"
-        and authorization_context is not None
-        and not is_safe_health_probe
-    ):
-        # Provider HTTP traffic is sent to the broker when workflow-bound.
-        # Only an explicitly loopback Ollama call may use HTTP.
-        if not isinstance(authorization_context, ProviderAuthorizationContext):
-            raise BackendError("external provider request requires broker authorization")
-        from whaxon.core.provider_egress_broker import ProviderBrokerClient
-        return ProviderBrokerClient(timeout=timeout).open(
-            request, authorization_context=authorization_context,
-        )
-
-    if parsed.scheme == "http" and not is_safe_health_probe:
-        raise BackendError("loopback provider prompt requires broker authorization")
-
-    # Only the bounded Ollama model-list health probe may use direct HTTP.
-    from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
-
-    class _NoRedirect(HTTPRedirectHandler):
-        def redirect_request(self, request, fp, code, msg, headers, newurl):
-            return None
-
-    opener = build_opener(ProxyHandler({}), _NoRedirect())
-    return opener.open(request, timeout=timeout)
 
 
 class LLMBackend(ABC):
