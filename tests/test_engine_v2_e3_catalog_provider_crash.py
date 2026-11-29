@@ -68,6 +68,7 @@ def _write_fake_dig(directory: pathlib.Path) -> None:
     )
     executable.chmod(0o755)
 
+
 def test_catalog_dig_crash_after_seal_recovers_without_replay(
     tmp_path, monkeypatch,
 ):
@@ -77,7 +78,6 @@ def test_catalog_dig_crash_after_seal_recovers_without_replay(
     monkeypatch.setenv(
         "PATH", str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
     )
-    monkeypatch.setenv("DIG_INVOCATIONS", str(invocations))
     (tmp_path / "scope.json").write_text(
         '{"engagement":"fixture","enabled":true,'
         '"in_scope":["recovery.fixture"],"out_of_scope":[],"notes":"test"}',
