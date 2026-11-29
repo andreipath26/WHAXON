@@ -28,9 +28,11 @@ user-manager setup are in [provider egress deployment](security/provider-egress-
 The workflow worker is restricted to AF_UNIX and denies IP traffic. Hostname resolution
 therefore requires the host NSS configuration to provide the local systemd-resolved
 Unix socket (the `resolve` NSS module); if that trusted Unix resolver is unavailable,
-DNS resolution fails closed. The worker uses a transient `systemd-run --user` service
-for each scanner task. Enable lingering for the `whaxon` account so the worker can reach
-its user manager over `/run/user/<uid>/bus`. If the user manager or cgroup IP filter is
+DNS resolution fails closed. The worker launches each scanner task in a transient
+`systemd-run --user --service-type=exec` service. Enable lingering for the `whaxon`
+account. The worker unit keeps `ProtectHome=true` and exposes only the user manager's
+`/run/user/<uid>/bus` socket read-only; pinned hosts data lives in the protected
+`/run/whaxon-core` runtime directory. If the user manager or cgroup IP filter is
 unavailable, the scanner is not started.
 
 ## Per-task scanner policy
@@ -53,7 +55,7 @@ The scanner child service is restricted to AF_INET/AF_INET6, cannot open AF_UNIX
 sockets, and has `/run/whaxon-egress` inaccessible. That prevents a same-UID scanner
 from presenting forged workflow identifiers to the provider broker over its UDS.
 
-On Linux, standalone CLI, TUI, and GUI launchers use a transient user-systemd scope
+On Linux, standalone CLI, TUI, and GUI launchers use a transient user-systemd service
 with deny-all IP filtering when a user manager is available. If systemd or its user
 manager is unavailable, the sanitized launcher still permits local/read-only UI
 commands. In that fallback there is no app-wide OS network boundary: provider API
