@@ -1014,3 +1014,14 @@ ARTEX reference paths: `scripts/benchmark/`, `agent/`, `server/`, `db/`, `traffi
 Highest-value study topics (qualitative, not benchmarks): dual graphs; evidence provenance; shared memory; isolation; evidence-backed coverage; context optimization; historical lessons; provider pooling/budgets; traffic evidence; durable archives. The future architecture is operator workspace → AI intelligence → persistent knowledge → deterministic trust/authorization → Engine V2 → evidence acquisition → forensic verification → platform infrastructure. These are conceptual layers, not new release claims.
 
 **Acceptance rule:** no candidate may be marked implemented or accepted without code-level crosswalk, tests and retained evidence appropriate to its scope. All 281 remain deferred until explicitly admitted.
+
+
+## CI efficiency and exact-candidate merge discipline (2026-11-29)
+
+## CI tiers (development, merge, release)
+
+- Keep incremental work in draft PRs. Documentation/UI-only drafts use the primary Python suite and focused security regressions; protected README/dashboard checks still run. Core, authorization, deployment, packaging, workflow, unknown or incomplete change sets run the entire matrix even in drafts. A skipped job is not acceptance evidence.
+- Mark the final candidate ready for review to trigger the complete existing CI matrix. Require the **Full merge verification** check and protected-file workflows, all on the current candidate; do not merge a draft or a failed/cancelled/partial run. Pushes to main always run the complete matrix. Manual CI dispatch is full but does not qualify publication.
+- Preserve the release workflow and exact-main-push-SHA CI preflight. Final external qualification and operator approval remain separate requirements; green CI never lifts HOLD.
+- Repository administrator must configure main ruleset/required checks and require current base before merge. Until configured, enforce the same checks explicitly before merging. Do not use branch protection bypasses.
+- Reuse compatible artifacts/caches only after measured correctness and retention checks; do not remove a test to shorten CI. Keep commits consolidated and avoid triggering repeated runs for trivial edits.

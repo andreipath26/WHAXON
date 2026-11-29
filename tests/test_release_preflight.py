@@ -44,8 +44,8 @@ class _Response:
 
 def test_green_ci_requires_success_for_same_commit_and_workflow():
     opener = Mock(return_value=_Response({"workflow_runs": [
-        {"name": "CI", "head_sha": "abc123", "status": "completed", "conclusion": "success"},
-        {"name": "CI", "head_sha": "other", "status": "completed", "conclusion": "success"},
+        {"name": "CI", "event": "push", "head_branch": "main", "head_sha": "abc123", "status": "completed", "conclusion": "success"},
+        {"name": "CI", "event": "push", "head_branch": "main", "head_sha": "other", "status": "completed", "conclusion": "success"},
         {"name": "README freeze", "head_sha": "abc123", "status": "completed", "conclusion": "success"},
     ]}))
     assert verify_release_commit.has_green_ci_for_exact_commit(
@@ -57,12 +57,23 @@ def test_green_ci_requires_success_for_same_commit_and_workflow():
 
 
 @pytest.mark.parametrize("run", [
-    {"name": "CI", "head_sha": "abc123", "status": "in_progress", "conclusion": None},
-    {"name": "CI", "head_sha": "other", "status": "completed", "conclusion": "success"},
-    {"name": "CI", "head_sha": "abc123", "status": "completed", "conclusion": "failure"},
+    {"name": "CI", "event": "push", "head_branch": "main", "head_sha": "abc123", "status": "in_progress", "conclusion": None},
+    {"name": "CI", "event": "push", "head_branch": "main", "head_sha": "other", "status": "completed", "conclusion": "success"},
+    {"name": "CI", "event": "push", "head_branch": "main", "head_sha": "abc123", "status": "completed", "conclusion": "failure"},
 ])
 def test_green_ci_rejects_nonmatching_or_incomplete_run(run):
     opener = Mock(return_value=_Response({"workflow_runs": [run]}))
+    assert not verify_release_commit.has_green_ci_for_exact_commit(
+        "owner/repo", "abc123", "token", opener=opener
+    )
+
+
+@pytest.mark.parametrize("event, branch", [("pull_request", "feature"), ("workflow_dispatch", "main"), ("push", "feature")])
+def test_release_rejects_development_runs(event, branch):
+    opener = Mock(return_value=_Response({"workflow_runs": [{
+        "name": "CI", "event": event, "head_branch": branch,
+        "head_sha": "abc123", "status": "completed", "conclusion": "success",
+    }]}))
     assert not verify_release_commit.has_green_ci_for_exact_commit(
         "owner/repo", "abc123", "token", opener=opener
     )

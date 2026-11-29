@@ -5,6 +5,8 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,7 +18,32 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  plan:
+    name: CI execution plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      full: ${{ steps.select.outputs.full }}
+      draft: ${{ steps.select.outputs.draft }}
+      versions: ${{ steps.select.outputs.versions }}
+      deployment: ${{ steps.select.outputs.deployment }}
+      packaging: ${{ steps.select.outputs.packaging }}
+      providers: ${{ steps.select.outputs.providers }}
+      security: ${{ steps.select.outputs.security }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: select
+        name: Select conservative CI tier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/select_tier.py
+
   engine-v2-e5-systemd-deployment:
+    needs: plan
+    if: needs.plan.outputs.deployment == 'true'
     name: Engine V2 E5 real systemd host smoke (Ubuntu)
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -130,6 +157,8 @@ jobs:
           sudo rm -f /etc/whaxon.env
 
   engine-v2-e5-docker-deployment:
+    needs: plan
+    if: needs.plan.outputs.deployment == 'true'
     name: Engine V2 E5 paired Docker web-worker smoke
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -366,6 +395,7 @@ jobs:
         run: docker compose -f docker-compose.e5.yml down || true
 
   test:
+    needs: plan
     # Keep package-install tests on the stable runner; newest Ubuntu release is exercised in dedicated smoke jobs.
     runs-on: ubuntu-24.04
     # The full xdist suite reached the previous 60-minute cap on Python 3.11/3.12.
@@ -373,7 +403,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ${{ fromJSON(needs.plan.outputs.versions) }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -411,9 +441,11 @@ jobs:
         run: python -m pytest tests/test_ai_boundary.py -v
 
       - name: Ruff
+        if: matrix.python-version == '3.12'
         run: ruff check src tests
 
       - name: Mypy
+        if: matrix.python-version == '3.12'
         run: mypy src
 
       - name: Install coverage plugin (Python 3.11 lane)
@@ -675,6 +707,8 @@ jobs:
 
 
   g07-upgrade-smoke:
+    needs: plan
+    if: needs.plan.outputs.packaging == 'true'
     name: G07 upgrade ${{ matrix['baseline-version'] }} to candidate (Python ${{ matrix.python-version }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -783,6 +817,8 @@ jobs:
           print("Post-upgrade Engine V2 mission storage initialized.")
           PY
   setup-platform-smoke:
+    needs: plan
+    if: needs.plan.outputs.packaging == 'true'
     name: setup smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -830,6 +866,8 @@ jobs:
 
 
   install-readiness-smoke:
+    needs: plan
+    if: needs.plan.outputs.packaging == 'true'
     name: G07 clean partial and offline wheel install
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -882,6 +920,8 @@ jobs:
           PY
 
   optional-extra-install-smoke:
+    needs: plan
+    if: needs.plan.outputs.packaging == 'true'
     name: G07 optional extra install (${{ matrix.extra }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -980,6 +1020,8 @@ jobs:
           retention-days: 30
 
   headless-server-smoke:
+    needs: plan
+    if: needs.plan.outputs.deployment == 'true'
     name: headless Linux server (no display)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1079,6 +1121,8 @@ jobs:
           PY
 
   setup-external-tool-smoke:
+    needs: plan
+    if: needs.plan.outputs.providers == 'true'
     name: curated apt tool installation smoke
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -1218,6 +1262,8 @@ jobs:
           retention-days: 30
 
   setup-homebrew-tool-smoke:
+    needs: plan
+    if: needs.plan.outputs.providers == 'true'
     name: curated Homebrew tool installation smoke
     runs-on: macos-latest
     timeout-minutes: 45
@@ -1288,6 +1334,8 @@ jobs:
           python tests/smoke_external_tools.py
 
   engine-v2-e1-security-regressions:
+    needs: plan
+    if: needs.plan.outputs.security == 'true'
     name: Engine V2 E1 security and recovery regressions
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -1344,6 +1392,8 @@ jobs:
           PY
 
   searchsploit-integration:
+    needs: plan
+    if: needs.plan.outputs.providers == 'true'
     name: SearchSploit real Exploit-DB integration
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -1402,6 +1452,8 @@ jobs:
           PY
 
   engine-v2-g01-controlled-lab:
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
     name: Engine V2 G01 fixed controlled-lab chain
     runs-on: ubuntu-26.04
     timeout-minutes: 45
@@ -1483,6 +1535,8 @@ jobs:
           sudo rm -rf artifacts/g01
 
   engine-v2-worker-egress-service-context:
+    needs: plan
+    if: needs.plan.outputs.deployment == 'true'
     name: Engine V2 worker and pinned scanner systemd boundary (Ubuntu)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1556,3 +1610,30 @@ jobs:
           sudo test ! -S "/run/user/$uid/bus"
       - name: Prove worker service resolution and per-task egress isolation
         run: sudo /opt/whaxon-egress-probe/bin/python /usr/local/libexec/whaxon-worker-egress-probe.py
+
+  full-merge-gate:
+    name: Full merge verification
+    if: always()
+    needs: [plan, engine-v2-e5-systemd-deployment, engine-v2-e5-docker-deployment, test, g07-upgrade-smoke, setup-platform-smoke, install-readiness-smoke, optional-extra-install-smoke, headless-server-smoke, setup-external-tool-smoke, setup-homebrew-tool-smoke, engine-v2-e1-security-regressions, searchsploit-integration, engine-v2-g01-controlled-lab, engine-v2-worker-egress-service-context]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every qualification job to succeed
+        env:
+          FULL: ${{ needs.plan.outputs.full }}
+          DRAFT: ${{ needs.plan.outputs.draft }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          results = json.loads(os.environ["NEEDS_JSON"])
+          failed = [name for name, job in results.items() if job["result"] != "success"]
+          if os.environ["FULL"] != "true" or os.environ["DRAFT"] != "false":
+              sys.exit("Draft development checks are not merge qualification. Mark ready for review.")
+          if failed:
+              sys.exit(f"Full merge verification failed: {failed}")
+          print("Every required job completed successfully.")
+          PY
