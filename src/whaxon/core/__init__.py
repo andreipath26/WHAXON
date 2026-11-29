@@ -1986,9 +1986,22 @@ class Core:
             def authorize(task):
                 return self.authorize_workflow_task_for_plan(plan_id, task)
 
+        if dispatch is None:
+            import inspect
+
+            async def dispatch_with_runtime_provider_context(task):
+                # The scheduler invokes dispatch only after the atomic durable
+                # dispatch marker. Bind the runtime identity for trusted
+                # in-plan provider transports; it is never serialized or passed
+                # to child scanner processes.
+                context = self.provider_authorization_context(task)
+                object.__setattr__(task, "_provider_authorization_context", context)
+                result = self.providers.dispatch(task)
+                return await result if inspect.isawaitable(result) else result
+
+            dispatch = dispatch_with_runtime_provider_context
         return WorkflowScheduler(
-            self.store, authorize=authorize,
-            dispatch=dispatch if dispatch is not None else self.providers.dispatch,
+            self.store, authorize=authorize, dispatch=dispatch,
             worker_id=worker_id,
         )
 
