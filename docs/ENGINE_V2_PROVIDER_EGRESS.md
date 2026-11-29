@@ -30,10 +30,11 @@ therefore requires the host NSS configuration to provide the local systemd-resol
 Unix socket (the `resolve` NSS module); if that trusted Unix resolver is unavailable,
 DNS resolution fails closed. The worker launches each scanner task in a transient
 `systemd-run --user --service-type=exec` service. Enable lingering for the `whaxon`
-account. The worker unit keeps `ProtectHome=true` and mounts only the user manager's
-`/run/user/<uid>/bus` socket read-only at `/run/whaxon-core/bus`. It sets
-`XDG_RUNTIME_DIR=/run/whaxon-core`; pinned hosts data and the bus alias live in that
-protected runtime directory. If the user manager or cgroup IP filter is
+account. The worker unit keeps `ProtectHome=true` and mounts the dedicated service account's
+user runtime directory read-only at `/run/whaxon-core/user-runtime`. It points
+`XDG_RUNTIME_DIR` and D-Bus at that alias; pinned hosts data stays in
+`/run/whaxon-core`. If the user runtime directory is unavailable, the bind is skipped
+and scanner dispatch fails closed. If the user manager or cgroup IP filter is
 unavailable, the scanner is not started.
 
 ## Per-task scanner policy
