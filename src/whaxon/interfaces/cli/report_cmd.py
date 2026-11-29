@@ -174,7 +174,36 @@ def main(args=None):
         print("  --open             open the report in the default viewer")
         print("  --clipboard        copy the report text to the system clipboard")
         print("  --all-findings     show every finding, not just critical/high")
+        print("  --verify FILE      verify cryptographic SHA-256 manifest integrity")
         return
+
+    if any(a in ("--verify", "--verify-manifest") for a in args):
+        for flag in ("--verify", "--verify-manifest"):
+            if flag in args:
+                idx = args.index(flag)
+                if idx + 1 >= len(args):
+                    print(_fail(f"Missing file argument for {flag}"), file=sys.stderr)
+                    sys.exit(2)
+                verify_path = Path(args[idx + 1])
+                if not verify_path.exists():
+                    print(_fail(f"File not found: {verify_path}"), file=sys.stderr)
+                    sys.exit(1)
+                try:
+                    envelope = json.loads(verify_path.read_text(encoding="utf-8"))
+                    if not isinstance(envelope, dict) or "payload" not in envelope or "integrity" not in envelope:
+                        print(_fail("Invalid whaxon report envelope: missing payload or integrity"), file=sys.stderr)
+                        sys.exit(1)
+                    canonical = json.dumps(envelope["payload"], default=str, sort_keys=True)
+                    digest = "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                    if digest == envelope["integrity"]:
+                        print(_ok(f"Manifest integrity VERIFIED: {digest}"))
+                        return
+                    else:
+                        print(_fail(f"Manifest integrity TAMPERED: expected {envelope['integrity']}, got {digest}"), file=sys.stderr)
+                        sys.exit(1)
+                except Exception as exc:
+                    print(_fail(f"Verification failed: {exc}"), file=sys.stderr)
+                    sys.exit(1)
 
     job_id = args[0] if args and not args[0].startswith("--") else None
     out_path = None

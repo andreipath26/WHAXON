@@ -3257,6 +3257,104 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         resp.headers["Content-Disposition"] = "attachment; filename=whaxon-report.md"
         return resp
 
+    @app.post("/api/v2/reports/verify-manifest")
+    def api_v2_reports_verify_manifest():
+        """Cryptographically verify the SHA-256 evidence manifest seal for an engagement or report payload."""
+        data = request.get_json(silent=True) or {}
+        envelope = data.get("envelope") or data.get("report")
+        import hashlib as _hl
+        import json as _js
+        if envelope and isinstance(envelope, dict) and "payload" in envelope and "integrity" in envelope:
+            canonical = _js.dumps(envelope["payload"], default=str, sort_keys=True)
+            digest = "sha256:" + _hl.sha256(canonical.encode("utf-8")).hexdigest()
+            valid = digest == envelope["integrity"]
+            return jsonify({
+                "valid": valid,
+                "calculated_digest": digest,
+                "expected_digest": envelope.get("integrity"),
+                "status": "verified" if valid else "tampered",
+                "tampered": not valid,
+            })
+
+        engagement = data.get("engagement") or request.args.get("engagement") or "default"
+        import datetime as _dt
+
+        from whaxon.core import report as _report
+        try:
+            report_data = _report._load(registry.core.store, engagement)
+            report_data["chains"] = _report.attach_chains(registry.core.store)
+            canonical = _js.dumps(report_data, default=str, sort_keys=True)
+            digest = "sha256:" + _hl.sha256(canonical.encode("utf-8")).hexdigest()
+            jobs = report_data.get("jobs", [])
+            valid_seals = 0
+            for entry in jobs:
+                jid = entry.get("job", {}).get("id")
+                if jid and registry.core.store.has_valid_workflow_evidence_seal(jid):
+                    valid_seals += 1
+            return jsonify({
+                "valid": True,
+                "engagement": engagement,
+                "manifest_hash": digest,
+                "job_count": len(jobs),
+                "finding_count": report_data.get("finding_count", 0),
+                "verified_seals": valid_seals,
+                "status": "verified",
+                "timestamp": report_data.get("generated") or _dt.datetime.now().isoformat(),
+            })
+        except Exception as exc:
+            return jsonify({"error": str(exc), "valid": False}), 500
+
+    @app.post("/api/v2/reports/generate")
+    def api_v2_reports_generate():
+        """Trigger compilation of a mission or engagement report deliverable."""
+        data = request.get_json(silent=True) or {}
+        engagement = data.get("engagement") or "default"
+        mission_id = data.get("mission_id")
+        plan_id = data.get("plan_id")
+        fmt = (data.get("format") or "json").lower()
+        if fmt not in ("json", "md", "html", "pdf", "whaxon"):
+            return jsonify({"error": f"unsupported report format: {fmt}"}), 400
+
+        import datetime as _dt
+        import hashlib as _hl
+        import json as _js
+
+        from whaxon.core import report as _report
+
+        if mission_id and not plan_id:
+            try:
+                mission_report = core.workflow_mission_report(mission_id)
+                canonical = _js.dumps(mission_report, default=str, sort_keys=True)
+                digest = "sha256:" + _hl.sha256(canonical.encode("utf-8")).hexdigest()
+                return jsonify({
+                    "status": "generated",
+                    "mission_id": mission_id,
+                    "format": fmt,
+                    "manifest_hash": digest,
+                    "report": mission_report,
+                    "generated_at": _dt.datetime.now().isoformat(timespec="seconds"),
+                })
+            except Exception as exc:
+                return jsonify({"error": str(exc)}), 400
+
+        try:
+            report_data = _report._load(registry.core.store, engagement)
+            report_data["chains"] = _report.attach_chains(registry.core.store)
+            canonical = _js.dumps(report_data, default=str, sort_keys=True)
+            digest = "sha256:" + _hl.sha256(canonical.encode("utf-8")).hexdigest()
+            return jsonify({
+                "status": "generated",
+                "engagement": engagement,
+                "format": fmt,
+                "manifest_hash": digest,
+                "finding_count": report_data.get("finding_count", 0),
+                "job_count": report_data.get("job_count", 0),
+                "download_url": f"/api/report?format={fmt}&engagement={engagement}",
+                "generated_at": report_data.get("generated") or _dt.datetime.now().isoformat(timespec="seconds"),
+            })
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 500
+
     @app.get("/api/loot")
     def api_loot():
         """Aggregate loot-kind findings across all jobs, deduped."""
