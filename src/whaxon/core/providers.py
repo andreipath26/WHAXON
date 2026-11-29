@@ -1021,6 +1021,9 @@ class FindingVerificationProvider:
             raise
         finally:
             parent_connection.close()
+            await asyncio.to_thread(validation_process.join, 0.5)
+            if validation_process.is_alive():
+                await _stop_validation_process(validation_process)
             self._validation_processes.pop(evidence_job_id, None)
         return {
             "job_id": evidence_job_id,
