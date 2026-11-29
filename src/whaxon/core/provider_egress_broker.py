@@ -100,6 +100,7 @@ def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], b
             raise ProviderEgressDenied("provider authorization changed before connect")
         sock = socket.socket(family, socket.SOCK_STREAM)
         sock.settimeout(timeout)
+        request_started = False
         try:
             if before_connect is not None and before_connect() is not True:
                 raise ProviderEgressDenied("provider authorization changed at connect boundary")
@@ -126,6 +127,9 @@ def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], b
                 raise ProviderEgressDenied(
                     "provider authorization changed before request bytes were sent"
                 )
+            # A partial write may already have reached the provider. Never
+            # retry on another address after beginning the HTTP request.
+            request_started = True
             conn.endheaders(body if body else None)
             response = conn.getresponse()
             data = response.read(16 * 1024 * 1024 + 1)
@@ -133,6 +137,8 @@ def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], b
                 raise ProviderEgressDenied("provider response exceeds broker limit")
             result_headers = {k: v for k, v in response.getheaders()}
             status = response.status
+            if before_connect is not None and before_connect() is not True:
+                raise ProviderEgressDenied("provider authorization changed before response delivery")
             conn.close()
             return status, result_headers, data
         except ProviderEgressDenied:
@@ -147,6 +153,10 @@ def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], b
                 sock.close()
             except OSError:
                 pass
+            if request_started:
+                raise ProviderEgressDenied(
+                    "provider request failed after transmission began; retry denied"
+                ) from exc
     raise ProviderEgressDenied("provider connection failed") from last_error
 
 
