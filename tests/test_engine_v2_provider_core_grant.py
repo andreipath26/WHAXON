@@ -351,3 +351,15 @@ def test_ollama_prompt_without_core_context_fails_before_socket(monkeypatch):
     backend = OllamaBackend("fixture-model", host="http://127.0.0.1:11434")
     with pytest.raises(BackendError, match="requires broker authorization|requires broker"):
         backend.chat([{"role": "user", "content": "sensitive prompt"}])
+
+
+def test_ollama_availability_does_not_probe_loopback_without_broker(monkeypatch):
+    from whaxon.ai.providers.backends.ollama import OllamaBackend
+
+    def forbidden_socket(*_args, **_kwargs):
+        raise AssertionError("health check must not open a direct loopback socket")
+
+    monkeypatch.setattr("socket.socket", forbidden_socket)
+    ok, reason = OllamaBackend("fixture-model").available()
+    assert ok is False
+    assert "approved broker context" in reason
