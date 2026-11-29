@@ -127,5 +127,11 @@ def normalize_target(raw: object) -> tuple[str, str]:
     elif ":" in candidate:
         return "", "host"
 
+    try:
+        address = ipaddress.ip_address(host_candidate)
+        return _canonical_ip(address), "ip"
+    except ValueError:
+        pass
+
     host = _canonical_hostname(host_candidate)
     return (host, "host") if host else ("", "host")
