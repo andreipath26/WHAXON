@@ -19,7 +19,7 @@ class OllamaBackend(LLMBackend):
         super().__init__(model, **options)
         self.host = validate_provider_endpoint((host or os.environ.get("WHAXON_OLLAMA_HOST") or DEFAULT_HOST), allow_loopback_http=True)
 
-    def chat(self, messages, timeout=180.0):
+    def chat(self, messages, timeout=180.0, authorization_context=None):
         payload = {
             "model": self.model,
             "messages": messages,
@@ -34,7 +34,7 @@ class OllamaBackend(LLMBackend):
             method="POST",
         )
         try:
-            with provider_urlopen(req, timeout=timeout, allow_loopback_http=True) as resp:
+            with provider_urlopen(req, timeout=timeout, allow_loopback_http=True, authorization_context=authorization_context) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as e:
             raise BackendError("ollama HTTP %s: %s" % (e.code, e.reason)) from e
