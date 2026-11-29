@@ -18,6 +18,7 @@ import pytest
 from whaxon.core.catalog import Tool, ToolCatalog
 from whaxon.core.events import EventBus
 from whaxon.core.runner import ToolRunner
+from whaxon.core.scope import ScopeMatch
 from whaxon.core.scheduler import WorkflowScheduler
 from whaxon.core.store import JobStore
 from whaxon.core.workflow import WorkflowPlan, WorkflowTask
@@ -39,6 +40,16 @@ class _EffectReceiver(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         pass
+
+
+class _LoopbackScope:
+    """Fixture V2 authorization for the loopback-only subprocess test."""
+    def check_for_execution(self, target):
+        return ScopeMatch(
+            target == "127.0.0.1",
+            "E3 fixture allows only loopback",
+            "127.0.0.1/32",
+        )
 
 
 class _Receiver:
@@ -268,7 +279,7 @@ def test_scheduler_cancellation_kills_runner_and_keeps_attempt_uncertain(tmp_pat
             binary="/bin/sleep", args="30",
         ),
     }
-    runner = ToolRunner(bus, catalog=catalog)
+    runner = ToolRunner(bus, catalog=catalog, scope=_LoopbackScope())
 
     async def dispatch(task):
         return await runner.run_tool(
