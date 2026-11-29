@@ -8,12 +8,7 @@ import pytest
 
 from whaxon.core import Core
 from whaxon.core.capabilities import CapabilityManifest
-from whaxon.core.provider_authorization import (
-    ProviderCapabilityAuthority,
-    SqliteCapabilityNonceStore,
-    provider_request_fingerprint,
-)
-from whaxon.core.provider_egress_broker import ProviderEgressBroker
+from whaxon.core.provider_authorization import provider_request_fingerprint
 from whaxon.core.workflow import WorkflowPlan, WorkflowTask
 
 
@@ -86,44 +81,34 @@ def _core_with_approved_task(tmp_path, *, approve: bool):
     return core, task, request, claim, manifest
 
 
-def test_core_mints_broker_context_from_persisted_active_approval(tmp_path):
+def test_core_derives_claims_and_context_from_persisted_active_approval(tmp_path):
     core, task, request, _claim, manifest = _core_with_approved_task(tmp_path, approve=True)
     assert core.store.mark_workflow_dispatch_started(
         "plan", task._attempt_id, approval_required=True,
     )
-    authority = ProviderCapabilityAuthority(
-        b"broker-owned-test-material-at-least-32-bytes",
-        issuer="test-broker", audience="provider-egress",
+
+    claims = core.derive_provider_capability_claims(
+        task, request, "test-broker", "provider-egress",
     )
-    broker = ProviderEgressBroker(
-        str(tmp_path / "provider.sock"),
-        authority=authority,
-        nonce_store=SqliteCapabilityNonceStore(tmp_path / "nonces.sqlite"),
-        revalidate=core.revalidate_provider_capability,
-    )
+    context = core.provider_authorization_context(task)
 
-    context = core.provider_authorization_context(task, request, broker)
+    assert context.plan_id == "plan"
+    assert context.task_id == task.id
+    assert context.attempt_id == task._attempt_id
+    assert claims.plan_id == "plan"
+    assert claims.task_id == task.id
+    assert claims.attempt_id == task._attempt_id
+    assert claims.approval_id == "approval-1"
+    assert claims.provider_id == manifest.provider_id
+    assert claims.manifest_fingerprint == manifest.fingerprint
+    assert claims.request_digest == task.inputs["provider_request_digest"]
 
-    assert context.claims.plan_id == "plan"
-    assert context.claims.task_id == task.id
-    assert context.claims.attempt_id == task._attempt_id
-    assert context.claims.approval_id == "approval-1"
-    assert context.claims.provider_id == manifest.provider_id
-    assert context.claims.manifest_fingerprint == manifest.fingerprint
-    assert context.claims.request_digest == task.inputs["provider_request_digest"]
-
-
-def test_core_refuses_grant_without_active_persisted_approval(tmp_path):
+def test_core_refuses_claims_without_active_persisted_approval(tmp_path):
     core, task, request, _claim, _manifest = _core_with_approved_task(tmp_path, approve=False)
-    authority = ProviderCapabilityAuthority(
-        b"broker-owned-test-material-at-least-32-bytes",
-        issuer="test-broker", audience="provider-egress",
-    )
-    broker = ProviderEgressBroker(
-        str(tmp_path / "provider.sock"),
-        authority=authority,
-        nonce_store=SqliteCapabilityNonceStore(tmp_path / "nonces.sqlite"),
-        revalidate=core.revalidate_provider_capability,
+    assert core.store.mark_workflow_dispatch_started(
+        "plan", task._attempt_id, approval_required=False,
     )
     with pytest.raises(PermissionError):
-        core.provider_authorization_context(task, request, broker)
+        core.derive_provider_capability_claims(
+            task, request, "test-broker", "provider-egress",
+        )
