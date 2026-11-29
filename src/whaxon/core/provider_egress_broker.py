@@ -105,6 +105,13 @@ def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], b
                     continue
                 conn.putheader(name, value)
             conn.putheader("Content-Length", str(len(body)))
+            # This is the request-effect linearization point: no HTTP headers
+            # or prompt bytes are written until Core rechecks persisted
+            # approval/scope after TCP connect and TLS setup.
+            if before_connect is not None and before_connect() is not True:
+                raise ProviderEgressDenied(
+                    "provider authorization changed before request bytes were sent"
+                )
             conn.endheaders(body if body else None)
             response = conn.getresponse()
             data = response.read(16 * 1024 * 1024 + 1)
