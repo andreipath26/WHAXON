@@ -203,6 +203,23 @@ class WorkflowScheduler:
                     attempt_id, "blocked", error="dispatch-boundary policy denied task",
                 )
                 return {"task_id": task.id, "status": "blocked"}
+            # Approved effects must be awaitable so revocation and worker
+            # shutdown can cancel the dispatch coroutine. Python cannot safely
+            # terminate an arbitrary thread; never launch an approved effect
+            # through the sync callback compatibility path.
+            dispatch_is_async = (
+                inspect.iscoroutinefunction(self.dispatch)
+                or inspect.iscoroutinefunction(type(self.dispatch).__call__)
+            )
+            if getattr(task, "_workflow_approval_required", False) is True and not dispatch_is_async:
+                self.store.finish_task_attempt(
+                    attempt_id, "blocked",
+                    error=(
+                        "approved provider dispatch must be async to enforce "
+                        "revocation cancellation"
+                    ),
+                )
+                return {"task_id": task.id, "status": "blocked"}
             if lease_lost.is_set() or not self.store.workflow_attempt_owned(attempt_id):
                 return {"task_id": task.id, "status": "uncertain"}
             if not self.store.mark_workflow_dispatch_started(
