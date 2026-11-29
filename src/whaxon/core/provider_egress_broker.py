@@ -7,14 +7,14 @@ authorization and dispatch-start revalidation.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+from email.message import Message
 import http.client
 import ipaddress
 import json
 import socket
 import ssl
 import struct
-from collections.abc import Callable
-from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, cast
 from urllib.parse import urlsplit
