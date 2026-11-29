@@ -72,7 +72,9 @@ def test_parallel_workers_cannot_dispatch_after_concurrent_approval_revocation(
     assert all(core.authorize_workflow_task_for_plan("plan", task) for task in tasks)
 
     original_authorize = core.authorize_workflow_task_for_plan
-    barrier_participants = 8
+    # The durable scheduler currently permits four active workers. Keep all
+    # 24 tasks competing in the run and synchronize every active worker.
+    barrier_participants = 4
     calls = Counter()
     second_pass_count = 0
     calls_lock = threading.Lock()
