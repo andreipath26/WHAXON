@@ -8,7 +8,8 @@ from urllib.request import Request
 import pytest
 
 from whaxon.core.provider_authorization import (
-    ProviderAuthorizationContext,\n    ProviderCapabilityAuthority,
+    ProviderAuthorizationContext,
+    ProviderCapabilityAuthority,
     ProviderCapabilityClaims,
     SqliteCapabilityNonceStore,
     create_provider_capability_nonce,
