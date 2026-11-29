@@ -25,7 +25,6 @@ def _finding_verification_process(connection, payload_dir, finding_data, target_
     """
     try:
         from .findings import Finding
-        from .validator import Validator
 
         finding = Finding(
             kind=finding_data["kind"], severity=finding_data["severity"],
@@ -891,10 +890,6 @@ class FindingVerificationProvider:
             lookup_hint=selected.get("lookup_hint", ""),
             request_context=selected.get("request_context", {}),
         )
-        validator = Validator(
-            Path(__file__).resolve().parents[1] / "data" / "payloads",
-            authorize_request=authorize_probe,
-        )
         evidence_job_id = _provider_execution_job_id(task)
         if self.store.get(evidence_job_id) is not None:
             raise RuntimeError("verification evidence id collision")
@@ -905,11 +900,6 @@ class FindingVerificationProvider:
             raise RuntimeError("could not start verification evidence job")
         self.store.mark_engine_v2_execution_job(evidence_job_id, expected)
         started = time.monotonic()
-
-        def run_validation():
-            if task.capability_id in self._VERIFY_ONLY:
-                return validator.validate(finding, target_url=task.target)
-            return validator.revalidate(finding, target_url=task.target)
 
         context = multiprocessing.get_context("spawn")
         parent_connection, child_connection = context.Pipe(duplex=True)
