@@ -178,3 +178,113 @@ def test_external_backend_transport_without_explicit_context_denies_before_socke
     request = urllib.request.Request("https://api.example.test/v1/infer", method="POST")
     with pytest.raises(BackendError, match="requires broker authorization"):
         provider_urlopen(request)
+
+
+def test_revocation_observed_at_connect_boundary(tmp_path, monkeypatch):
+    import whaxon.core.provider_egress_broker as broker_module
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _StubProviderHandler)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    port = upstream.server_address[1]
+    origin = f"http://127.0.0.1:{port}"
+    body = b"boundary"
+    claims = _claims(origin, port, body=body, headers={})
+    authority = ProviderCapabilityAuthority(
+        b"broker-test-key-material-at-least-32-bytes",
+        issuer="test-broker",
+        audience="provider-egress",
+    )
+    token = authority.issue(claims, allow_loopback_http=True)
+    checks = []
+    original_connect = broker_module._pinned_request
+
+    def track_no_connect(*args, **kwargs):
+        raise AssertionError("upstream transport must not start after revocation")
+
+    monkeypatch.setattr(broker_module, "_pinned_request", track_no_connect)
+
+    def revalidate(_claims):
+        checks.append("check")
+        return len(checks) == 1
+
+    broker = ProviderEgressBroker(
+        str(tmp_path / "boundary.sock"),
+        authority=authority,
+        nonce_store=SqliteCapabilityNonceStore(tmp_path / "boundary-nonces.sqlite"),
+        revalidate=revalidate,
+        allow_loopback_http=True,
+    )
+    thread = threading.Thread(target=broker.serve_forever, daemon=True)
+    thread.start()
+    try:
+        import time
+        for _ in range(100):
+            if (tmp_path / "boundary.sock").exists():
+                break
+            time.sleep(0.01)
+        request = Request(origin + claims.path, data=body, method="POST")
+        context = ProviderAuthorizationContext(
+            capability=token, socket_path=str(tmp_path / "boundary.sock"), claims=claims,
+        )
+        with pytest.raises(Exception, match="denied"):
+            ProviderBrokerClient(str(tmp_path / "boundary.sock")).open(
+                request, authorization_context=context,
+            )
+        assert len(checks) == 2
+        assert _StubProviderHandler.hits == 0
+    finally:
+        broker.shutdown()
+        thread.join(timeout=2)
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)
+
+
+def test_unix_broker_rejects_unapproved_peer_uid(tmp_path):
+    import os
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _StubProviderHandler)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    port = upstream.server_address[1]
+    origin = f"http://127.0.0.1:{port}"
+    body = b"peer"
+    claims = _claims(origin, port, body=body, headers={})
+    authority = ProviderCapabilityAuthority(
+        b"broker-test-key-material-at-least-32-bytes",
+        issuer="test-broker",
+        audience="provider-egress",
+    )
+    token = authority.issue(claims, allow_loopback_http=True)
+    broker = ProviderEgressBroker(
+        str(tmp_path / "peer.sock"),
+        authority=authority,
+        nonce_store=SqliteCapabilityNonceStore(tmp_path / "peer-nonces.sqlite"),
+        revalidate=lambda _claims: True,
+        allow_loopback_http=True,
+        allowed_client_uids={os.getuid() + 1},
+    )
+    thread = threading.Thread(target=broker.serve_forever, daemon=True)
+    thread.start()
+    try:
+        import time
+        for _ in range(100):
+            if (tmp_path / "peer.sock").exists():
+                break
+            time.sleep(0.01)
+        request = Request(origin + claims.path, data=body, method="POST")
+        context = ProviderAuthorizationContext(
+            capability=token, socket_path=str(tmp_path / "peer.sock"), claims=claims,
+        )
+        with pytest.raises(Exception):
+            ProviderBrokerClient(str(tmp_path / "peer.sock")).open(
+                request, authorization_context=context,
+            )
+        assert _StubProviderHandler.hits == 0
+    finally:
+        broker.shutdown()
+        thread.join(timeout=2)
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)
