@@ -54,6 +54,11 @@ def test_provider_environment_strips_ambient_proxy_settings(monkeypatch, name):
 def test_provider_environment_does_not_inherit_secrets_or_user_configuration(
     monkeypatch, name,
 ):
+    for safe_name in (
+        "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM", "NO_COLOR",
+        "SYSTEMROOT", "WINDIR", "PATHEXT",
+    ):
+        monkeypatch.delenv(safe_name, raising=False)
     monkeypatch.setenv("PATH", "/fixture/bin")
     monkeypatch.setenv(name, "sensitive-or-untrusted-value")
 
