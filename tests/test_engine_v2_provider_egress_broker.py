@@ -264,7 +264,7 @@ def test_unix_broker_rejects_unapproved_peer_uid(tmp_path):
             time.sleep(0.01)
         request = Request(origin + claims.path, data=body, method="POST")
         context = ProviderAuthorizationContext("plan", "task", "attempt")
-        with pytest.raises(Exception):
+        with pytest.raises(PermissionError):
             ProviderBrokerClient(str(tmp_path / "peer.sock"), expected_broker_uid=os.getuid()).open(
                 request, authorization_context=context,
             )
