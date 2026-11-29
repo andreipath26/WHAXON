@@ -62,12 +62,11 @@ def _write_fake_dig(directory: pathlib.Path) -> None:
     executable = directory / "dig"
     executable.write_text(
         "#!/bin/sh\n"
-        "printf 'invoked\\n' >> \"$DIG_INVOCATIONS\"\n"
+        "printf 'invoked\\n' >> \"$(dirname \"$0\")/../dig-invocations\"\n"
         "printf '203.0.113.10\\n'\n",
         encoding="utf-8",
     )
     executable.chmod(0o755)
-
 
 def test_catalog_dig_crash_after_seal_recovers_without_replay(
     tmp_path, monkeypatch,
