@@ -39,7 +39,7 @@ def run_hardened_entrypoint(module: str, *, app_name: str, argv=None) -> int:
     command = [
         systemd_run, "--user", "--scope", "--wait", "--collect", "--pipe",
         "--quiet", "--property=IPAddressDeny=any",
-        "--property=IPAddressAllow=localhost", "--",
+        "--",
         sys.executable, "-c", code,
     ]
     result = subprocess.run(command, env=_safe_environment(), check=False)
