@@ -170,9 +170,7 @@ class CoreAuthorizationIPCClient:
     def __init__(self, socket_path: str = CORE_AUTH_SOCKET,
                  expected_core_uid: int | None = None, timeout: float = 5.0):
         self.socket_path = socket_path
-        self.expected_core_uid = (
-            _read_uid(CORE_UID_FILE) if expected_core_uid is None else expected_core_uid
-        )
+        self.expected_core_uid = expected_core_uid
         self.timeout = timeout
 
     def _post(self, path: str, payload: dict) -> dict:
@@ -181,7 +179,11 @@ class CoreAuthorizationIPCClient:
         sock.settimeout(self.timeout)
         try:
             sock.connect(self.socket_path)
-            if _peer_uid(sock) != self.expected_core_uid:
+            expected_uid = (
+                _read_uid(CORE_UID_FILE)
+                if self.expected_core_uid is None else self.expected_core_uid
+            )
+            if _peer_uid(sock) != expected_uid:
                 raise PermissionError("Core IPC server UID mismatch")
             conn = http.client.HTTPConnection("localhost", timeout=self.timeout)
             conn.sock = sock
