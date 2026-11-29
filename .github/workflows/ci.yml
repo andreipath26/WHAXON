@@ -414,8 +414,150 @@ jobs:
       - name: Mypy
         run: mypy src
 
-      - name: Pytest
+      - name: Install coverage plugin (Python 3.11 lane)
+        if: matrix.python-version == '3.11'
+        run: python -m pip install pytest-cov
+
+      - name: Focused G02 and full pytest with coverage (Python 3.11 lane)
+        if: matrix.python-version == '3.11'
+        id: g02-pytest
+        env:
+          SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TESTED_SHA: ${{ github.sha }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set +e
+          python -m pytest tests/test_engine_v2_g02_*.py tests/test_engine_v2_provider_proxy_isolation.py -q -ra --junitxml=g02-focused-junit.xml
+          focused_status=$?
+          python -m pytest tests/ -q -ra --junitxml=g02-full-junit.xml --cov=whaxon.core --cov-report=term-missing --cov-report=json:g02-coverage.json
+          full_status=$?
+          echo "focused_exit=$focused_status" >> "$GITHUB_OUTPUT"
+          echo "full_exit=$full_status" >> "$GITHUB_OUTPUT"
+          if [ "$focused_status" -ne 0 ] || [ "$full_status" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Pytest (Python 3.12 and 3.13 lanes)
+        if: matrix.python-version != '3.11'
         run: python -m pytest tests/ -q -ra
+
+      - name: Write machine-readable G02 verification summary
+        if: always() && matrix.python-version == '3.11'
+        env:
+          SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TESTED_SHA: ${{ github.sha }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
+          FOCUSED_EXIT: ${{ steps.g02-pytest.outputs.focused_exit }}
+          FULL_EXIT: ${{ steps.g02-pytest.outputs.full_exit }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          def summarize(path):
+              report = Path(path)
+              result = {
+                  "junit_file": path,
+                  "junit_available": report.is_file(),
+                  "collected": 0,
+                  "passed": 0,
+                  "failed": 0,
+                  "errors": 0,
+                  "skipped": 0,
+              }
+              if report.is_file():
+                  root = ET.parse(report).getroot()
+                  cases = root.findall(".//testcase")
+                  result["collected"] = len(cases)
+                  result["failed"] = sum(
+                      child.tag == "failure"
+                      for case in cases for child in list(case)
+                  )
+                  result["errors"] = sum(
+                      child.tag == "error"
+                      for case in cases for child in list(case)
+                  )
+                  result["skipped"] = sum(
+                      child.tag == "skipped"
+                      for case in cases for child in list(case)
+                  )
+                  result["passed"] = (
+                      result["collected"] - result["failed"]
+                      - result["errors"] - result["skipped"]
+                  )
+              result["pass_rate_percent"] = (
+                  round(100 * result["passed"] / result["collected"], 2)
+                  if result["collected"] else None
+              )
+              return result
+
+          focused = summarize("g02-focused-junit.xml")
+          full = summarize("g02-full-junit.xml")
+          summary = {
+              "source_head_sha": os.environ["SOURCE_HEAD_SHA"],
+              "tested_sha": os.environ["TESTED_SHA"],
+              "workflow_run_id": os.environ["WORKFLOW_RUN_ID"],
+              "workflow_run_attempt": int(os.environ["WORKFLOW_RUN_ATTEMPT"]),
+              "focused_exit": os.environ.get("FOCUSED_EXIT"),
+              "full_exit": os.environ.get("FULL_EXIT"),
+              "focused_g02": focused,
+              "full_pytest": full,
+              "g02_gate_passed": (
+                  os.environ.get("FOCUSED_EXIT") == "0"
+                  and focused["junit_available"]
+                  and focused["collected"] > 0
+                  and focused["failed"] == 0
+                  and focused["errors"] == 0
+                  and focused["skipped"] == 0
+              ),
+              "full_suite_passed": (
+                  os.environ.get("FULL_EXIT") == "0"
+                  and full["junit_available"]
+                  and full["collected"] > 0
+                  and full["failed"] == 0
+                  and full["errors"] == 0
+              ),
+          }
+          Path("g02-test-summary.json").write_text(
+              json.dumps(summary, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          print(json.dumps(summary, indent=2, sort_keys=True))
+          PY
+
+      - name: Enforce G02 focused test result
+        if: always() && matrix.python-version == '3.11'
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path("g02-test-summary.json")
+          if not path.is_file():
+              raise SystemExit("machine-readable G02 test summary is missing")
+          result = json.loads(path.read_text(encoding="utf-8"))
+          if not result["g02_gate_passed"]:
+              raise SystemExit("G02 focused suite requires zero failures, errors, and skips")
+          if not result["full_suite_passed"]:
+              raise SystemExit("full pytest suite has failures, errors, or did not complete")
+          PY
+
+      - name: Upload G02 pytest and coverage evidence
+        if: always() && matrix.python-version == '3.11'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: g02-verification-${{ github.sha }}-run-${{ github.run_id }}
+          path: |
+            g02-focused-junit.xml
+            g02-full-junit.xml
+            g02-coverage.json
+            g02-test-summary.json
+          if-no-files-found: warn
+          retention-days: 90
 
       - name: Build distributions and validate metadata
         run: |
