@@ -13,10 +13,8 @@ import json
 import socket
 import ssl
 import struct
-import threading
-from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Callable
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
 from .provider_authorization import (
