@@ -124,7 +124,7 @@ def test_scope_and_resolution_share_the_same_canonical_host_identity(
         ),
     )
 
-    decision = scope.check_for_pinned_execution("https://BÜCHER.example.:443/")
+    decision = scope.check("https://BÜCHER.example.:443/")
     assert decision.allowed
     result = scope.resolve_for_execution("bücher.example", port=443)
 
