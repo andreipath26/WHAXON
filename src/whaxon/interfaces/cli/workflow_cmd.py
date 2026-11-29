@@ -854,6 +854,7 @@ def main(args: list[str] | None = None) -> int:
             return 0
         if options.command == "plan" and options.plan_command == "serve-requests":
             import signal
+
             from whaxon.core.provider_authorization_ipc import (
                 BROKER_UID_FILE, CoreAuthorizationIPCServer, _read_uid,
             )
