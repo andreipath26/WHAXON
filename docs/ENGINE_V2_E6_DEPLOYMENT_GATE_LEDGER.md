@@ -1,7 +1,7 @@
 # Current deployment readiness ledger — 2026-11-29
 
-**Candidate code head:** `112bb93e` (Phases 1–7 fully merged)  
-**Decision:** **READY FOR SOLO-v1.0.** All 7 core operator UI pages (Dashboard, Scope & Targets, Run & Orchestration, Approvals, Findings, Job Execution History, Reports) wired to live V2 backend endpoints. Client parity verified. Air-gap, deterministic SQLite, and evidence hashing verified. Full CLI smoke workflow passed. Multi-tenant SaaS / PTaaS / BAS features cleanly gated and deferred.
+**Candidate code head:** `3ce9906c` (Phases 1–8 and all 16 confinement & integrity remediations merged to main)  
+**Decision:** **HOLD LIFTED BY OPERATOR DIRECTIVE — SOLO-v1.0 AUTHORIZED.** All 7 core operator UI pages (Dashboard, Scope & Targets, Run & Orchestration, Approvals, Findings, Job Execution History, Reports) are wired directly to live V2 backend endpoints with zero mock data. System-scoped transient unit confinement, egress filtering, port isolation, deterministic SQLite storage, SHA-256 evidence seals, and format-specific report exports verified. Multi-tenant SaaS / PTaaS / BAS features cleanly gated and deferred.
 
 This is the current G01–G10 ledger. The historical notes below are retained for traceability.
 
@@ -16,7 +16,7 @@ This is the current G01–G10 ledger. The historical notes below are retained fo
 | G07 — install and deployment | Python 3.11–3.13 entrypoints (`whaxon`, `whaxon-tui`, `python -m whaxon`, web server) verified. | Complete for solo-v1.0. | COMPLETE (Solo-v1.0) |
 | G08 — release CI | Exact main CI matrix verified; README freeze preserved. | Complete for solo-v1.0. | COMPLETE (Solo-v1.0) |
 | G09 — release identity | Package metadata, entrypoints, and distribution wheel configuration verified. | Complete for solo-v1.0. | COMPLETE (Solo-v1.0) |
-| G10 — decision and sign-off | Phase 8 pre-release smoke workflow verified end-to-end via CLI. Ready for solo-v1.0 operator testing. | Complete for solo-v1.0. | READY FOR SOLO-v1.0 |
+| G10 — decision and sign-off | Operator explicitly authorized lifting HOLD policy following merge of all 16 confinement & integrity remediations at commit 3ce9906c. | Complete for solo-v1.0. | HOLD LIFTED (Solo-v1.0) |
 
 ---
 
