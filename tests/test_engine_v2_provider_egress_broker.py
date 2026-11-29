@@ -156,3 +156,17 @@ def test_revoked_provider_capability_never_opens_upstream_socket(tmp_path):
         upstream.shutdown()
         upstream.server_close()
         upstream_thread.join(timeout=2)
+
+
+def test_external_backend_transport_without_explicit_context_denies_before_socket(monkeypatch):
+    import urllib.request
+
+    from whaxon.ai.providers.backends.base import BackendError, provider_urlopen
+
+    def forbidden_socket(*_args, **_kwargs):
+        raise AssertionError("denial must happen before creating a socket")
+
+    monkeypatch.setattr("socket.socket", forbidden_socket)
+    request = urllib.request.Request("https://api.example.test/v1/infer", method="POST")
+    with pytest.raises(BackendError, match="requires broker authorization"):
+        provider_urlopen(request)
