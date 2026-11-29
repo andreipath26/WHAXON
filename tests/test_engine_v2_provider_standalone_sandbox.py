@@ -95,6 +95,7 @@ def test_worker_service_hides_home_and_exposes_only_the_user_bus():
     assert "ProtectHome=true" in text
     assert "BindReadOnlyPaths=/run/user/%U/bus" in text
     assert "BindReadOnlyPaths=/run/user/%U\n" not in text
+    assert "WHAXON_CORE_RUNTIME_DIR=/run/whaxon-core" in text
     assert "RuntimeDirectory=whaxon-core" in text
     assert "RuntimeDirectoryMode=0750" in text
 
