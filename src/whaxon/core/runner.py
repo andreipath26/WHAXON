@@ -790,31 +790,44 @@ class ToolRunner:
         return clean
 
     @staticmethod
-    def _resolver_allow_cidrs() -> set[str]:
-        """Allow only configured local DNS stub addresses, never all loopback."""
+    def _target_hostname(target: str) -> str:
+        """Return a normalized DNS hostname for a target, or empty for IP literals."""
         import ipaddress
+        from urllib.parse import urlsplit
 
-        allowed = set()
+        candidate = target if "://" in target else "//" + target
         try:
-            lines = Path("/etc/resolv.conf").read_text(encoding="utf-8").splitlines()
-        except OSError:
-            return allowed
-        for line in lines:
-            fields = line.strip().split()
-            if len(fields) >= 2 and fields[0] == "nameserver":
-                try:
-                    address = ipaddress.ip_address(fields[1].split("%", 1)[0])
-                except ValueError:
-                    continue
-                allowed.add(
-                    f"{address.compressed}/{32 if address.version == 4 else 128}",
-                )
-        return allowed
+            host = urlsplit(candidate).hostname or ""
+            ipaddress.ip_address(host.split("%", 1)[0])
+            return ""
+        except ValueError:
+            return host.rstrip(".").encode("idna").decode("ascii").lower()
+
+    @staticmethod
+    def _cleanup_sandbox_hosts(argv: Sequence[str]) -> None:
+        """Remove the private per-task hosts file after systemd-run exits."""
+        for argument in argv:
+            prefix = "--property=BindReadOnlyPaths="
+            if argument.startswith(prefix):
+                source = argument[len(prefix):].split(":", 1)[0]
+                if source.startswith("/tmp/whaxon-hosts-"):
+                    try:
+                        Path(source).unlink()
+                    except FileNotFoundError:
+                        pass
 
     def _sandbox_tool_argv(self, argv: Sequence[str], target: str) -> list[str]:
-        """Launch a scanner under an exact one-task IP allowlist."""
+        """Launch a scanner with pinned hosts and a deny-by-default IP allowlist.
+
+        DNS is deliberately unavailable inside the task scope. The only hostname
+        mapping is the one approved by the V2 resolver before dispatch, preventing
+        tools from issuing arbitrary DNS queries or escaping through rebinding.
+        systemd IPAddressAllow is IP-based and cannot constrain ports; all ports
+        on the task's explicitly authorized pinned IPs remain reachable.
+        """
         import ipaddress
         import shutil
+        import tempfile
 
         systemd_run = shutil.which("systemd-run")
         if not systemd_run:
@@ -832,20 +845,47 @@ class ToolRunner:
         addresses = getattr(resolution, "addresses", ())
         if not addresses:
             raise RuntimeError("scope returned no pinned scanner destinations")
-        cidrs = set(self._resolver_allow_cidrs())
+
+        pinned_ips = set()
         for address in addresses:
             sockaddr = getattr(address, "sockaddr", None)
             if not isinstance(sockaddr, tuple) or not sockaddr:
                 raise RuntimeError("scope returned malformed pinned socket address")
             ip_text = str(sockaddr[0]).split("%", 1)[0]
-            ip = ipaddress.ip_address(ip_text)
-            cidrs.add(f"{ip.compressed}/{32 if ip.version == 4 else 128}")
+            pinned_ips.add(ipaddress.ip_address(ip_text))
+
+        hostname = self._target_hostname(target)
+        if hostname:
+            hosts_lines = [
+                f"{ip.compressed} {hostname}" for ip in sorted(
+                    pinned_ips, key=lambda item: (item.version, int(item)),
+                )
+            ]
+        else:
+            hosts_lines = []
+        fd, hosts_path = tempfile.mkstemp(prefix="whaxon-hosts-", text=True)
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as hosts_file:
+                hosts_file.write("\n".join(hosts_lines) + ("\n" if hosts_lines else ""))
+                hosts_file.flush()
+                os.fsync(hosts_file.fileno())
+            os.chmod(hosts_path, 0o400)
+        except Exception:
+            try:
+                os.unlink(hosts_path)
+            except OSError:
+                pass
+            raise
+
         command = [
             systemd_run, "--user", "--scope", "--wait", "--collect", "--pipe",
             "--quiet", "--property=IPAddressDeny=any",
+            f"--property=BindReadOnlyPaths={hosts_path}:/etc/hosts",
+            "--property=BindReadOnlyPaths=/dev/null:/etc/resolv.conf",
         ]
         command.extend(
-            f"--property=IPAddressAllow={cidr}" for cidr in sorted(cidrs)
+            f"--property=IPAddressAllow={ip.compressed}/{32 if ip.version == 4 else 128}"
+            for ip in sorted(pinned_ips, key=lambda item: (item.version, int(item)))
         )
         command.extend(["--", *argv])
         return command
