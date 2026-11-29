@@ -18,8 +18,8 @@ import pytest
 from whaxon.core.catalog import Tool, ToolCatalog
 from whaxon.core.events import EventBus
 from whaxon.core.runner import ToolRunner
-from whaxon.core.scope import ScopeMatch
 from whaxon.core.scheduler import WorkflowScheduler
+from whaxon.core.scope import ScopeMatch
 from whaxon.core.store import JobStore
 from whaxon.core.workflow import WorkflowPlan, WorkflowTask
 
