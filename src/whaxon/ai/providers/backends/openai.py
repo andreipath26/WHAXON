@@ -6,7 +6,7 @@ import os
 import urllib.error
 import urllib.request
 
-from .base import BackendError, LLMBackend, validate_provider_endpoint
+from .base import BackendError, LLMBackend, provider_urlopen, validate_provider_endpoint
 
 DEFAULT_HOST = "https://api.openai.com"
 
@@ -49,7 +49,7 @@ class OpenAIBackend(LLMBackend):
         body = None
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with provider_urlopen(req, timeout=timeout) as resp:
                     body = resp.read().decode("utf-8")
                 last_exc = None
                 break
