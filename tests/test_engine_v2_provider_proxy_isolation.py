@@ -81,3 +81,15 @@ def test_provider_environment_preserves_only_explicit_runtime_settings(monkeypat
     environment = _provider_process_environment()
 
     assert environment == {"PATH": "/fixture/bin", "LANG": "C.UTF-8"}
+
+
+def test_provider_environment_uses_only_an_explicit_isolated_home(monkeypatch):
+    monkeypatch.setenv("PATH", "/fixture/bin")
+    monkeypatch.setenv("HOME", "/home/host-user-with-secrets")
+
+    environment = _provider_process_environment(
+        isolated_home="/tmp/whaxon-private-home",
+    )
+
+    assert environment["HOME"] == "/tmp/whaxon-private-home"
+    assert environment["PATH"] == "/fixture/bin"
