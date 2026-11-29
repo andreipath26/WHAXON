@@ -235,6 +235,7 @@ def test_worker_service_denies_direct_network_and_configures_user_manager():
 
     unit = Path("whaxon-workflow-worker.service").read_text(encoding="utf-8")
     assert "IPAddressDeny=any" in unit
+    assert "RestrictAddressFamilies=AF_UNIX" in unit
     assert "IPAddressAllow=localhost" not in unit
     assert "XDG_RUNTIME_DIR=/run/user/%U" in unit
     assert "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus" in unit
