@@ -4435,6 +4435,22 @@ class JobStore:
             if plan["status"] == "cancel_requested":
                 c.execute("COMMIT")
                 return "plan_cancelled"
+            # Consent is a live execution boundary, not only a dispatch-time
+            # check. If an operator revokes approval while an approved task is
+            # running, signal the scheduler so async providers are cancelled
+            # and the attempt is retained as uncertain for reconciliation.
+            revoked_approval = c.execute(
+                "SELECT 1 FROM workflow_tasks AS task "
+                "JOIN workflow_approvals AS approval "
+                "ON approval.plan_id=task.plan_id "
+                "AND approval.task_key=task.task_key "
+                "WHERE task.plan_id=? AND task.status='running' "
+                "AND approval.revoked_at IS NOT NULL LIMIT 1",
+                (plan_id,),
+            ).fetchone()
+            if revoked_approval is not None:
+                c.execute("COMMIT")
+                return "approval_revoked"
             now = time.time()
             mission_deadline = c.execute(
                 "SELECT deadline_at FROM mission_deadlines WHERE mission_id=?",
