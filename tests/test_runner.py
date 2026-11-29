@@ -9,6 +9,7 @@ run without an explicit decorator.
 from __future__ import annotations
 
 import asyncio
+import shlex
 import sys
 from pathlib import Path
 
@@ -356,14 +357,14 @@ async def test_timeout_kills_descendant_processes(tmp_path):
             os.kill(child_pid, 0)
 
 async def test_run_handles_single_output_line_larger_than_stream_limit():
-    runner, bus, _ = _runner(tools=[])
-    rec = _Recorder(bus)
-    await runner.run(
-        "test-output",
-        argv=[sys.executable, "-c", "print('x' * 200000, end='')"],
-        target="127.0.0.1",
-        timeout_s=5,
+    tool = Tool(
+        id="test-output", name="Test output", category="test",
+        binary=sys.executable,
+        args="-c " + shlex.quote("print('x' * 200000, end='')"),
     )
+    runner, bus, _ = _runner(tools=[tool])
+    rec = _Recorder(bus)
+    await runner.run_tool("test-output", "127.0.0.1", timeout_s=5)
     output = [event.line for event in rec.events["output"]]
     assert len(output) == 1
     assert "[line truncated]" in output[0]
@@ -373,14 +374,14 @@ async def test_run_handles_single_output_line_larger_than_stream_limit():
 
 
 async def test_run_caps_excessive_subprocess_output():
-    runner, bus, _ = _runner(tools=[])
-    rec = _Recorder(bus)
-    await runner.run(
-        "test-output",
-        argv=[sys.executable, "-c", "print('x\\n' * 6000, end='')"],
-        target="127.0.0.1",
-        timeout_s=5,
+    tool = Tool(
+        id="test-output", name="Test output", category="test",
+        binary=sys.executable,
+        args="-c " + shlex.quote("print('x\\n' * 6000, end='')"),
     )
+    runner, bus, _ = _runner(tools=[tool])
+    rec = _Recorder(bus)
+    await runner.run_tool("test-output", "127.0.0.1", timeout_s=5)
     output = [event.line for event in rec.events["output"]]
     assert len(output) == 5001
     assert "output truncated" in output[-1]
