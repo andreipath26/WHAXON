@@ -932,7 +932,7 @@ class ToolRunner:
             ))
             self._bus.publish(JobFailed(job_id=job_id, error=f"tool not found: {e}", lease_token=lease_token))
             raise
-        except Exception:
+        except BaseException:
             self._cleanup_sandbox_hosts(sandbox_argv)
             raise
 
