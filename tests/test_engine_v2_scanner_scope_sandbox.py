@@ -132,6 +132,8 @@ def test_live_systemd_scope_allows_only_the_resolved_scanner_ip():
     common = [
         systemd_run, "--user", "--scope", "--wait", "--collect", "--pipe", "--quiet",
         "--property=IPAddressDeny=any",
+        "--property=RestrictAddressFamilies=AF_INET AF_INET6",
+        "--property=InaccessiblePaths=/run/whaxon-egress",
     ]
     allowed = subprocess.run(
         common + [f"--property=IPAddressAllow={host_ip}/32", "--", sys.executable, "-c", probe],
