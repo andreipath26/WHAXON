@@ -33,7 +33,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from whaxon.core.target_identity import normalize_target
+from whaxon.core.target_identity import normalize_dns_name, normalize_target
 
 
 @dataclass(frozen=True)
@@ -724,10 +724,10 @@ class ScopeManager:
         if not self._enabled:
             return ScopeMatch(allowed=True, reason="scope disabled")
         try:
-            host, kind = _normalize_target(raw_target)
+            host = normalize_dns_name(raw_target)
         except (TypeError, ValueError):
             return ScopeMatch(allowed=False, reason="invalid DNS target")
-        if kind != "host" or not host:
+        if not host:
             return ScopeMatch(allowed=False, reason="DNS query requires a hostname")
         for rule in self._out:
             if _rule_matches_host(rule, host):
