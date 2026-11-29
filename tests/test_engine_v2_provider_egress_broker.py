@@ -181,8 +181,6 @@ def test_external_backend_transport_without_explicit_context_denies_before_socke
 
 
 def test_revocation_observed_at_connect_boundary(tmp_path, monkeypatch):
-    import whaxon.core.provider_egress_broker as broker_module
-
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), _StubProviderHandler)
     upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
     upstream_thread.start()
@@ -197,16 +195,11 @@ def test_revocation_observed_at_connect_boundary(tmp_path, monkeypatch):
     )
     token = authority.issue(claims, allow_loopback_http=True)
     checks = []
-    original_connect = broker_module._pinned_request
-
-    def track_no_connect(*args, **kwargs):
-        raise AssertionError("upstream transport must not start after revocation")
-
-    monkeypatch.setattr(broker_module, "_pinned_request", track_no_connect)
-
     def revalidate(_claims):
         checks.append("check")
-        return len(checks) == 1
+        # verify succeeds; the pre-socket check succeeds; the final
+        # immediately-before-connect check observes revocation.
+        return len(checks) < 3
 
     broker = ProviderEgressBroker(
         str(tmp_path / "boundary.sock"),
@@ -231,7 +224,7 @@ def test_revocation_observed_at_connect_boundary(tmp_path, monkeypatch):
             ProviderBrokerClient(str(tmp_path / "boundary.sock")).open(
                 request, authorization_context=context,
             )
-        assert len(checks) == 2
+        assert len(checks) == 3
         assert _StubProviderHandler.hits == 0
     finally:
         broker.shutdown()
