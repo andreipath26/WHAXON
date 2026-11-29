@@ -491,15 +491,19 @@ class ScopeManager:
         ):
             return ScopeMatch(False, "invalid pinned execution target")
         host, kind = _normalize_target(raw_target)
-        if not host or kind not in {"host", "ip"}:
-            return ScopeMatch(False, "pinned execution requires a bare hostname or IP")
+        if not host or kind not in {"host", "ip", "url"}:
+            return ScopeMatch(False, "invalid pinned execution target")
+        # Direct-target scanners commonly accept full HTTP(S) URLs, including
+        # non-default ports and paths. The canonical parser validates the URL
+        # without resolving it; the supervised runner later resolves once and
+        # pins the resulting socket addresses before connecting.
         if kind == "host" and (
             "://" in raw_target or ":" in raw_target
             or any(char in raw_target for char in "/?#@[]%")
         ):
-            return ScopeMatch(False, "pinned execution requires a bare hostname")
+            return ScopeMatch(False, "pinned execution requires a bare hostname or HTTP(S) URL")
         if kind == "ip" and raw_target.strip() != host:
-            return ScopeMatch(False, "pinned execution requires a bare IP literal")
+            return ScopeMatch(False, "pinned execution requires a bare IP literal or HTTP(S) URL")
         if not self._enabled:
             return ScopeMatch(True, "scope disabled")
         for rule in self._out:
@@ -508,7 +512,15 @@ class ScopeManager:
             ):
                 return ScopeMatch(False, "matches out-of-scope rule", rule)
         if kind == "ip":
-            return self.check(raw_target)
+            return self.check(host)
+        if kind == "url":
+            # URL paths and queries do not change network scope identity.
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                pass
+            else:
+                return self.check(host)
         for rule in self._in:
             if _rule_matches_host(rule, host):
                 return ScopeMatch(True, "matches explicit in-scope hostname rule", rule)

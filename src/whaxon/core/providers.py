@@ -98,6 +98,11 @@ _CATALOG_TARGETS = {
     "dnsrecon": ("hostname",),
     "arjun": ("url",),
 }
+# These catalog tools connect to the assessed target directly. Their
+# supervised runner path pins DNS results and applies scoped egress.
+_PINNED_TARGET_SCANNERS = frozenset({
+    "nmap", "nikto", "gobuster", "ffuf", "nuclei", "wpscan", "sqlmap", "arjun",
+})
 # Stable operation identities (not scanner or executable names). These are
 # conservative aliases for the currently admitted, fixed-argv local adapters.
 # An alias has no permission/validation authority of its own.
@@ -245,6 +250,10 @@ class CatalogAdapterProvider:
                 permissions=("network.scan",),
                 side_effects=("network_traffic", "target_service_logs"),
                 impact="moderate",
+                scope_mode=(
+                    "pinned_network"
+                    if tool.id in _PINNED_TARGET_SCANNERS else "network"
+                ),
                 readiness="registered",
                 timeout_s=300.0,
                 input_schema={"type": "object", "properties": {}, "additionalProperties": False},

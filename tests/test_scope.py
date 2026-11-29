@@ -379,6 +379,69 @@ def test_pinned_scheduler_preflight_is_non_resolving(scope_file, monkeypatch):
     assert result.matched_rule == "scan.acme.test"
 
 
+@pytest.mark.parametrize("target", [
+    "https://scan.acme.test:4280/",
+    "http://scan.acme.test/path?q=1",
+])
+def test_pinned_scheduler_preflight_accepts_scoped_http_url_without_dns(
+    scope_file, monkeypatch, target,
+):
+    import socket
+
+    from whaxon.core.scope import ScopeManager
+
+    scope = ScopeManager(scope_file({
+        "enabled": True,
+        "in_scope": ["scan.acme.test"],
+        "out_of_scope": ["other.acme.test"],
+    }))
+
+    def unexpected_resolution(*_args, **_kwargs):
+        pytest.fail("scheduler preflight must not resolve URL hostnames")
+
+    monkeypatch.setattr(socket, "getaddrinfo", unexpected_resolution)
+    result = scope.check_for_pinned_execution(target)
+
+    assert result.allowed is True
+    assert result.matched_rule == "scan.acme.test"
+
+
+@pytest.mark.parametrize("target", [
+    "https://outside.example.test:4280/",
+    "ftp://scan.acme.test/",
+    "https://user@scan.acme.test/",
+    "https://scan.acme.test:99999/",
+    "https://scan.acme.test/#fragment",
+])
+def test_pinned_scheduler_preflight_rejects_invalid_or_out_of_scope_urls(
+    scope_file, target,
+):
+    from whaxon.core.scope import ScopeManager
+
+    scope = ScopeManager(scope_file({
+        "enabled": True,
+        "in_scope": ["scan.acme.test"],
+        "out_of_scope": [],
+    }))
+
+    result = scope.check_for_pinned_execution(target)
+
+    assert result.allowed is False
+
+
+def test_pinned_scheduler_preflight_accepts_in_scope_ip_http_url(scope_file):
+    from whaxon.core.scope import ScopeManager
+
+    scope = ScopeManager(scope_file({
+        "enabled": True, "in_scope": ["192.0.2.10"], "out_of_scope": [],
+    }))
+
+    result = scope.check_for_pinned_execution("https://192.0.2.10:4280/path")
+
+    assert result.allowed is True
+    assert result.matched_rule == "192.0.2.10"
+
+
 @pytest.mark.parametrize("target", [" scan.acme.test", "scan.acme.test "])
 def test_pinned_preflight_rejects_whitespace_targets(scope_file, target):
     from whaxon.core.scope import ScopeManager

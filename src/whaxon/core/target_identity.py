@@ -106,7 +106,12 @@ def normalize_target(raw: object) -> tuple[str, str]:
             parsed = urlsplit(raw)
             if parsed.scheme.lower() not in {"http", "https"}:
                 return "", "url"
-            if not parsed.netloc or parsed.username is not None or parsed.password is not None:
+            if (
+                not parsed.netloc
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.fragment
+            ):
                 return "", "url"
             port = parsed.port
             if port is not None and not 1 <= port <= 65535:

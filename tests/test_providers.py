@@ -62,6 +62,23 @@ def _tool(tool_id="nmap", *, available=True, category="recon"):
     return SimpleNamespace(id=tool_id, available=available, category=category)
 
 
+@pytest.mark.parametrize("tool_id", [
+    "nmap", "nikto", "gobuster", "ffuf", "nuclei", "wpscan", "sqlmap", "arjun",
+])
+def test_direct_target_catalog_scanners_declare_pinned_network_scope(
+    monkeypatch, tool_id,
+):
+    import whaxon.adapters
+
+    monkeypatch.setattr(whaxon.adapters, "get_adapter", lambda _tool_id: object())
+    provider = CatalogAdapterProvider(
+        catalog=_Catalog([_tool(tool_id)]), runner=_Runner(), store=_Store(),
+        registry=CapabilityRegistry(),
+    )
+
+    assert provider.bindings()[0].scope_mode == "pinned_network"
+
+
 def test_catalog_adapter_provider_executes_through_core_runner(monkeypatch):
     import whaxon.adapters
 
