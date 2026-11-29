@@ -124,7 +124,8 @@ class LLMProvider(Provider):
         for _attempt in range(self.max_retries + 1):
             try:
                 if authorization_context is None:
-                    raw = self.backend.chat(messages)\n                else:
+                    raw = self.backend.chat(messages)
+                else:
                     raw = self.backend.chat(messages, authorization_context=authorization_context)
             except BackendError as e:
                 return Action.ask_human(
