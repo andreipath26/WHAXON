@@ -53,7 +53,12 @@ def _resolve_public(host: str, port: int, *, allow_loopback: bool = False) -> li
         raise ProviderEgressDenied("provider DNS returned no addresses")
     for _family, sockaddr in addresses:
         ip = ipaddress.ip_address(sockaddr[0])
-        if not ip.is_global and not (allow_loopback and ip.is_loopback):
+        if allow_loopback:
+            if not ip.is_loopback:
+                raise ProviderEgressDenied(
+                    "loopback HTTP provider host resolved outside loopback"
+                )
+        elif not ip.is_global:
             raise ProviderEgressDenied("provider destination resolved to a non-public address")
     # Deduplicate while preserving resolver preference.
     seen = set()
