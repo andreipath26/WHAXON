@@ -11,7 +11,7 @@ import re
 from urllib.parse import urlsplit
 
 _LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-_INVALID_HOST_CHARS = frozenset("/?#@\\\\%[]")
+_INVALID_HOST_CHARS = frozenset("/?#@%[]")
 
 
 def _canonical_hostname(value: str) -> str:
@@ -19,7 +19,7 @@ def _canonical_hostname(value: str) -> str:
         return ""
     if any(ord(char) < 33 or ord(char) == 127 for char in value):
         return ""
-    if any(char in _INVALID_HOST_CHARS for char in value):
+    if chr(92) in value or any(char in _INVALID_HOST_CHARS for char in value):
         return ""
     # Permit one DNS absolute-name dot; reject repeated trailing dots.
     if value.endswith(".."):
@@ -58,7 +58,7 @@ def normalize_target(raw: object) -> tuple[str, str]:
         return "", "host"
     if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in raw):
         return "", "host"
-    if "\\\\" in raw:
+    if chr(92) in raw:
         return "", "host"
 
     if "://" in raw:
