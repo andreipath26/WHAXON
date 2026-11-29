@@ -196,9 +196,10 @@ class SqliteCapabilityNonceStore:
             connection.execute(
                 "DELETE FROM provider_capability_nonces WHERE expires_at<=?", (current,),
             )
-            connection.execute(
-                "DELETE FROM provider_attempt_request_uses WHERE expires_at<=?", (current,),
-            )
+            # Attempt-use rows outlive short-lived capabilities. Expiring a
+            # token must not reset the aggregate one-request budget while its
+            # workflow attempt remains active.
+
             if attempt_id is not None:
                 connection.execute(
                     "INSERT INTO provider_attempt_request_uses(attempt_id,expires_at) VALUES (?,?)",
