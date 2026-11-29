@@ -160,6 +160,7 @@ class ProviderEgressBroker:
         authority: ProviderCapabilityAuthority,
         nonce_store: SqliteCapabilityNonceStore,
         revalidate: Callable[[ProviderCapabilityClaims], bool],
+        grant_resolver: Callable[..., ProviderCapabilityClaims],
         allow_loopback_http: bool = False,
         allowed_client_uids: set[int] | None = None,
         timeout: float = 30.0,
@@ -168,6 +169,9 @@ class ProviderEgressBroker:
         self.authority = authority
         self.nonce_store = nonce_store
         self.revalidate = revalidate
+        if not callable(grant_resolver):
+            raise TypeError("trusted Core grant resolver is required")
+        self.grant_resolver = grant_resolver
         self.allow_loopback_http = allow_loopback_http
         if allowed_client_uids is None:
             import os
@@ -181,36 +185,20 @@ class ProviderEgressBroker:
         self.timeout = timeout
         self._server = None
 
-    def issue_context(self, claims: ProviderCapabilityClaims) -> ProviderAuthorizationContext:
-        """Sign only a persisted-state-approved, complete request binding."""
-        if not isinstance(claims, ProviderCapabilityClaims):
-            raise TypeError("provider capability claims must be typed")
-        if self.revalidate(claims) is not True:
-            raise ProviderEgressDenied("persisted provider authorization denied grant")
-        token = self.authority.issue(
-            claims, allow_loopback_http=self.allow_loopback_http,
-        )
-        return ProviderAuthorizationContext(
-            capability=token, socket_path=self.socket_path, claims=claims,
-        )
-
     def _handle(self, payload: dict) -> tuple[int, dict[str, str], bytes]:
         if not isinstance(payload, dict):
             raise ProviderEgressDenied("malformed broker request")
-        token = payload.get("capability")
+        plan_id = payload.get("plan_id")
+        task_id = payload.get("task_id")
+        attempt_id = payload.get("attempt_id")
         url = payload.get("url")
         method = payload.get("method")
         headers = payload.get("headers", {})
         encoded_body = payload.get("body", "")
-        expected_payload = payload.get("expected_claims")
-        if not isinstance(token, str) or not isinstance(url, str) or not isinstance(headers, dict):
-            raise ProviderEgressDenied("broker request is incomplete")
-        if not isinstance(expected_payload, dict):
-            raise ProviderEgressDenied("complete typed provider binding is required")
-        try:
-            expected_claims = ProviderCapabilityClaims(**expected_payload)
-        except (TypeError, ValueError) as exc:
-            raise ProviderEgressDenied("provider binding is malformed") from exc
+        if not all(isinstance(value, str) and value for value in (plan_id, task_id, attempt_id, url)):
+            raise ProviderEgressDenied("broker workflow identity or URL is missing")
+        if not isinstance(headers, dict):
+            raise ProviderEgressDenied("provider headers are malformed")
         if not isinstance(method, str) or not isinstance(encoded_body, str):
             raise ProviderEgressDenied("broker request is malformed")
         try:
@@ -229,16 +217,24 @@ class ProviderEgressBroker:
             raise ProviderEgressDenied("provider URL is malformed") from exc
         if not host or parsed.username is not None or parsed.password is not None or parsed.fragment:
             raise ProviderEgressDenied("provider URL is invalid")
-        if (expected_claims.origin != origin or expected_claims.method != method
-                or expected_claims.path != path or expected_claims.port != port
-                or expected_claims.protocol != parsed.scheme
-                or provider_request_fingerprint(url, method, headers, body)
-                != expected_claims.request_digest):
-            raise ProviderEgressDenied("provider request differs from complete capability binding")
+        request_digest = provider_request_fingerprint(url, method, headers, body)
+        claims = self.grant_resolver(
+            plan_id, task_id, attempt_id, url, method, headers, body,
+            self.authority.issuer, self.authority.audience,
+        )
+        if not isinstance(claims, ProviderCapabilityClaims):
+            raise ProviderEgressDenied("Core did not return a typed provider grant")
+        if (claims.plan_id != plan_id or claims.task_id != task_id
+                or claims.attempt_id != attempt_id or claims.origin != origin
+                or claims.method != method or claims.path != path
+                or claims.port != port or claims.protocol != parsed.scheme
+                or claims.request_digest != request_digest):
+            raise ProviderEgressDenied("provider request differs from persisted Core binding")
+        token = self.authority.issue(
+            claims, allow_loopback_http=self.allow_loopback_http,
+        )
         claims = self.authority.verify(
-            token,
-            expected=expected_claims,
-            nonce_store=self.nonce_store,
+            token, expected=claims, nonce_store=self.nonce_store,
             revalidate=self.revalidate,
             allow_loopback_http=self.allow_loopback_http,
         )
@@ -321,8 +317,9 @@ class ProviderBrokerClient:
         parsed = urlsplit(request.full_url)
         body = request.data or b""
         payload = json.dumps({
-            "capability": authorization_context.capability,
-            "expected_claims": asdict(authorization_context.claims),
+            "plan_id": authorization_context.plan_id,
+            "task_id": authorization_context.task_id,
+            "attempt_id": authorization_context.attempt_id,
             "url": request.full_url,
             "method": request.get_method(),
             "headers": dict(request.header_items()),
