@@ -16,7 +16,7 @@ class OpenAIBackend(LLMBackend):
 
     def __init__(self, model: str, host: str | None = None, api_key: str | None = None, **options) -> None:
         super().__init__(model, **options)
-        self.host = validate_provider_endpoint((host or os.environ.get("WHAXON_OPENAI_HOST") or DEFAULT_HOST))
+        self.host = validate_provider_endpoint(host or os.environ.get("WHAXON_OPENAI_HOST") or DEFAULT_HOST)
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY") or ""
 
     def available(self):
