@@ -9,6 +9,48 @@ class BackendError(RuntimeError):
     """Raised by a backend when the request cannot be completed."""
 
 
+def validate_provider_endpoint(host: str, *, allow_loopback_http: bool = False) -> str:
+    """Require an authenticated HTTPS origin for provider traffic.
+
+    Plain HTTP is accepted only for explicit loopback development endpoints
+    (for example a local Ollama daemon). urllib's default HTTPS handler
+    verifies the certificate chain and hostname against the selected origin.
+    """
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    if not isinstance(host, str) or not host or host != host.strip():
+        raise ValueError("provider endpoint must be an absolute HTTPS origin")
+    try:
+        parsed = urlsplit(host)
+        port = parsed.port
+        hostname = parsed.hostname
+    except ValueError as exc:
+        raise ValueError("provider endpoint has malformed authority") from exc
+    if (
+        parsed.scheme not in {"https", "http"}
+        or not hostname
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or port == 0
+    ):
+        raise ValueError("provider endpoint must be an authenticated origin")
+    if parsed.scheme == "http":
+        if not allow_loopback_http:
+            raise ValueError("external provider endpoints must use HTTPS")
+        try:
+            loopback = ipaddress.ip_address(hostname).is_loopback
+        except ValueError:
+            loopback = hostname.casefold() == "localhost"
+        if not loopback:
+            raise ValueError("HTTP provider endpoints are restricted to loopback")
+    return host.rstrip("/")
+
+
 class LLMBackend(ABC):
     """One provider API behind a uniform chat interface.
 
