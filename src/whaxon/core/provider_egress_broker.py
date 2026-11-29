@@ -330,8 +330,8 @@ class ProviderBrokerClient:
 
     def open(self, request, *, authorization_context: ProviderAuthorizationContext):
         import urllib.error
-        from urllib.response import addinfourl
         from io import BytesIO
+        from urllib.response import addinfourl
 
         from .provider_authorization_ipc import BROKER_UID_FILE, _peer_uid, _read_uid
 
