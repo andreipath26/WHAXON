@@ -18,6 +18,7 @@ EnvironmentFile=-/etc/whaxon.env
 Environment=WHAXON_DATA=/var/lib/whaxon/data
 Environment=XDG_RUNTIME_DIR=/run/user/%U
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus
+Environment=WHAXON_CORE_RUNTIME_DIR=/run/whaxon-core
 ExecStart=/opt/whaxon/.venv/bin/whaxon workflow plan serve-requests --poll-interval 1 --max-runs-per-batch 20
 Restart=on-failure
 RestartSec=5
