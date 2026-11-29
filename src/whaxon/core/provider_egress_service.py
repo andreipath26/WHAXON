@@ -21,9 +21,20 @@ def main() -> int:
     credentials_dir = os.environ.get("CREDENTIALS_DIRECTORY")
     if not credentials_dir:
         raise RuntimeError("systemd broker credential directory is required")
-    key_path = Path(credentials_dir) / "capability-key"
+    credential_key = Path(credentials_dir) / "capability-key"
+    runtime_key = Path("/run/whaxon-egress/capability.key")
+    key_bytes = credential_key.read_bytes()
+    fd = os.open(runtime_key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(key_bytes)
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        os.close(fd)
     authority = ProviderCapabilityAuthority.from_key_file(
-        key_path, broker_uid=os.geteuid(),
+        runtime_key, broker_uid=os.geteuid(),
         issuer=BROKER_ISSUER, audience=BROKER_AUDIENCE,
     )
     os.umask(0o077)
