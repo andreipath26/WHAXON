@@ -40,13 +40,19 @@ loginctl enable-linger whaxon
 ```
 
 The worker unit sets `XDG_RUNTIME_DIR=/run/user/%U` and the matching D-Bus address.
-If the user manager or its IP filtering is unavailable, scanner process creation fails
-closed. Confirm the installed worker unit has `IPAddressDeny=any`, and confirm that
-the broker service is active before enabling workflow dispatch.
+Its `RestrictAddressFamilies=AF_UNIX` policy requires hostname resolution through
+the host's systemd-resolved NSS Unix socket; direct DNS over IP is blocked. Verify
+`resolve` is configured in `/etc/nsswitch.conf` and systemd-resolved is active.
+Without that socket, hostname targets fail closed. If the user manager or its IP
+filtering is unavailable, scanner process creation fails closed. Confirm the installed
+worker unit has `IPAddressDeny=any`, and confirm that the broker service is active
+before enabling workflow dispatch.
 
 ## Scanner policy boundary
 
 Each scanner task resolves its target once through the V2 scope resolver. The runner
+creates the pinned hosts file under the private `XDG_RUNTIME_DIR`, then starts a
+transient user service (not a scope) so systemd applies its mount namespace. It
 mounts a private `/etc/hosts` containing only that task's returned hostname-to-IP
 pins, masks `/etc/resolv.conf`, and creates a unique systemd scope that denies IP
 traffic by default and allows only those exact IPs. Tools cannot issue arbitrary DNS
