@@ -810,7 +810,7 @@ class ToolRunner:
             prefix = "--property=BindReadOnlyPaths="
             if argument.startswith(prefix):
                 source = argument[len(prefix):].split(":", 1)[0]
-                if source.startswith("/tmp/whaxon-hosts-"):
+                if Path(source).name.startswith("whaxon-hosts-"):
                     try:
                         Path(source).unlink()
                     except FileNotFoundError:
