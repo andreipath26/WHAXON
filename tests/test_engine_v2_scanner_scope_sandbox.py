@@ -22,6 +22,7 @@ def _private_runtime_dir(tmp_path, monkeypatch):
     runtime.mkdir(mode=0o700)
     runtime.chmod(0o700)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setenv("WHAXON_CORE_RUNTIME_DIR", str(runtime))
 
 
 @dataclass
@@ -176,7 +177,7 @@ def test_dns_rebinding_can_use_only_first_scope_resolution_pin(monkeypatch):
     runner = ToolRunner(EventBus(), scope=scope)
     argv = runner._sandbox_tool_argv(["scanner", "flip.example.test"], "flip.example.test")
     allow_properties = [arg for arg in argv if arg.startswith("--property=IPAddressAllow=")]
-    hosts_bind = next(arg for arg in argv if arg.startswith("--property=BindReadOnlyPaths=/tmp/whaxon-hosts-"))
+    hosts_bind = next(arg for arg in argv if arg.startswith("--property=BindReadOnlyPaths=") and "whaxon-hosts-" in arg)
     hosts_path = hosts_bind.split("=", 1)[1].split(":", 1)[0]
     assert scope.calls == [("flip.example.test", 1)]
     assert allow_properties == ["--property=IPAddressAllow=198.51.100.10/32"]
