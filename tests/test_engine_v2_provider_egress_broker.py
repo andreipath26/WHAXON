@@ -195,9 +195,10 @@ def test_revocation_observed_at_connect_boundary(tmp_path, monkeypatch):
     checks = []
     def revalidate(_claims):
         checks.append("check")
-        # verify succeeds; the pre-socket check succeeds; the final
-        # immediately-before-connect check observes revocation.
-        return len(checks) < 3
+        # Signature verification, pre-socket, and pre-connect checks pass.
+        # The post-connect / pre-send recheck observes revocation, so no HTTP
+        # headers or prompt bytes are sent upstream.
+        return len(checks) < 4
 
     broker = ProviderEgressBroker(
         str(tmp_path / "boundary.sock"),
@@ -221,7 +222,7 @@ def test_revocation_observed_at_connect_boundary(tmp_path, monkeypatch):
             ProviderBrokerClient(str(tmp_path / "boundary.sock"), expected_broker_uid=os.getuid()).open(
                 request, authorization_context=context,
             )
-        assert len(checks) == 3
+        assert len(checks) == 4
         assert _StubProviderHandler.hits == 0
     finally:
         broker.shutdown()
