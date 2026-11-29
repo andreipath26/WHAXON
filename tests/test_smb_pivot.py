@@ -154,6 +154,7 @@ def test_run_tool_rewrites_target_when_route_exists(monkeypatch):
         captured.append(e.line)
     bus.subscribe(JobOutput, _on_out)
     r = ToolRunner(bus, catalog=cat, scope=_AllowV2Scope(), route_resolver=resolver)
+    r._sandbox_tool_argv = lambda argv, _target: list(argv)
     r.bind_session_lookup(
         lambda sid: {"status": "open", "host": "10.0.0.5"} if sid == "3" else None
     )
@@ -179,6 +180,7 @@ def test_run_tool_no_rewrite_when_not_pivot_capable():
         captured.append(e.line)
     bus.subscribe(JobOutput, _on_out)
     r = ToolRunner(bus, catalog=cat, scope=_AllowV2Scope(), route_resolver=resolver)
+    r._sandbox_tool_argv = lambda argv, _target: list(argv)
     async def _go():
         return await r.run_tool("nmap", "10.0.0.7", timeout_s=5.0)
     asyncio.run(_go())

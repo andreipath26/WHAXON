@@ -94,6 +94,7 @@ def test_ssh_session_timeout_returns_error() -> None:
             await asyncio.sleep(10)
         proc.communicate = never
         proc.kill = MagicMock()
+        proc.wait = AsyncMock()
         return proc
 
     async def run():

@@ -59,7 +59,9 @@ def main() -> None:
                 except (urllib.error.URLError, TimeoutError, OSError):
                     time.sleep(0.3)
             else:
-                raise AssertionError("Installed web service did not start")
+                proc.poll()
+                err_text = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+                raise AssertionError(f"Installed web service did not start (poll={proc.poll()}, stderr={err_text!r})")
             status, body, _kind = get(url + "/ui-v2/scope")
             assert status == 200 and b"Scope &amp; Targets" in body
             assert b"/static/scope-v2.css" in body

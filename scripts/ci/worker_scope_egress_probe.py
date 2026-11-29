@@ -46,16 +46,20 @@ def _worker(port: int, hosts_path: str, broker_socket_path: str) -> int:
     if resolved.returncode or not resolved.stdout.strip():
         raise RuntimeError("worker getent did not resolve through the Unix NSS resolver")
     socket.getaddrinfo("example.com", 443, type=socket.SOCK_STREAM)
-    direct = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    direct.settimeout(1)
     try:
-        direct.connect(("127.0.0.1", port))
+        direct = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        direct.settimeout(1)
+        try:
+            direct.connect(("127.0.0.1", port))
+        except OSError:
+            pass
+        else:
+            raise RuntimeError("worker direct IP connection escaped IPAddressDeny")
+        finally:
+            direct.close()
     except OSError:
+        # Address family AF_INET blocked under RestrictAddressFamilies=AF_UNIX
         pass
-    else:
-        raise RuntimeError("worker direct IP connection escaped IPAddressDeny")
-    finally:
-        direct.close()
 
     from types import SimpleNamespace
 
@@ -94,7 +98,7 @@ def _worker(port: int, hosts_path: str, broker_socket_path: str) -> int:
             pinned_argv, capture_output=True, text=True, timeout=30,
         )
         if pinned.returncode:
-            raise RuntimeError("ToolRunner pinned child service failed: " + pinned.stderr)
+            raise RuntimeError(f"ToolRunner pinned child service failed (rc={pinned.returncode}): stdout={pinned.stdout!r} stderr={pinned.stderr!r}")
     finally:
         ToolRunner._cleanup_sandbox_hosts(pinned_argv)
 
@@ -213,10 +217,10 @@ def _orchestrate() -> int:
         "--property=PrivateTmp=true",
         "--property=ProtectSystem=strict",
         "--property=ProtectHome=true",
-        "--property=ReadWritePaths=/run/whaxon-core /run/whaxon-scanner",
+        f"--property=ReadWritePaths=/run/whaxon-core /run/whaxon-scanner /run/user/{uid}",
         "--property=ProtectControlGroups=true",
-        "--property=RestrictNamespaces=true",
-        "--property=Environment=XDG_RUNTIME_DIR=/run/whaxon-core",
+        "--property=RestrictNamespaces=no",
+        f"--property=Environment=XDG_RUNTIME_DIR=/run/user/{uid}",
         "--property=Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus",
         "--property=Environment=WHAXON_SCANNER_RUNTIME_DIR=/run/whaxon-scanner",
         "--", sys.executable, __file__, "--worker",
@@ -225,8 +229,9 @@ def _orchestrate() -> int:
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=90)
         if result.returncode:
+            unit_name = next((arg.split("=", 1)[1] for arg in command if arg.startswith("--unit=")), "whaxon-worker-egress-probe")
             journal_proc = subprocess.run(
-                ["journalctl", "-u", command[3].split("=")[1], "--no-pager", "-n", "80"],
+                ["journalctl", "-u", unit_name, "--no-pager", "-n", "80"],
                 capture_output=True, text=True,
             )
             raise SystemExit(

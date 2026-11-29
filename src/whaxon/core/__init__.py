@@ -2108,6 +2108,137 @@ class Core:
             # readiness, so fail closed and let the supervisor retry.
             raise RuntimeError("workflow recovery failed; execution is not ready") from exc
 
+    def dashboard_summary(self) -> dict[str, Any]:
+        """Consolidated real-time operational state for V2 dashboard and clients."""
+        import time
+
+        now = time.time()
+        try:
+            missions_list = self.missions(limit=10)
+            missions_count = len(self.missions(limit=1000))
+        except Exception:
+            missions_list = []
+            missions_count = 0
+
+        try:
+            queue_summary = self.workflow_run_queue_summary()
+        except Exception:
+            queue_summary = {
+                "schema_version": "whaxon.workflow-run-queue-summary.v1",
+                "counts": {
+                    "queued": 0, "running": 0, "uncertain": 0, "completed": 0,
+                    "incomplete": 0, "failed": 0, "cancelled": 0,
+                },
+                "active_requests": [],
+                "total": 0,
+                "stale_running_count": 0,
+                "uncertain_count": 0,
+                "requires_reconciliation_count": 0,
+                "worker_liveness_verified": False,
+            }
+
+        worker_ready = False
+        try:
+            worker_ready = bool(self.workflow_requests.worker_is_ready())
+        except Exception:
+            pass
+
+        auth_epoch = None
+        try:
+            epoch_meta = self.store.get_workflow_auth_epoch("default")
+            auth_epoch = epoch_meta.get("auth_epoch", 1)
+        except Exception:
+            pass
+
+        scope_info = {
+            "enabled": bool(getattr(self.scope, "enabled", False)),
+            "engagement": str(getattr(self.scope, "engagement", "default")),
+            "in_scope_count": len(getattr(self.scope, "in_scope", []) or []),
+            "out_scope_count": len(getattr(self.scope, "out_scope", []) or []),
+        }
+
+        outbox_info = {"total_events": 0, "unacknowledged_events": 0}
+        try:
+            conn = self.store._conn()
+            try:
+                row = conn.execute("SELECT COUNT(*) AS total FROM workflow_events").fetchone()
+                outbox_info["total_events"] = int(row["total"]) if row else 0
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+        total_findings = 0
+        verified_findings = 0
+        false_positives = 0
+        severity_counts: dict[str, int] = {
+            "critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0,
+        }
+        try:
+            conn = self.store._conn()
+            try:
+                status_rows = conn.execute(
+                    "SELECT LOWER(verification_status) AS status, COUNT(*) AS cnt "
+                    "FROM findings GROUP BY LOWER(verification_status)"
+                ).fetchall()
+                for r in status_rows:
+                    st = r["status"]
+                    cnt = int(r["cnt"])
+                    total_findings += cnt
+                    if st == "verified":
+                        verified_findings += cnt
+                    elif st in ("refuted", "false_positive"):
+                        false_positives += cnt
+
+                sev_rows = conn.execute(
+                    "SELECT LOWER(severity) AS sev, COUNT(*) AS cnt "
+                    "FROM findings GROUP BY LOWER(severity)"
+                ).fetchall()
+                for r in sev_rows:
+                    sev = r["sev"]
+                    if sev in severity_counts:
+                        severity_counts[sev] = int(r["cnt"])
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+        findings_summary = {
+            "total": total_findings,
+            "verified": verified_findings,
+            "false_positives": false_positives,
+            "severity_counts": severity_counts,
+        }
+
+
+        try:
+            active_jobs = self.store.active_jobs()
+        except Exception:
+            active_jobs = []
+
+        return {
+            "schema_version": "whaxon.engine-v2.dashboard-summary.v1",
+            "snapshot_at": now,
+            "release_gate_status": "HOLD",
+            "missions": {
+                "total": missions_count,
+                "recent": missions_list,
+            },
+            "workflow_runs": queue_summary,
+            "worker": {
+                "ready": worker_ready,
+                "liveness_verified": queue_summary.get("worker_liveness_verified", False),
+            },
+            "authorization": {
+                "current_epoch": auth_epoch,
+                "scope": scope_info,
+            },
+            "outbox": outbox_info,
+            "findings": findings_summary,
+            "active_jobs": active_jobs,
+        }
+
+
 
 _COVERAGE_CONTRACT_ABSENT = object()
 _DECLARED_COVERAGE_DISPOSITIONS = frozenset({

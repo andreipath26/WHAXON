@@ -8,7 +8,7 @@ import sys
 
 
 def _safe_environment() -> dict[str, str]:
-    """Keep only display/terminal basics; never inherit proxy or token variables."""
+    """Keep only display/terminal basics and WHAXON configuration; never inherit proxy or token variables."""
     allowed = {
         "HOME", "PATH", "LANG", "LC_ALL", "TERM", "DISPLAY", "WAYLAND_DISPLAY",
         "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
@@ -19,7 +19,10 @@ def _safe_environment() -> dict[str, str]:
             "PATHEXT", "PROGRAMDATA", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE",
             "WINDIR",
         })
-    return {key: value for key, value in os.environ.items() if key in allowed}
+    return {
+        key: value for key, value in os.environ.items()
+        if key in allowed or key.startswith("WHAXON_")
+    }
 
 
 def _has_user_manager() -> bool:
@@ -37,6 +40,7 @@ def run_hardened_entrypoint(module: str, *, app_name: str, argv=None) -> int:
     Local/read-only UI commands remain available without systemd. In that case,
     provider requests still require the dedicated authorization-aware broker and
     scanner process creation still requires its per-task systemd IP allowlist.
+    Network server entrypoints (serve, web) must bind and accept incoming connections.
     """
     arguments = list(sys.argv[1:] if argv is None else argv)
     code = (
@@ -45,8 +49,9 @@ def run_hardened_entrypoint(module: str, *, app_name: str, argv=None) -> int:
         f"from {module} import main; "
         "main()"
     )
+    is_network_server = bool(arguments and arguments[0] in ("serve", "web"))
     systemd_run = shutil.which("systemd-run")
-    if systemd_run and _has_user_manager():
+    if systemd_run and _has_user_manager() and not is_network_server:
         command = [
             systemd_run, "--user", "--scope", "--collect",
             "--quiet", "--property=IPAddressDeny=any",

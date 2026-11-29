@@ -158,7 +158,7 @@ def live_server(tmp_path_factory):
     env["WHAXON_LEGACY_VALIDATION_ENABLED"] = "true"
 
     proc = subprocess.Popen(
-        [_whaxon_bin(), "serve"],
+        [_whaxon_bin(), "serve", "--port", str(port), "--host", "127.0.0.1"],
         env=env,
         cwd=str(REPO),
         stdout=subprocess.PIPE,

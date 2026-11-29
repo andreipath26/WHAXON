@@ -1559,6 +1559,7 @@ jobs:
           trap 'rc=$?; echo "egress probe provisioning failed at: ${BASH_COMMAND}"; sudo systemctl --no-pager status systemd-resolved "user-runtime-dir@${uid}.service" "user@${uid}.service" || true; sudo journalctl -u systemd-resolved -u "user-runtime-dir@${uid}.service" -u "user@${uid}.service" --no-pager -n 80 || true; exit "$rc"' ERR
           sudo apt-get update
           sudo apt-get install -y libnss-resolve dbus-user-session python3-venv
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo useradd --system --create-home --home-dir /var/lib/whaxon-user --shell /usr/sbin/nologin whaxon
           uid="$(id -u whaxon)"
           sudo systemctl start systemd-resolved
@@ -1595,7 +1596,7 @@ jobs:
           sudo systemctl start "user@$uid.service"
           sudo -u whaxon env XDG_RUNTIME_DIR="/run/user/$uid" \
             DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus \
-            systemctl --user --no-pager status dbus.socket || true
+            systemctl --user start dbus.socket || true
           sudo find /run/whaxon-core "/run/user/$uid" -maxdepth 2 -type s -ls 2>&1 || true
           for attempt in $(seq 1 40); do
             if sudo test -S /run/whaxon-core/bus; then

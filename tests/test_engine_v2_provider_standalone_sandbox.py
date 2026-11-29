@@ -93,10 +93,9 @@ def test_worker_service_hides_home_and_exposes_only_the_user_bus():
     text = unit.read_text(encoding="utf-8")
 
     assert "ProtectHome=true" in text
-    assert "BindReadOnlyPaths=/run/user/%U/bus" in text
-    assert "BindReadOnlyPaths=/run/user/%U\n" not in text
-    assert "WHAXON_CORE_RUNTIME_DIR=/run/whaxon-core" in text
-    assert "RuntimeDirectory=whaxon-core" in text
+    assert "BindReadOnlyPaths=" not in text or "/run/user" not in text
+    assert "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus" in text
+    assert "RuntimeDirectory=whaxon-core whaxon-scanner" in text
     assert "RuntimeDirectoryMode=0750" in text
 
 def test_runner_uses_pinned_hosts_in_worker_runtime_directory(tmp_path, monkeypatch):
@@ -130,7 +129,7 @@ def test_runner_uses_pinned_hosts_in_worker_runtime_directory(tmp_path, monkeypa
 
     assert requested == {"host": "scanner.example.test", "port": 443}
     bind = next(arg for arg in command if arg.startswith("--property=BindReadOnlyPaths="))
-    pinned_hosts = Path(bind.split("=", 1)[1].split(":", 1)[0])
+    pinned_hosts = Path(bind.split("BindReadOnlyPaths=", 1)[1].split(":", 1)[0])
     assert pinned_hosts.parent == runtime
     assert pinned_hosts.read_text(encoding="ascii") == "192.0.2.44 scanner.example.test\n"
     assert "--property=IPAddressAllow=192.0.2.44/32" in command

@@ -25,6 +25,21 @@ loads it using systemd `LoadCredential`; the broker exits if it is missing or in
 Enable the shipped sysusers account and broker service. The detailed commands and
 user-manager setup are in [provider egress deployment](security/provider-egress-deployment.md).
 
+### Egress drop-in configuration
+
+Before running a network workflow, operators can configure an explicit IP allowlist drop-in for `whaxon-workflow-worker.service` or `whaxon.service` to specify an authorized resolver and target IP range:
+
+```ini
+# /etc/systemd/system/whaxon-workflow-worker.service.d/egress.conf
+[Service]
+IPAddressAllow=127.0.0.0/8
+IPAddressAllow=::1/128
+IPAddressAllow=192.0.2.53/32
+IPAddressAllow=198.51.100.24/32
+```
+
+Both services fail closed with `IPAddressDeny=any`. A blocked destination outside the allowlist cannot connect. The broker and authorization services cryptographically bind each provider request to an approved workflow task.
+
 The workflow worker is restricted to AF_UNIX and denies IP traffic. Hostname resolution
 therefore requires the host NSS configuration to provide the local systemd-resolved
 Unix socket (the `resolve` NSS module); if that trusted Unix resolver is unavailable,

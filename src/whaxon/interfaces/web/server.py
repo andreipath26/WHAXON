@@ -841,6 +841,11 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
     def workflow_v2_run_queue_summary():
         return jsonify(core.workflow_run_queue_summary())
 
+    @app.get("/api/v2/dashboard/summary")
+    def workflow_v2_dashboard_summary():
+        """Consolidated real-time operational summary for Engine V2 Dashboard."""
+        return jsonify(core.dashboard_summary())
+
     @app.get("/api/v2/workflow-runs/<request_id>")
     def workflow_v2_run_request_status(request_id):
         row = core.workflow_run_request(request_id)
@@ -2066,9 +2071,21 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         limit = request.args.get("limit", type=int) or 50
         return jsonify({"targets": registry.core.store.findings_by_target(limit=limit)})
 
+    def _attach_scope_metadata(scope_summary: dict) -> dict:
+        summary_copy = dict(scope_summary)
+        try:
+            engagement = summary_copy.get("engagement") or "default"
+            epoch_meta = registry.core.store.get_workflow_auth_epoch(engagement)
+            summary_copy["auth_epoch"] = epoch_meta.get("auth_epoch", 1)
+            summary_copy["revocation_in_flight"] = bool(epoch_meta.get("revocation_in_flight", 0))
+        except Exception:
+            summary_copy["auth_epoch"] = 1
+            summary_copy["revocation_in_flight"] = False
+        return summary_copy
+
     @app.get("/api/scope")
     def get_scope():
-        return jsonify(registry.core.scope.summary())
+        return jsonify(_attach_scope_metadata(registry.core.scope.summary()))
 
     @app.post("/api/bounty/import")
     @limiter.limit("10 per minute")
@@ -2152,7 +2169,7 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
             })
         except (OSError, RuntimeError, ValueError) as exc:
             return {"error": f"scope was not saved: {exc}"}, 400
-        return jsonify(registry.core.scope.summary())
+        return jsonify(_attach_scope_metadata(registry.core.scope.summary()))
 
     @app.post("/api/scope/check")
     def check_scope():
@@ -2161,7 +2178,135 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         if not target:
             return {"error": "target required"}, 400
         match = _check_execution_scope(registry.core.scope, target)
-        return jsonify(match.to_dict())
+        res = match.to_dict()
+        from whaxon.core.target_identity import normalize_target
+        try:
+            canonical_target, kind = normalize_target(target)
+            res["canonical_target"] = canonical_target
+            res["kind"] = kind
+        except Exception:
+            res["canonical_target"] = target
+            res["kind"] = "unknown"
+        return jsonify(res)
+
+    @app.post("/api/v2/scope/canonicalize")
+    def canonicalize_scope_target():
+        """Preview the canonical target identity and normalization verdict."""
+        import ipaddress as _ip
+        data = request.get_json(silent=True) or {}
+        raw = data.get("target")
+        if not isinstance(raw, str) or not raw.strip():
+            return jsonify({"error": "target required"}), 400
+        text = raw.strip()
+        from whaxon.core.scope import _canonical_scope_rule
+        from whaxon.core.target_identity import normalize_target
+        try:
+            if "/" in text and not text.startswith(("http://", "https://")):
+                try:
+                    net = _ip.ip_network(text, strict=False)
+                    return jsonify({
+                        "raw": text,
+                        "canonical": str(net),
+                        "kind": "subnet",
+                        "valid": True,
+                    })
+                except ValueError:
+                    pass
+            canonical, kind = normalize_target(text)
+            if canonical:
+                return jsonify({
+                    "raw": text,
+                    "canonical": canonical,
+                    "kind": kind,
+                    "valid": True,
+                })
+            scope_rule = _canonical_scope_rule(text)
+            if scope_rule:
+                return jsonify({
+                    "raw": text,
+                    "canonical": scope_rule,
+                    "kind": "rule",
+                    "valid": True,
+                })
+            return jsonify({
+                "raw": text,
+                "canonical": "",
+                "kind": "invalid",
+                "valid": False,
+            }), 400
+        except Exception as exc:
+            return jsonify({
+                "raw": text,
+                "canonical": "",
+                "kind": "invalid",
+                "valid": False,
+                "error": str(exc),
+            }), 400
+
+
+    @app.get("/api/v2/scope/authorization")
+    def get_scope_authorization():
+        """Active authorization epoch and boundary state for current engagement."""
+        summary = registry.core.scope.summary()
+        engagement = summary.get("engagement") or "default"
+        try:
+            epoch_meta = registry.core.store.get_workflow_auth_epoch(engagement)
+        except Exception:
+            epoch_meta = {"auth_epoch": 1, "revocation_in_flight": 0, "updated_at": None}
+        return jsonify({
+            "engagement": engagement,
+            "auth_epoch": epoch_meta.get("auth_epoch", 1),
+            "revocation_in_flight": bool(epoch_meta.get("revocation_in_flight", 0)),
+            "updated_at": epoch_meta.get("updated_at"),
+            "scope_enabled": bool(summary.get("enabled", True)),
+            "in_scope_rules": summary.get("in_scope", []),
+            "out_of_scope_rules": summary.get("out_of_scope", []),
+        })
+
+    @app.post("/api/v2/scope/authorization/epoch/advance")
+    def advance_scope_authorization_epoch():
+        """Increment the active authorization epoch for the current scope engagement."""
+        import time as _time
+        data = request.get_json(silent=True) or {}
+        reason = (data.get("reason") or "Operator scope re-authorization").strip()
+        summary = registry.core.scope.summary()
+        engagement = summary.get("engagement") or "default"
+        now = _time.time()
+        conn = registry.core.store._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT auth_epoch FROM workflow_auth_epochs WHERE plan_id=?",
+                (engagement,),
+            ).fetchone()
+            if row is None:
+                new_epoch = 2
+                conn.execute(
+                    "INSERT INTO workflow_auth_epochs (plan_id, auth_epoch, revocation_in_flight, updated_at) "
+                    "VALUES (?, ?, 0, ?)",
+                    (engagement, new_epoch, now),
+                )
+            else:
+                new_epoch = row["auth_epoch"] + 1
+                conn.execute(
+                    "UPDATE workflow_auth_epochs SET auth_epoch=?, revocation_in_flight=0, updated_at=? "
+                    "WHERE plan_id=?",
+                    (new_epoch, now, engagement),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+        return jsonify({
+            "engagement": engagement,
+            "auth_epoch": new_epoch,
+            "reason": reason,
+            "advanced_at": now,
+        })
 
     @app.post("/api/v2/scope/check")
     def check_v2_authoring_scope():

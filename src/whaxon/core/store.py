@@ -1385,11 +1385,27 @@ class JobStore:
                             (fingerprint, encoded, *key),
                         )
                     return False
-                c.execute(
-                    "INSERT INTO capability_manifests (capability_id, provider_id, provider_version, fingerprint, manifest_json, registered_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    (*key, fingerprint, encoded, time.time()),
-                )
-                return True
+                try:
+                    c.execute(
+                        "INSERT INTO capability_manifests (capability_id, provider_id, provider_version, fingerprint, manifest_json, registered_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (*key, fingerprint, encoded, time.time()),
+                    )
+                    return True
+                except sqlite3.IntegrityError:
+                    row = c.execute(
+                        "SELECT fingerprint, manifest_json FROM capability_manifests "
+                        "WHERE capability_id=? AND provider_id=? AND provider_version=?",
+                        key,
+                    ).fetchone()
+                    if row is not None:
+                        try:
+                            existing_manifest = json.loads(row["manifest_json"])
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            existing_manifest = None
+                        if existing_manifest != manifest:
+                            raise ValueError("provider manifest version is immutable") from None
+                        return False
+                    raise
             finally:
                 c.close()
 

@@ -15,8 +15,14 @@ from whaxon.core.catalog import Tool, ToolCatalog
 from whaxon.core.events import EventBus
 from whaxon.core.runner import ToolRunner
 from whaxon.core.scheduler import WorkflowScheduler
+from whaxon.core.scope import ScopeMatch
 from whaxon.core.store import JobStore
 from whaxon.core.workflow import WorkflowPlan, WorkflowTask
+
+
+class _AllowScope:
+    def check_for_execution(self, target: str) -> ScopeMatch:
+        return ScopeMatch(True, "test fixture authorization", "test-fixture")
 
 
 def _store_with_plan(tmp_path, tasks):
@@ -159,7 +165,8 @@ def test_approval_revocation_kills_provider_process_group(tmp_path):
         )
         catalog = ToolCatalog(EventBus(), tmp_path / "catalog.json")
         catalog._tools = {"slow": tool}
-        runner = ToolRunner(EventBus(), catalog=catalog)
+        runner = ToolRunner(EventBus(), catalog=catalog, scope=_AllowScope())
+        runner._sandbox_tool_argv = lambda argv, _target: list(argv)
         store = _store_with_plan(tmp_path, (
             WorkflowTask(
                 "scan", "fixture.network_scan", "192.0.2.10",

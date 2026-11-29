@@ -27,12 +27,15 @@ Blocked on successful integration of all preceding workstreams; synchronize with
     - `test_cross_client_event_inbox_and_checkpoint_parity`: event emission, CLI consumer inbox read, API checkpoint acknowledgment, CLI verification of inbox drain.
     - `test_cross_client_approval_grant_and_revocation_parity`: CLI approval grant, API approval list observation, API revocation, CLI confirmation of revoked state.
     - `test_cross_client_mission_budget_and_limits_parity`: CLI mission limit and budget configuration, API budget/cost/rate-limit/runtime-budget verification.
+    - `test_cross_client_findings_evidence_and_report_parity`: CLI evidence/report/mission-report generation matches REST API endpoints without side-effects.
+    - `test_cross_client_disconnect_reconnect_and_state_parity`: client disconnection during request queue/execution preserves durable request state across CLI, REST API, and headless worker.
+    - `test_cross_client_error_response_consistency_and_legacy_gui_isolation`: consistent 404/non-zero error responses on invalid requests and retirement of legacy GUI execution.
   - Related test suites passed:
     - `tests/test_workflow_run_requests.py`
     - `tests/test_workflow.py`
     - `tests/test_server_workflow_v2.py`
     - `tests/test_tui_workflows.py`
-    - (171 tests passed in 55.22s)
+    - `tests/test_engine_v2_e6_client_parity.py`
 
 **HOLD remains binding pending completion of subsequent workstreams and final external qualification.**
 

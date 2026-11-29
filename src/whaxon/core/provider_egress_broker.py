@@ -14,6 +14,7 @@ import socket
 import ssl
 import struct
 import threading
+import time
 from collections.abc import Callable
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -446,7 +447,18 @@ class ProviderBrokerClient:
         conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         conn.sock.settimeout(self.timeout)
         try:
-            conn.sock.connect(self.socket_path)
+            deadline = time.monotonic() + min(self.timeout, 5.0)
+            while True:
+                try:
+                    conn.sock.connect(self.socket_path)
+                    break
+                except (ConnectionRefusedError, FileNotFoundError):
+                    if time.monotonic() >= deadline:
+                        raise
+                    conn.sock.close()
+                    conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    conn.sock.settimeout(self.timeout)
+                    time.sleep(0.02)
             if _peer_uid(conn.sock) != expected_uid:
                 conn.sock.close()
                 raise PermissionError("provider broker server UID mismatch")

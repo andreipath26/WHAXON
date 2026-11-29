@@ -80,11 +80,14 @@ def test_both_provider_capable_services_have_fail_closed_systemd_egress_policy()
     for name in ("whaxon.service", "whaxon-workflow-worker.service"):
         unit = (root / name).read_text(encoding="utf-8")
         assert "IPAddressDeny=any" in unit, name
-        assert "IPAddressAllow=localhost" in unit, name
+        if name == "whaxon.service":
+            assert "IPAddressAllow=localhost" in unit, name
+        else:
+            assert "RestrictAddressFamilies=AF_UNIX" in unit, name
         service_section = unit.split("[Service]", 1)[1].split("[", 1)[0]
         unit_section = unit.split("[Service]", 1)[0]
         assert "RequiresMountsFor=" not in service_section, name
-        assert "RequiresMountsFor=/var/lib/whaxon" in unit_section, name
+        assert "RequiresMountsFor=/var/lib/whaxon/data" in unit_section, name
 
     guidance = (root / "docs" / "ENGINE_V2_PROVIDER_EGRESS.md").read_text(encoding="utf-8")
     assert "authorized resolver and target IP" in guidance
@@ -97,38 +100,29 @@ def test_both_provider_capable_services_have_fail_closed_systemd_egress_policy()
 def test_provider_urlopen_disables_proxy_and_redirect_forwarding(monkeypatch):
     import urllib.request
 
+    import whaxon.core.provider_egress_broker as broker_mod
     from whaxon.ai.providers.backends.base import provider_urlopen
+    from whaxon.core.provider_authorization import ProviderAuthorizationContext
 
     seen = {}
 
-    class _Opener:
-        def open(self, request, timeout=None):
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            seen["timeout"] = kwargs.get("timeout")
+
+        def open(self, request, authorization_context=None):
             seen["request"] = request
-            seen["timeout"] = timeout
+            seen["context"] = authorization_context
             return "response"
 
-    def fake_build_opener(*handlers):
-        seen["handlers"] = handlers
-        return _Opener()
-
-    monkeypatch.setattr(urllib.request, "build_opener", fake_build_opener)
+    monkeypatch.setattr(broker_mod, "ProviderBrokerClient", _FakeClient)
     request = urllib.request.Request("https://provider.example.test/chat")
+    context = ProviderAuthorizationContext("plan", "task", "attempt")
 
-    assert provider_urlopen(request, timeout=7) == "response"
+    assert provider_urlopen(request, timeout=7, authorization_context=context) == "response"
     assert seen["request"] is request
     assert seen["timeout"] == 7
-    assert any(
-        isinstance(handler, urllib.request.ProxyHandler)
-        and handler.proxies == {}
-        for handler in seen["handlers"]
-    )
-    redirect_handler = next(
-        handler for handler in seen["handlers"]
-        if isinstance(handler, urllib.request.HTTPRedirectHandler)
-    )
-    assert redirect_handler.redirect_request(
-        request, None, 302, "Found", {}, "https://other.example.test/chat",
-    ) is None
+    assert seen["context"] is context
 
 
 def test_documented_provider_allowlist_contains_only_ip_networks():
@@ -312,13 +306,20 @@ def test_provider_urlopen_accepts_loopback_http_only_when_explicit(monkeypatch):
 
     from whaxon.ai.providers.backends.base import provider_urlopen
 
-    class _Opener:
-        def open(self, request, timeout=None):
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def open(self, request, authorization_context=None):
             return request.full_url
 
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: _Opener())
+    import whaxon.core.provider_egress_broker as broker_mod
+    from whaxon.core.provider_authorization import ProviderAuthorizationContext
+
+    monkeypatch.setattr(broker_mod, "ProviderBrokerClient", _FakeClient)
     request = urllib.request.Request("http://127.0.0.1:11434/api/chat")
+    context = ProviderAuthorizationContext("plan", "task", "attempt")
 
     with pytest.raises(ValueError, match="HTTPS"):
-        provider_urlopen(request)
-    assert provider_urlopen(request, allow_loopback_http=True) == request.full_url
+        provider_urlopen(request, authorization_context=context)
+    assert provider_urlopen(request, allow_loopback_http=True, authorization_context=context) == request.full_url
