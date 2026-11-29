@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from whaxon.core import Core
 from whaxon.core.catalog import Tool, ToolCatalog
 from whaxon.core.events import EventBus
 from whaxon.core.runner import ToolRunner
@@ -219,3 +220,41 @@ def test_approval_revocation_kills_provider_process_group(tmp_path):
                 await asyncio.gather(execution, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+
+def test_active_revocation_cascades_to_source_linked_child_plan(tmp_path):
+    core = Core(tmp_path)
+    core.create_mission("mission", "approval revocation descendant propagation")
+    core.save_workflow_plan(
+        "plan",
+        WorkflowPlan("mission", (
+            WorkflowTask(
+                "scan", "fixture.network_scan", "192.0.2.10",
+                permissions=("network.scan",), impact="moderate",
+            ),
+        )),
+    )
+    core.save_workflow_plan(
+        "child",
+        WorkflowPlan(
+            "mission",
+            (WorkflowTask("followup", "fixture.report", "192.0.2.10"),),
+            metadata={"source_plan": "plan"},
+        ),
+    )
+    core.store.grant_workflow_approval(
+        "plan", "scan", "approval", "operator",
+        expires_at=time.time() + 300,
+    )
+    assert core.store.claim_ready_workflow_task("plan", "worker") is not None
+
+    assert core.revoke_workflow_approval(
+        "plan", "approval", actor="operator",
+    ) is True
+
+    parent = core.store.get_workflow_plan("plan")
+    child = core.store.get_workflow_plan("child")
+    assert parent["status"] == "cancel_requested"
+    assert child["status"] == "cancel_requested"
+    assert core.store.list_workflow_tasks("child")[0]["status"] == "cancelled"
