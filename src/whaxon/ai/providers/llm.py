@@ -88,7 +88,16 @@ class LLMProvider(Provider):
         self._tokens_in = 0
         self._tokens_out = 0
 
-    def audit_prompt(self, goal: str) -> dict[str, Any]:
+    def audit_prompt(self, goal: str, authorization_context=None) -> dict[str, Any]:
+        if (
+            getattr(self.backend, "requires_broker_authorization", False)
+            and authorization_context is None
+        ):
+            return {
+                "feasible": False,
+                "reason": "remote AI provider requires persisted disclosure authorization",
+                "extracted": {},
+            }
         ok, reason = self.backend.available()
         if not ok:
             return {"feasible": False, "reason": reason, "extracted": {}}
@@ -120,6 +129,14 @@ class LLMProvider(Provider):
             {"role": "system", "content": self._system},
             {"role": "user", "content": user},
         ]
+        if (
+            getattr(self.backend, "requires_broker_authorization", False)
+            and authorization_context is None
+        ):
+            return Action.ask_human(
+                rationale="remote AI provider denied without persisted disclosure authorization",
+                ai_source=self.name,
+            )
         last_err = ""
         for _attempt in range(self.max_retries + 1):
             try:
