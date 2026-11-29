@@ -1507,7 +1507,6 @@ jobs:
           sudo apt-get install -y libnss-resolve dbus-user-session python3-venv
           sudo useradd --system --create-home --home-dir /var/lib/whaxon-user --shell /usr/sbin/nologin whaxon
           uid="$(id -u whaxon)"
-          sudo loginctl enable-linger whaxon
           sudo systemctl start systemd-resolved
           # Use the AF_UNIX systemd-resolved NSS module so the constrained
           # worker can resolve names without opening IP sockets.
@@ -1516,37 +1515,26 @@ jobs:
           getent ahosts example.com
           sudo install -D -m 0644 scripts/ci/worker_scope_egress_probe.py /usr/local/libexec/whaxon-worker-egress-probe.py
           sudo install -d -o whaxon -g whaxon -m 0750 /run/whaxon-core /run/whaxon-scanner
-          sudo install -D -m 0644 /dev/stdin \
-            /etc/systemd/system/user@.service.d/whaxon-ci-runtime.conf <<EOF
-          [Service]
-          Environment=XDG_RUNTIME_DIR=/run/whaxon-core
-          Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus
-          EOF
-          sudo install -D -m 0644 /dev/stdin \
-            /etc/systemd/user/dbus.service.d/whaxon-ci-runtime.conf <<EOF
-          [Service]
-          Environment=XDG_RUNTIME_DIR=/run/whaxon-core
-          Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus
-          EOF
+          # Keep pam_systemd's canonical XDG_RUNTIME_DIR for the user manager.
+          # Only this dedicated account receives the custom bus socket configuration.
+          home="$(getent passwd whaxon | cut -d: -f6)"
+          sudo install -d -o whaxon -g whaxon -m 0700 "$home/.config" "$home/.config/systemd" "$home/.config/systemd/user"
           for unit in dbus.socket dbus-broker.socket; do
-            sudo install -D -m 0644 /dev/stdin \
-              "/etc/systemd/user/${unit}.d/whaxon-ci-runtime.conf" <<EOF
+            sudo install -D -o whaxon -g whaxon -m 0644 /dev/stdin \
+              "$home/.config/systemd/user/${unit}.d/whaxon-ci-runtime.conf" <<EOF
           [Socket]
           ListenStream=
           ListenStream=/run/whaxon-core/bus
           SocketMode=0660
           EOF
+            sudo chown whaxon:whaxon "$home/.config/systemd/user/${unit}.d"
           done
-          sudo systemctl daemon-reload
-          sudo systemctl restart "user-runtime-dir@$uid.service" "user@$uid.service"
-          sudo systemd-analyze cat-config systemd/user/dbus.socket | tee /tmp/whaxon-dbus-socket.config
-          grep -F "ListenStream=/run/whaxon-core/bus" /tmp/whaxon-dbus-socket.config
-          sudo systemd-analyze cat-config systemd/user/dbus-broker.socket | tee /tmp/whaxon-dbus-broker-socket.config || true
-          if grep -q "dbus-broker.socket" /tmp/whaxon-dbus-broker-socket.config 2>/dev/null; then
-            grep -F "ListenStream=/run/whaxon-core/bus" /tmp/whaxon-dbus-broker-socket.config
-          fi
-          sudo find /run/whaxon-core /run/user/$uid -maxdepth 2 -type s -ls 2>&1 || true
-          sudo systemctl --machine=whaxon@.host --user show dbus.socket --property=Listen || true
+          sudo loginctl enable-linger whaxon
+          sudo systemctl start "user@$uid.service"
+          sudo -u whaxon env XDG_RUNTIME_DIR="/run/user/$uid" \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/whaxon-core/bus \
+            systemctl --user --no-pager status dbus.socket || true
+          sudo find /run/whaxon-core "/run/user/$uid" -maxdepth 2 -type s -ls 2>&1 || true
           for attempt in $(seq 1 40); do
             if [[ -S /run/whaxon-core/bus ]]; then
               break
