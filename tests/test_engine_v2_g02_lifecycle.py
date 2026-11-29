@@ -247,7 +247,13 @@ def test_active_revocation_cascades_to_source_linked_child_plan(tmp_path):
         "plan", "scan", "approval", "operator",
         expires_at=time.time() + 300,
     )
-    assert core.store.claim_ready_workflow_task("plan", "worker") is not None
+    claim = core.store.claim_ready_workflow_task("plan", "worker")
+    assert claim is not None
+    assert core.store.mark_workflow_dispatch_started(
+        "plan", claim["attempt_id"],
+        provider_execution_id=claim["attempt_id"],
+        approval_required=True,
+    )
 
     assert core.revoke_workflow_approval(
         "plan", "approval", actor="operator",
