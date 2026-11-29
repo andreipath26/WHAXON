@@ -25,10 +25,13 @@ loads it using systemd `LoadCredential`; the broker exits if it is missing or in
 Enable the shipped sysusers account and broker service. The detailed commands and
 user-manager setup are in [provider egress deployment](security/provider-egress-deployment.md).
 
-The workflow worker uses a transient `systemd-run --user --scope` for each scanner
-task. Enable lingering for the `whaxon` account so the worker can reach its user
-manager over `/run/user/<uid>/bus`. The worker denies IP egress itself. If the user
-manager or cgroup IP filter is unavailable, the scanner is not started.
+The workflow worker is restricted to AF_UNIX and denies IP traffic. Hostname resolution
+therefore requires the host NSS configuration to provide the local systemd-resolved
+Unix socket (the `resolve` NSS module); if that trusted Unix resolver is unavailable,
+DNS resolution fails closed. The worker uses a transient `systemd-run --user` service
+for each scanner task. Enable lingering for the `whaxon` account so the worker can reach
+its user manager over `/run/user/<uid>/bus`. If the user manager or cgroup IP filter is
+unavailable, the scanner is not started.
 
 ## Per-task scanner policy
 
@@ -45,6 +48,10 @@ port on each task's explicitly authorized pinned IP is reachable by that scanner
 task. There is no per-port restriction in this implementation; deployments requiring
 port-level policy need an additional port-aware firewall or isolated network
 namespace and must not treat this address-only filter as port enforcement.
+
+The scanner child service is restricted to AF_INET/AF_INET6, cannot open AF_UNIX
+sockets, and has `/run/whaxon-egress` inaccessible. That prevents a same-UID scanner
+from presenting forged workflow identifiers to the provider broker over its UDS.
 
 The standalone CLI, TUI, and GUI launchers deny all IP traffic, including loopback.
 They use the broker's Unix socket for provider calls. Scanner tasks started through
