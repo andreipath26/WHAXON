@@ -97,16 +97,25 @@ def test_live_systemd_scope_allows_only_the_resolved_scanner_ip():
         pytest.skip("live systemd per-task egress test requires systemd-run and a non-loopback interface")
 
     accepted = []
+    stop = threading.Event()
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind((host_ip, 0))
     server.listen(2)
     server.settimeout(0.4)
     port = server.getsockname()[1]
-    thread = threading.Thread(
-        target=lambda: accepted.append(server.accept()[0].close()),
-        daemon=True,
-    )
+    def accept_while_open():
+        while not stop.is_set():
+            try:
+                connection, _address = server.accept()
+                accepted.append(True)
+                connection.close()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+
+    thread = threading.Thread(target=accept_while_open, daemon=True)
     thread.start()
     probe = (
         "import socket; s=socket.create_connection((%r,%d),timeout=2); "
@@ -123,8 +132,8 @@ def test_live_systemd_scope_allows_only_the_resolved_scanner_ip():
     if allowed.returncode != 0:
         server.close()
         pytest.skip("user systemd manager cannot apply live IPAddressAllow policy")
-    thread.join(timeout=2)
-    assert accepted, "the approved pinned scanner destination should be reachable"
+    time.sleep(0.2)
+    assert accepted == [True], "the approved pinned scanner destination should be reachable"
 
     # A second connection to the same non-loopback listener must be denied
     # when the task's exact pin is absent from the transient scope.
@@ -132,6 +141,42 @@ def test_live_systemd_scope_allows_only_the_resolved_scanner_ip():
         common + ["--", sys.executable, "-c", probe],
         capture_output=True, timeout=15, check=False,
     )
+    time.sleep(0.3)
     assert denied.returncode != 0
-    assert server.accept if True else False
+    assert accepted == [True], "the unpinned destination must not reach the listener"
+    stop.set()
     server.close()
+    thread.join(timeout=2)
+
+
+def test_dns_rebinding_can_use_only_first_scope_resolution_pin(monkeypatch):
+    scope = _Scope(_Resolution(True, (_Pinned(("198.51.100.10", 1)),)))
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/systemd-run")
+    runner = ToolRunner(EventBus(), scope=scope)
+    argv = runner._sandbox_tool_argv(["scanner", "flip.example.test"], "flip.example.test")
+    allow_properties = [arg for arg in argv if arg.startswith("--property=IPAddressAllow=")]
+    assert scope.calls == [("flip.example.test", 1)]
+    assert "--property=IPAddressAllow=198.51.100.10/32" in allow_properties
+    assert not any("198.51.100.11" in arg for arg in allow_properties)
+
+
+@pytest.mark.asyncio
+async def test_no_process_starts_when_sandbox_is_unavailable(monkeypatch):
+    started = False
+
+    async def forbidden_start(*_args, **_kwargs):
+        nonlocal started
+        started = True
+        raise AssertionError("scanner subprocess must not start")
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", forbidden_start)
+    runner = ToolRunner(
+        EventBus(),
+        scope=_Scope(_Resolution(True, (_Pinned(("10.0.0.2", 1)),))),
+    )
+    with pytest.raises(FileNotFoundError, match="per-task scanner egress"):
+        await runner._run_process(
+            tool_id="fixture", argv=["scanner"], target="10.0.0.2",
+        )
+    assert started is False
