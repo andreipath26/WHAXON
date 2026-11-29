@@ -20,6 +20,7 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 from .provider_authorization import (
+    PROVIDER_BROKER_SOCKET,
     ProviderCapabilityAuthority,
     ProviderCapabilityClaims,
     SqliteCapabilityNonceStore,
@@ -303,10 +304,12 @@ class ProviderEgressBroker:
 
 
 class ProviderBrokerClient:
-    """Client that sends provider payloads only over a Unix socket."""
+    """Client that sends provider payloads only to the deployment-pinned broker."""
 
-    def __init__(self, socket_path: str, *, timeout: float = 60.0) -> None:
+    def __init__(self, socket_path: str = PROVIDER_BROKER_SOCKET, *,
+                 expected_broker_uid: int | None = None, timeout: float = 60.0) -> None:
         self.socket_path = socket_path
+        self.expected_broker_uid = expected_broker_uid
         self.timeout = timeout
 
     def open(self, request, *, authorization_context: ProviderAuthorizationContext):
@@ -314,7 +317,12 @@ class ProviderBrokerClient:
         from urllib.response import addinfourl
         from io import BytesIO
 
-        parsed = urlsplit(request.full_url)
+        from .provider_authorization_ipc import BROKER_UID_FILE, _peer_uid, _read_uid
+
+        expected_uid = (
+            _read_uid(BROKER_UID_FILE)
+            if self.expected_broker_uid is None else self.expected_broker_uid
+        )
         body = request.data or b""
         payload = json.dumps({
             "plan_id": authorization_context.plan_id,
@@ -329,6 +337,9 @@ class ProviderBrokerClient:
         conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         conn.sock.settimeout(self.timeout)
         conn.sock.connect(self.socket_path)
+        if _peer_uid(conn.sock) != expected_uid:
+            conn.sock.close()
+            raise PermissionError("provider broker server UID mismatch")
         conn.putrequest("POST", "/v1/forward")
         conn.putheader("Host", "localhost")
         conn.putheader("Content-Type", "application/json")
