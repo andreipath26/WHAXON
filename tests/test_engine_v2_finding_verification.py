@@ -26,10 +26,16 @@ class _SQLiFixture(BaseHTTPRequestHandler):
     after_response = None
     scope_path = None
     revoke_after = None
+    request_started = None
+    request_release = None
 
     def do_GET(self):
         type(self).requests += 1
         type(self).paths.append(self.path)
+        if type(self).request_started is not None:
+            type(self).request_started.set()
+        if type(self).request_release is not None:
+            type(self).request_release.wait(timeout=15)
         if (
             type(self).scope_path is not None
             and type(self).revoke_after == type(self).requests
@@ -348,26 +354,12 @@ def test_v2_reflected_xss_verify_and_retest_are_scheduler_owned(tmp_path):
 
 
 
-def test_v2_verification_cancellation_drains_validator_and_fails_evidence(
-    tmp_path, monkeypatch,
-):
-    from whaxon.core.validator import Validator
-
-    started = threading.Event()
-    release = threading.Event()
-    followup_authorizations = []
-
-    def blocked_validation(self, _finding, *, target_url):
-        started.set()
-        assert release.wait(timeout=5), "test did not release the in-flight validation"
-        allowed = self.authorize_request(target_url)
-        followup_authorizations.append(allowed)
-        return "verified", "controlled test response"
-
-    monkeypatch.setattr(Validator, "validate", blocked_validation)
+def test_v2_verification_cancellation_kills_blocked_request_worker(tmp_path):
     _SQLiFixture.requests = 0
     _SQLiFixture.scope_path = None
     _SQLiFixture.revoke_after = None
+    _SQLiFixture.request_started = threading.Event()
+    _SQLiFixture.request_release = threading.Event()
     server = HTTPServer(("127.0.0.1", 0), _SQLiFixture)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -377,41 +369,56 @@ def test_v2_verification_cancellation_drains_validator_and_fails_evidence(
             core = Core(tmp_path / "data")
             await core.initialize(drain=False)
             source_job = await _seed_sealed_source(
-                core, plan_id="cancel-drain-source-plan", target=target,
+                core, plan_id="cancel-source-plan", target=target,
             )
             _bound_plan(
-                core, plan_id="cancel-drain-plan",
+                core, plan_id="cancel-in-flight-plan",
                 capability_id=FindingVerificationProvider.VERIFY,
                 target=target,
                 inputs={"source_job_id": source_job, "finding_seq": 0},
             )
-
+            provider = core.providers._routes[FindingVerificationProvider.VERIFY]
             run = asyncio.create_task(core.run_workflow_plan(
-                "cancel-drain-plan", max_tasks=1, max_concurrency=1,
+                "cancel-in-flight-plan", max_tasks=1, max_concurrency=1,
             ))
-            assert await asyncio.to_thread(started.wait, 5), "validator did not start"
-            run.cancel()
-            # Let scheduler cancellation reach the provider before allowing the
-            # simulated in-flight request to complete and consider another.
-            await asyncio.sleep(0.01)
-            release.set()
-            try:
-                await run
-            except asyncio.CancelledError:
-                pass
-            else:
-                raise AssertionError("scheduler cancellation did not propagate")
+            assert await asyncio.to_thread(
+                _SQLiFixture.request_started.wait, 5,
+            ), "verifier did not open the deliberately blocked request"
 
-            reconciliation = core.workflow_dispatch_reconciliation("cancel-drain-plan")
+            deadline = asyncio.get_running_loop().time() + 3
+            while not provider._validation_processes and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert len(provider._validation_processes) == 1
+            process = next(iter(provider._validation_processes.values()))
+            assert process.is_alive()
+
+            revoke_started = time.monotonic()
+            assert core.revoke_workflow_approval(
+                "cancel-in-flight-plan", "approval-cancel-in-flight-plan",
+                actor="ci-operator",
+            ) is True
+            result = await asyncio.wait_for(run, timeout=3)
+            elapsed = time.monotonic() - revoke_started
+
+            assert elapsed < 3, "revocation waited for the blocked HTTP request timeout"
+            assert process.exitcode is not None
+            assert not process.is_alive()
+            assert provider._validation_processes == {}
+            assert result["tasks"] == [{"id": "verification", "status": "uncertain"}]
+            reconciliation = core.workflow_dispatch_reconciliation(
+                "cancel-in-flight-plan",
+            )
             assert len(reconciliation) == 1
             attempt = reconciliation[0]
             assert attempt["status"] == "uncertain"
             assert attempt["provider_job"]["status"] == "failed"
-            assert followup_authorizations == [False]
+            assert _SQLiFixture.requests == 1
 
         asyncio.run(exercise())
     finally:
-        release.set()
+        _SQLiFixture.request_release.set()
+        _SQLiFixture.request_started = None
+        _SQLiFixture.request_release = None
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)

@@ -231,7 +231,14 @@ class Core:
         )
 
     def revoke_workflow_approval(self, plan_id: str, approval_id: str, *, actor: str):
-        return self.store.revoke_workflow_approval(plan_id, approval_id, actor=actor)
+        revoked = self.store.revoke_workflow_approval(
+            plan_id, approval_id, actor=actor,
+        )
+        if revoked and self.store.workflow_execution_stop_reason(plan_id) == "approval_revoked":
+            # Reuse the bounded source-linked cancellation walk so descendants
+            # also receive the durable stop barrier after active consent is pulled.
+            self.cancel_workflow_plan(plan_id)
+        return revoked
 
     def workflow_approvals(self, plan_id: str):
         return self.store.list_workflow_approvals(plan_id)

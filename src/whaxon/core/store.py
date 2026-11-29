@@ -1596,6 +1596,17 @@ class JobStore:
                 if approval is None:
                     raise ValueError(f"unknown workflow approval: {approval_id}")
                 now = time.time()
+                active_task = c.execute(
+                    "SELECT task.id FROM workflow_tasks AS task "
+                    "JOIN workflow_events AS dispatched "
+                    "ON dispatched.plan_id=task.plan_id "
+                    "AND dispatched.task_ref=task.id "
+                    "AND dispatched.attempt_id=task.active_attempt_id "
+                    "AND dispatched.event_type='dispatch_started' "
+                    "WHERE task.plan_id=? AND task.task_key=? "
+                    "AND task.status='running' LIMIT 1",
+                    (plan_id, approval["task_key"]),
+                ).fetchone()
                 changed = c.execute(
                     "UPDATE workflow_approvals SET revoked_at=? "
                     "WHERE plan_id=? AND approval_id=? AND revoked_at IS NULL",
@@ -1610,6 +1621,44 @@ class JobStore:
                         (plan_id, plan_id, approval["task_key"],
                          json.dumps({"approval_id": approval_id, "actor": actor}), now),
                     )
+                    if active_task is not None:
+                        # Approval revocation during a running effect stops the
+                        # whole plan atomically. All scheduler workers observe
+                        # the durable barrier; queued siblings cannot start.
+                        c.execute(
+                            "UPDATE workflow_plans SET status='cancel_requested' "
+                            "WHERE id=? AND status!='cancel_requested'",
+                            (plan_id,),
+                        )
+                        c.execute(
+                            "INSERT INTO workflow_events "
+                            "(plan_id, event_type, detail_json, at) "
+                            "VALUES (?, 'cancellation_requested', ?, ?)",
+                            (plan_id, json.dumps({
+                                "reason": "approval_revoked",
+                                "approval_id": approval_id,
+                                "task_id": active_task["id"],
+                            }), now),
+                        )
+                        pending = c.execute(
+                            "SELECT id FROM workflow_tasks WHERE plan_id=? "
+                            "AND status IN ('pending','failed')",
+                            (plan_id,),
+                        ).fetchall()
+                        c.execute(
+                            "UPDATE workflow_tasks SET status='cancelled', "
+                            "error='approval revoked while workflow was executing', "
+                            "updated_at=? WHERE plan_id=? "
+                            "AND status IN ('pending','failed')",
+                            (now, plan_id),
+                        )
+                        for task in pending:
+                            c.execute(
+                                "INSERT INTO workflow_events "
+                                "(plan_id, task_ref, event_type, at) "
+                                "VALUES (?, ?, 'task_cancelled', ?)",
+                                (plan_id, task["id"], now),
+                            )
                 c.execute("COMMIT")
                 return changed.rowcount > 0
             except Exception:
@@ -4433,8 +4482,19 @@ class JobStore:
             if plan is None:
                 raise ValueError(f"unknown workflow plan: {plan_id}")
             if plan["status"] == "cancel_requested":
+                # Active approval revocation sets the same durable plan-wide
+                # stop barrier as cancellation. Keep its cause observable to
+                # every sibling worker even after the approved task becomes
+                # uncertain during reconciliation.
+                revoked_stop = c.execute(
+                    "SELECT 1 FROM workflow_events AS event "
+                    "JOIN workflow_tasks AS task ON task.id=event.task_ref "
+                    "WHERE event.plan_id=? AND event.event_type='approval_revoked' "
+                    "AND task.status IN ('running','uncertain') LIMIT 1",
+                    (plan_id,),
+                ).fetchone()
                 c.execute("COMMIT")
-                return "plan_cancelled"
+                return "approval_revoked" if revoked_stop is not None else "plan_cancelled"
             now = time.time()
             mission_deadline = c.execute(
                 "SELECT deadline_at FROM mission_deadlines WHERE mission_id=?",
