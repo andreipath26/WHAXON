@@ -23,6 +23,7 @@ from .provider_authorization import (
     ProviderCapabilityClaims,
     SqliteCapabilityNonceStore,
     ProviderAuthorizationContext,
+    provider_request_fingerprint,
 )
 
 
@@ -64,7 +65,8 @@ def _resolve_public(host: str, port: int, *, allow_loopback: bool = False) -> li
 
 
 def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], body: bytes,
-                    timeout: float, *, allow_loopback_http: bool = False) -> tuple[int, dict[str, str], bytes]:
+                    timeout: float, *, allow_loopback_http: bool = False,
+                    before_connect: Callable[[], bool] | None = None) -> tuple[int, dict[str, str], bytes]:
     parsed = urlsplit(claims.origin + claims.path)
     host = parsed.hostname
     if not host:
@@ -73,6 +75,8 @@ def _pinned_request(claims: ProviderCapabilityClaims, headers: dict[str, str], b
                                 allow_loopback=allow_loopback_http and claims.protocol == "http")
     last_error = None
     for family, sockaddr in addresses:
+        if before_connect is not None and before_connect() is not True:
+            raise ProviderEgressDenied("provider authorization changed before connect")
         sock = socket.socket(family, socket.SOCK_STREAM)
         sock.settimeout(timeout)
         try:
@@ -184,7 +188,9 @@ class ProviderEgressBroker:
             raise ProviderEgressDenied("provider URL is invalid")
         if (expected_claims.origin != origin or expected_claims.method != method
                 or expected_claims.path != path or expected_claims.port != port
-                or expected_claims.protocol != parsed.scheme):
+                or expected_claims.protocol != parsed.scheme
+                or provider_request_fingerprint(url, method, headers, body)
+                != expected_claims.request_digest):
             raise ProviderEgressDenied("provider request differs from complete capability binding")
         claims = self.authority.verify(
             token,
@@ -203,6 +209,7 @@ class ProviderEgressBroker:
         status, response_headers, response_body = _pinned_request(
             claims, {str(k): str(v) for k, v in headers.items()}, body, self.timeout,
             allow_loopback_http=self.allow_loopback_http,
+            before_connect=lambda: self.revalidate(claims) is True,
         )
         return status, response_headers, response_body
 
