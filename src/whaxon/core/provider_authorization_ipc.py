@@ -13,7 +13,6 @@ from urllib.request import Request
 
 from .provider_authorization import ProviderCapabilityClaims
 
-
 CORE_AUTH_SOCKET = "/run/whaxon-core/provider-auth.sock"
 BROKER_UID_FILE = "/run/whaxon-egress/broker.uid"
 CORE_UID_FILE = "/run/whaxon-core/core.uid"
