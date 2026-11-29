@@ -281,3 +281,54 @@ def test_unix_broker_rejects_unapproved_peer_uid(tmp_path):
         upstream.shutdown()
         upstream.server_close()
         upstream_thread.join(timeout=2)
+
+
+def test_broker_rejects_request_body_or_header_drift_before_upstream(tmp_path):
+    _StubProviderHandler.hits = 0
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _StubProviderHandler)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    port = upstream.server_address[1]
+    origin = f"http://127.0.0.1:{port}"
+    authorized_body = b"authorized"
+    authorized_headers = {"Content-type": "application/json"}
+    claims = _claims(origin, port, body=authorized_body, headers=authorized_headers)
+    authority = ProviderCapabilityAuthority(
+        b"broker-test-key-material-at-least-32-bytes",
+        issuer="test-broker",
+        audience="provider-egress",
+    )
+    token = authority.issue(claims, allow_loopback_http=True)
+    broker = ProviderEgressBroker(
+        str(tmp_path / "drift.sock"),
+        authority=authority,
+        nonce_store=SqliteCapabilityNonceStore(tmp_path / "drift-nonces.sqlite"),
+        revalidate=lambda current: current == claims,
+        allow_loopback_http=True,
+    )
+    thread = threading.Thread(target=broker.serve_forever, daemon=True)
+    thread.start()
+    try:
+        import time
+        for _ in range(100):
+            if (tmp_path / "drift.sock").exists():
+                break
+            time.sleep(0.01)
+        context = ProviderAuthorizationContext(
+            capability=token, socket_path=str(tmp_path / "drift.sock"), claims=claims,
+        )
+        for request in (
+            Request(origin + claims.path, data=b"modified", headers=authorized_headers, method="POST"),
+            Request(origin + claims.path, data=authorized_body, headers={"X-Other": "value"}, method="POST"),
+        ):
+            with pytest.raises(Exception, match="denied"):
+                ProviderBrokerClient(str(tmp_path / "drift.sock")).open(
+                    request, authorization_context=context,
+                )
+        assert _StubProviderHandler.hits == 0
+    finally:
+        broker.shutdown()
+        thread.join(timeout=2)
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)
