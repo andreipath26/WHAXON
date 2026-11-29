@@ -879,7 +879,6 @@ class FindingVerificationProvider:
                 return False
 
         from .findings import Finding
-        from .validator import Validator
 
         finding = Finding(
             kind=selected["kind"], severity=selected["severity"],
