@@ -8,7 +8,7 @@ from urllib.request import Request
 import pytest
 
 from whaxon.core.provider_authorization import (
-    ProviderCapabilityAuthority,
+    ProviderAuthorizationContext,\n    ProviderCapabilityAuthority,
     ProviderCapabilityClaims,
     SqliteCapabilityNonceStore,
     create_provider_capability_nonce,
@@ -93,8 +93,11 @@ def test_provider_request_is_served_by_unix_socket_broker(tmp_path):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        context = ProviderAuthorizationContext(
+            capability=token, socket_path=str(tmp_path / "egress.sock"), claims=claims,
+        )
         with ProviderBrokerClient(str(tmp_path / "egress.sock")).open(
-            req, capability=token,
+            req, authorization_context=context,
         ) as response:
             response_body = response.read()
         assert response.code == 200
@@ -138,9 +141,12 @@ def test_revoked_provider_capability_never_opens_upstream_socket(tmp_path):
                 break
             time.sleep(0.01)
         req = Request(origin + claims.path, data=b"blocked", method="POST")
+        context = ProviderAuthorizationContext(
+            capability=token, socket_path=str(tmp_path / "revoked.sock"), claims=claims,
+        )
         with pytest.raises(Exception, match="denied"):
             ProviderBrokerClient(str(tmp_path / "revoked.sock")).open(
-                req, capability=token,
+                req, authorization_context=context,
             )
         assert _StubProviderHandler.hits == 0
     finally:
