@@ -2,6 +2,7 @@
 """Live worker-service-context smoke for Unix DNS and transient scanner services."""
 from __future__ import annotations
 
+import argparse
 import os
 import pwd
 import socket
@@ -12,13 +13,7 @@ import time
 import uuid
 
 
-def _must_fail(command: list[str]) -> None:
-    result = subprocess.run(command, capture_output=True, text=True, timeout=20)
-    if result.returncode == 0:
-        raise RuntimeError("unapproved child network operation unexpectedly succeeded")
-
-
-def _child_script(port: int, *, allow_loopback: bool) -> list[str]:
+def _scanner_command(port: int, *, allow_loopback: bool) -> list[str]:
     command = [
         "systemd-run", "--user", "--wait", "--collect", "--pipe", "--quiet",
         "--unit=whaxon-egress-probe-" + uuid.uuid4().hex + ".service",
@@ -28,19 +23,62 @@ def _child_script(port: int, *, allow_loopback: bool) -> list[str]:
     ]
     if allow_loopback:
         command.append("--property=IPAddressAllow=127.0.0.1/32")
-    child = (
-        "import socket; "
-        f"s=socket.create_connection(('127.0.0.1',{port}),timeout=3); "
-        "s.sendall(b'x'); s.close()"
+    return [
+        *command, "--", sys.executable, __file__,
+        "--connect", str(port),
+    ]
+
+
+def _worker(port: int) -> int:
+    # The production worker is restricted to AF_UNIX. Hostname resolution must
+    # therefore use the local systemd-resolved NSS socket, never IP DNS.
+    socket.getaddrinfo("example.com", 443, type=socket.SOCK_STREAM)
+    direct = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    direct.settimeout(1)
+    try:
+        direct.connect(("127.0.0.1", port))
+    except OSError:
+        pass
+    else:
+        raise RuntimeError("worker direct IP connection escaped IPAddressDeny")
+    finally:
+        direct.close()
+
+    uds = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        uds.connect("/run/whaxon-egress/provider.sock")
+    except OSError:
+        pass
+    else:
+        raise RuntimeError("worker unexpectedly reached the provider broker socket")
+    finally:
+        uds.close()
+
+    allowed = subprocess.run(
+        _scanner_command(port, allow_loopback=True),
+        capture_output=True, text=True, timeout=30,
     )
-    return [*command, "--", sys.executable, "-c", child]
+    if allowed.returncode:
+        raise RuntimeError("pinned child service failed: " + allowed.stderr)
+    denied = subprocess.run(
+        _scanner_command(port, allow_loopback=False),
+        capture_output=True, text=True, timeout=30,
+    )
+    if denied.returncode == 0:
+        raise RuntimeError("unpinned child service reached the test listener")
+    return 0
 
 
-def main() -> int:
+def _connect(port: int) -> int:
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+        connection.sendall(b"x")
+    return 0
+
+
+def _orchestrate() -> int:
     if os.geteuid() != 0:
         raise SystemExit("run this probe as root so it can start a constrained system service")
-    account = pwd.getpwnam("whaxon")
-    uid = account.pw_uid
+    uid = pwd.getpwnam("whaxon").pw_uid
     runtime = f"/run/user/{uid}"
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline and not os.path.exists(os.path.join(runtime, "bus")):
@@ -70,8 +108,7 @@ def main() -> int:
 
     thread = threading.Thread(target=accept_loop, daemon=True)
     thread.start()
-
-    worker = [
+    command = [
         "systemd-run", "--system", "--wait", "--collect", "--quiet",
         "--unit=whaxon-worker-egress-probe-" + uuid.uuid4().hex + ".service",
         "--property=User=whaxon",
@@ -79,29 +116,10 @@ def main() -> int:
         "--property=RestrictAddressFamilies=AF_UNIX",
         f"--property=Environment=XDG_RUNTIME_DIR={runtime}",
         f"--property=Environment=DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus",
-        "--", sys.executable, "-c",
-        (
-            "import socket,subprocess,sys; "
-            "socket.getaddrinfo('example.com',443,type=socket.SOCK_STREAM); "
-            "s=socket.socket(socket.AF_INET,socket.SOCK_STREAM); "
-            "s.settimeout(1); "
-            "exec(\"try: s.connect(('127.0.0.1',%d)); raise SystemExit('direct IP succeeded')\n"
-            "except OSError: pass\"); "
-            "u=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); "
-            "exec(\"try: u.connect('/run/whaxon-egress/provider.sock'); raise SystemExit('AF_UNIX allowed')\n"
-            "except OSError: pass\"); "
-            "ok=subprocess.run(%r,capture_output=True,timeout=30); "
-            "assert ok.returncode == 0, ok.stderr.decode(); "
-            "bad=subprocess.run(%r,capture_output=True,timeout=30); "
-            "assert bad.returncode != 0, bad.stderr.decode()"
-        ) % (
-            port,
-            _child_script(port, allow_loopback=True),
-            _child_script(port, allow_loopback=False),
-        ),
+        "--", sys.executable, __file__, "--worker", str(port),
     ]
     try:
-        result = subprocess.run(worker, capture_output=True, text=True, timeout=60)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=90)
         if result.returncode:
             raise SystemExit(
                 "worker service-context probe failed; hostname resolution, "
@@ -118,6 +136,19 @@ def main() -> int:
         listener.close()
         thread.join(timeout=2)
     return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--worker", type=int)
+    modes.add_argument("--connect", type=int)
+    args = parser.parse_args()
+    if args.worker is not None:
+        return _worker(args.worker)
+    if args.connect is not None:
+        return _connect(args.connect)
+    return _orchestrate()
 
 
 if __name__ == "__main__":
