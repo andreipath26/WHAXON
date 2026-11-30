@@ -16,6 +16,7 @@ Every test that drives a page uses both fixtures.
 from __future__ import annotations
 
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -157,28 +158,57 @@ def live_server(tmp_path_factory):
     # validate/retest routes; the default-deny behavior has focused unit tests.
     env["WHAXON_LEGACY_VALIDATION_ENABLED"] = "true"
 
+    log_path = data_dir / "live_server.log"
+    log_handle = log_path.open("wb")
     proc = subprocess.Popen(
-        [_whaxon_bin(), "serve", "--port", str(port), "--host", "127.0.0.1"],
+        [
+            sys.executable, "-m", "whaxon.cli", "serve",
+            "--port", str(port), "--host", "127.0.0.1",
+        ],
         env=env,
         cwd=str(REPO),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=log_handle,
+        stderr=subprocess.STDOUT,
+        start_new_session=(os.name == "posix"),
     )
+
+    def _stop_server() -> None:
+        if proc.poll() is None:
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                if os.name == "posix":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+        log_handle.close()
+
     url = f"http://127.0.0.1:{port}"
     try:
         _wait_for_health(url)
     except RuntimeError as e:
-        proc.terminate()
-        out, err = proc.communicate(timeout=5)
-        raise RuntimeError(f"server failed to start: {e}\nstdout: {out.decode()}\nstderr: {err.decode()}") from e
+        _stop_server()
+        output = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+        raise RuntimeError(f"server failed to start: {e}\noutput:\n{output}") from e
 
-    yield url
-
-    proc.terminate()
     try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+        yield url
+    finally:
+        _stop_server()
 
 
 @pytest.fixture(scope="session")
