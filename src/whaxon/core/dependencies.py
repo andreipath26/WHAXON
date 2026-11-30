@@ -203,12 +203,26 @@ def _package_result(dist: str, import_name: str, minimum: str, *, required: bool
     )
 
 
+def _architecture() -> str:
+    """Read the machine architecture without launching an external command."""
+    if hasattr(os, "uname"):
+        try:
+            return os.uname().machine
+        except OSError:
+            pass
+    return (
+        os.environ.get("PROCESSOR_ARCHITECTURE")
+        or os.environ.get("HOSTTYPE")
+        or "unknown"
+    )
+
+
 def _environment() -> dict[str, Any]:
     return {
         "os": platform.system(),
         "os_release": platform.release(),
         "platform": platform.platform(),
-        "architecture": platform.machine(),
+        "architecture": _architecture(),
         "python": platform.python_version(),
         "python_implementation": platform.python_implementation(),
         "python_executable": sys.executable,
