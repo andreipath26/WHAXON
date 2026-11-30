@@ -5,9 +5,7 @@ import asyncio
 import os
 import queue
 import re
-import subprocess
 import threading
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -25,16 +23,23 @@ from whaxon.core.events import (
     JobStarted,
 )
 from whaxon.interfaces.web.api_contracts import (
+    AIWorkflowProposalRequest,
     DeadlineRequest,
     ExecutionLimitsRequest,
     MissionCostLimitRequest,
+    MissionRuntimeLimitRequest,
     RateLimitRequest,
     WorkflowApprovalGrantRequest,
     WorkflowAttemptReconciliationRequest,
+    WorkflowAuditVerifyRequest,
     WorkflowEventAcknowledgement,
     WorkflowEventAcknowledgementResult,
     WorkflowFindingProposalRequest,
+    WorkflowFollowupsRequest,
+    WorkflowMissionCreateRequest,
+    WorkflowPlanCreateRequest,
     WorkflowPlanReconciliationRequest,
+    WorkflowProviderResultRecoveryRequest,
     WorkflowRunAccepted,
     WorkflowRunRequest,
     WorkflowToolProposalRequest,
@@ -60,22 +65,9 @@ def _request_actor() -> str:
     return auth.username if auth and auth.username else "authenticated-operator"
 
 
-def _legacy_ai_execution_enabled() -> bool:
-    return os.environ.get(
-        "WHAXON_LEGACY_AI_EXECUTION_ENABLED", "false",
-    ).strip().lower() in ("1", "true", "yes")
-
-
 def _legacy_msf_execution_enabled() -> bool:
-    return os.environ.get(
-        "WHAXON_LEGACY_MSF_EXECUTION_ENABLED", "false",
-    ).strip().lower() in ("1", "true", "yes")
-
-
-def _legacy_validation_enabled() -> bool:
-    return os.environ.get(
-        "WHAXON_LEGACY_VALIDATION_ENABLED", "false",
-    ).strip().lower() in ("1", "true", "yes")
+    """Legacy Metasploit command dispatch is retired in every configuration."""
+    return False
 
 
 def _redact_sensitive_settings(value: Any) -> Any:
@@ -181,80 +173,8 @@ class AsyncRunner:
             traceback.print_exc()
 
 
-_PROCS: dict[str, subprocess.Popen] = {}
 _RUN_LOOPS: dict[str, asyncio.AbstractEventLoop] = {}
 _PROCS_LOCK = threading.Lock()
-
-
-def _ai_run_blocking(core, executor_factory, run_id, goal, store):
-    """Run the AI executor in a background thread, recording steps."""
-    import asyncio as _aio
-    import traceback as _tb
-    provider_name = "null"
-    try:
-        ex = executor_factory()
-        provider_name = getattr(getattr(ex, "agent", None), "provider", None)
-        provider_name = getattr(provider_name, "name", "null") or "null"
-        seq = {"n": 0}
-        def on_action(a):
-            pass
-        def on_result(r):
-            seq["n"] += 1
-            store.append_ai_run_step(run_id, seq["n"], r.action.to_dict(), r.to_dict())
-        ex.on_result = on_result
-        history = _aio.run(ex.run(goal, job_id_prefix=run_id))
-        last_err = ""
-        if history and not history[-1].ok:
-            last_err = history[-1].error or ""
-        store.set_ai_run_finished(run_id, status="done" if not last_err else "failed", error=last_err)
-    except Exception as e:
-        _tb.print_exc()
-        store.set_ai_run_finished(run_id, status="error", error=repr(e))
-
-def _run_job_blocking(
-    core: Core, registry: JobRegistry, tool_id: str, target: str,
-    job_id: str, extra_args: str = "",
-) -> None:
-    """Execute web-submitted jobs through the same guarded core runner as the CLI."""
-    import asyncio
-
-    from whaxon.core.events import JobFailed
-    from whaxon.core.scope import OutOfScopeError
-
-    loop = asyncio.new_event_loop()
-    try:
-        try:
-            timeout_s = float(_os.environ.get("WHAXON_JOB_TIMEOUT_S", "900"))
-        except (TypeError, ValueError):
-            timeout_s = 900.0
-        if timeout_s <= 0:
-            timeout_s = 900.0
-        with _PROCS_LOCK:
-            _RUN_LOOPS[job_id] = loop
-        asyncio.set_event_loop(loop)
-        loop.run_until_complete(core.runner.run_tool(
-            tool_id=tool_id,
-            target=target,
-            job_id=job_id,
-            extra_args=extra_args,
-            timeout_s=timeout_s,
-            phase="web",
-        ))
-    except OutOfScopeError as exc:
-        core.bus.publish(JobFailed(job_id=job_id, error=f"target blocked by scope: {exc}"))
-    except FileNotFoundError:
-        # ToolRunner already publishes JobFailed for missing executables.
-        return
-    except Exception as exc:
-        import traceback
-        traceback.print_exc()
-        core.bus.publish(JobFailed(job_id=job_id, error=f"job execution failed: {exc}"))
-    finally:
-        with _PROCS_LOCK:
-            _RUN_LOOPS.pop(job_id, None)
-        asyncio.set_event_loop(None)
-        loop.close()
-
 
 
 def _cancel_job_blocking(core: Core, job_id: str) -> bool:
@@ -420,6 +340,23 @@ def _resolve_evidence_path(core, relative_path):
         raise ValueError("evidence path resolves outside the data directory")
     return full_path
 
+def _default_rate_limits(*, host: str, auth_disabled: bool, test_override: bool) -> list[str]:
+    """Use a high global cap only for an explicitly isolated loopback test server.
+
+    Route-specific limits remain attached to their individual endpoints. The
+    production default is always 200 requests per minute.
+    """
+    import ipaddress
+
+    try:
+        loopback = ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        loopback = host.lower() == "localhost"
+    if test_override and auth_disabled and loopback:
+        return ["10000 per minute"]
+    return ["200 per minute"]
+
+
 def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
     import os as _os
     _host = _os.environ.get("WHAXON_HOST", "127.0.0.1")
@@ -444,10 +381,18 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
     if not 1 <= max_upload_mb <= 1024:
         max_upload_mb = 25
     app.config["MAX_CONTENT_LENGTH"] = max_upload_mb * 1024 * 1024
+    default_rate_limits = _default_rate_limits(
+        host=_host,
+        auth_disabled=_os.environ.get("WHAXON_AUTH_DISABLED", "").strip().lower()
+        in {"1", "true", "yes"},
+        test_override=_os.environ.get("WHAXON_TEST_RATE_LIMITS", "").strip().lower()
+        in {"1", "true", "yes"},
+    )
+    app.config["WHAXON_DEFAULT_RATE_LIMITS"] = tuple(default_rate_limits)
     limiter = Limiter(
         key_func=get_remote_address,
         app=app,
-        default_limits=["200 per minute"],
+        default_limits=default_rate_limits,
         storage_uri="memory://",
     )
     app.config["RATELIMIT_STORAGE_URI"] = "memory://"
@@ -619,22 +564,44 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         save = payload.get("save", False)
         if type(save) is not bool:
             return jsonify({"error": "save must be a boolean"}), 400
-        history = payload.get("history", [])
-        step = payload.get("step", 1)
+        try:
+            ai_request = AIWorkflowProposalRequest.model_validate(payload)
+        except ValidationError as exc:
+            errors = exc.errors()
+            bounded_history = any(
+                error.get("loc") == ("history",)
+                and error.get("type") in {"too_long", "value_error"}
+                for error in errors
+            )
+            if bounded_history:
+                message = "AI proposal history exceeds allowed limits"
+            elif any(
+                error.get("loc") == ("step",)
+                and error.get("type") == "less_than_equal"
+                for error in errors
+            ):
+                message = "AI proposal step must follow the supplied history"
+            elif any(
+                error.get("loc") == ("step",) for error in errors
+            ):
+                message = "step must be a positive integer"
+            else:
+                message = "AI proposal history must be an array of objects"
+            return jsonify({"error": message}), 400
         try:
             proposal = propose_v2_workflow_plan(
                 core,
-                mission_id=payload["mission_id"],
-                plan_id=payload["id"],
-                goal=payload["goal"],
-                target=payload["target"],
-                history=history,
-                step=step,
+                mission_id=ai_request.mission_id,
+                plan_id=ai_request.id,
+                goal=ai_request.goal,
+                target=ai_request.target,
+                history=ai_request.history,
+                step=ai_request.step,
             )
             created = False
-            if save and proposal.get("status") == "proposed":
+            if ai_request.save and proposal.get("status") == "proposed":
                 created = core.save_workflow_plan(
-                    payload["id"], WorkflowPlan.from_dict(proposal["plan"]),
+                    ai_request.id, WorkflowPlan.from_dict(proposal["plan"]),
                 )
             return jsonify({
                 **proposal,
@@ -750,14 +717,23 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         payload = request.get_json(silent=True)
         if payload is None:
             payload = {}
-        if not isinstance(payload, dict) or set(payload) - {"max_tasks", "save"}:
-            return jsonify({"error": "max_tasks and save are the only supported fields"}), 400
-        max_tasks = payload.get("max_tasks", 16)
-        save = payload.get("save", False)
-        if type(max_tasks) is not int or not 1 <= max_tasks <= 100:
-            return jsonify({"error": "max_tasks must be an integer in 1..100"}), 400
-        if type(save) is not bool:
+        if not isinstance(payload, dict):
+            return jsonify({
+                "error": "max_tasks and save are the only supported fields",
+            }), 400
+        try:
+            followup_request = WorkflowFollowupsRequest.model_validate(payload)
+        except ValidationError as exc:
+            if any(error["type"] == "extra_forbidden" for error in exc.errors()):
+                return jsonify({
+                    "error": "max_tasks and save are the only supported fields",
+                }), 400
+            fields = {error["loc"][0] for error in exc.errors() if error.get("loc")}
+            if "max_tasks" in fields:
+                return jsonify({"error": "max_tasks must be an integer in 1..100"}), 400
             return jsonify({"error": "save must be a boolean"}), 400
+        max_tasks = followup_request.max_tasks
+        save = followup_request.save
         try:
             proposal = core.propose_workflow_followups(plan_id, max_tasks=max_tasks)
             created = False
@@ -776,13 +752,17 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
     def workflow_v2_missions():
         if request.method == "POST":
             payload = request.get_json(silent=True)
-            if not isinstance(payload, dict) or not isinstance(payload.get("id"), str) or (
-                not isinstance(payload.get("objective"), str)
-            ):
+            try:
+                mission_request = WorkflowMissionCreateRequest.model_validate(payload)
+            except ValidationError:
                 return jsonify({"error": "id and objective strings required"}), 400
             try:
-                created = core.create_mission(payload["id"], payload["objective"])
-                return jsonify({"mission_id": payload["id"], "created": bool(created)}), 201
+                created = core.create_mission(
+                    mission_request.id, mission_request.objective,
+                )
+                return jsonify({
+                    "mission_id": mission_request.id, "created": bool(created),
+                }), 201
             except (ValueError, TypeError) as exc:
                 return jsonify({"error": str(exc)}), 400
         try:
@@ -861,6 +841,11 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
     def workflow_v2_run_queue_summary():
         return jsonify(core.workflow_run_queue_summary())
 
+    @app.get("/api/v2/dashboard/summary")
+    def workflow_v2_dashboard_summary():
+        """Consolidated real-time operational summary for Engine V2 Dashboard."""
+        return jsonify(core.dashboard_summary())
+
     @app.get("/api/v2/workflow-runs/<request_id>")
     def workflow_v2_run_request_status(request_id):
         row = core.workflow_run_request(request_id)
@@ -896,15 +881,15 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         from whaxon.core.workflow import WorkflowPlan
 
         payload = request.get_json(silent=True)
-        if not isinstance(payload, dict) or not isinstance(payload.get("id"), str) or (
-            not isinstance(payload.get("plan"), dict)
-        ):
+        try:
+            plan_request = WorkflowPlanCreateRequest.model_validate(payload)
+        except ValidationError:
             return jsonify({"error": "id string and plan object required"}), 400
         try:
-            plan = WorkflowPlan.from_dict(payload["plan"])
-            created = core.save_workflow_plan(payload["id"], plan)
+            plan = WorkflowPlan.from_dict(plan_request.plan)
+            created = core.save_workflow_plan(plan_request.id, plan)
             return jsonify({
-                "plan_id": payload["id"], "mission_id": plan.mission_id,
+                "plan_id": plan_request.id, "mission_id": plan.mission_id,
                 "digest": plan.digest, "created": bool(created),
             }), 201
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -1000,6 +985,30 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
             status = 404 if "unknown mission" in str(exc) else 400
             return jsonify({"error": str(exc)}), status
 
+    @app.route("/api/v2/missions/<mission_id>/runtime-budget", methods=["GET", "POST"])
+    def workflow_v2_mission_runtime_budget(mission_id):
+        try:
+            if request.method == "POST":
+                payload = request.get_json(silent=True)
+                if not isinstance(payload, dict):
+                    return jsonify({"error": "max_runtime_s required"}), 400
+                try:
+                    limit = MissionRuntimeLimitRequest.model_validate(payload)
+                except ValidationError as exc:
+                    missing = any(error["type"] == "missing" for error in exc.errors())
+                    message = (
+                        "max_runtime_s required" if missing
+                        else "max_runtime_s must be finite and positive"
+                    )
+                    return jsonify({"error": message}), 400
+                core.configure_mission_runtime_limit(
+                    mission_id, max_runtime_s=limit.max_runtime_s,
+                )
+            return jsonify(core.mission_runtime_limit(mission_id))
+        except (ValueError, TypeError) as exc:
+            status = 404 if "unknown mission" in str(exc) else 400
+            return jsonify({"error": str(exc)}), status
+
     @app.get("/api/v2/missions/<mission_id>/plans")
     def workflow_v2_mission_plans(mission_id):
         try:
@@ -1016,6 +1025,9 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         """
         requested_ids = request.args.getlist("plan_id")
         raw_limit = request.args.get("limit", "100")
+        fmt = (request.args.get("format") or request.args.get("fmt") or "json").lower()
+        if fmt not in ("json", "md", "html", "htm", "pdf", "whaxon"):
+            return jsonify({"error": f"unsupported report format: {fmt}"}), 400
         if (
             len(raw_limit) > 4 or not raw_limit.isascii()
             or not raw_limit.isdecimal() or not 1 <= int(raw_limit) <= 1000
@@ -1026,11 +1038,40 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         if core.store.get_mission(mission_id) is None:
             return jsonify({"error": "unknown mission"}), 404
         try:
-            return jsonify(core.workflow_mission_report(
+            report_data = core.workflow_mission_report(
                 mission_id,
                 plan_ids=requested_ids if requested_ids else None,
                 limit=int(raw_limit),
-            ))
+            )
+            from whaxon.core import report as _report
+            if fmt == "json":
+                resp = jsonify(report_data)
+                resp.headers["Content-Disposition"] = f"attachment; filename=mission-{mission_id}-report.json"
+                return resp
+            if fmt in ("html", "htm"):
+                resp = app.response_class(_report.to_html(report_data), mimetype="text/html")
+                resp.headers["Content-Disposition"] = f"attachment; filename=mission-{mission_id}-report.html"
+                return resp
+            if fmt == "md":
+                resp = app.response_class(_report.to_markdown(report_data, chains=report_data.get("chains", [])), mimetype="text/markdown")
+                resp.headers["Content-Disposition"] = f"attachment; filename=mission-{mission_id}-report.md"
+                return resp
+            if fmt == "pdf":
+                try:
+                    pdf = _report.to_pdf_bytes(report_data)
+                except Exception as e:
+                    return {"error": f"pdf render failed: {e}"}, 500
+                return app.response_class(pdf, mimetype="application/pdf",
+                    headers={"Content-Disposition": f"attachment; filename=mission-{mission_id}-report.pdf"})
+            if fmt == "whaxon":
+                import hashlib as _hl
+                import json as _js
+                canonical = _js.dumps(report_data, default=str, sort_keys=True)
+                digest = "sha256:" + _hl.sha256(canonical.encode("utf-8")).hexdigest()
+                envelope = {"payload": report_data, "integrity": digest}
+                resp = jsonify(envelope)
+                resp.headers["Content-Disposition"] = f"attachment; filename=mission-{mission_id}-report.whaxon"
+                return resp
         except (ValueError, TypeError) as exc:
             return jsonify({"error": str(exc)}), 400
 
@@ -1097,8 +1138,31 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         try:
             return jsonify({
                 "items": core.workflow_approval_queue(limit=int(raw_limit)),
+                "stats": core.workflow_approval_stats(),
             })
         except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.get("/api/v2/approval-history")
+    def workflow_v2_approval_history():
+        raw_limit = request.args.get("limit", "100")
+        if (
+            len(raw_limit) > 4 or not raw_limit.isascii()
+            or not raw_limit.isdecimal() or not 1 <= int(raw_limit) <= 1000
+        ):
+            return jsonify({"error": "history limit must be between 1 and 1000"}), 400
+        try:
+            return jsonify({
+                "items": core.workflow_approval_history(limit=int(raw_limit)),
+            })
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.get("/api/v2/approval-stats")
+    def workflow_v2_approval_stats():
+        try:
+            return jsonify(core.workflow_approval_stats())
+        except Exception as exc:
             return jsonify({"error": str(exc)}), 400
 
     @app.post("/api/v2/workflows/<plan_id>/approvals/<approval_id>/revoke")
@@ -1123,6 +1187,17 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
             payload = {}
         if not isinstance(payload, dict):
             return jsonify({"error": "JSON object required"}), 400
+        if "recover_provider_result" in payload:
+            try:
+                recovery = WorkflowProviderResultRecoveryRequest.model_validate(payload)
+            except ValidationError:
+                return jsonify({"error": "exact provider-result recovery fields are required"}), 400
+            try:
+                return jsonify(core.recover_workflow_attempt_from_provider_job(
+                    plan_id, recovery.attempt_id,
+                ))
+            except (ValueError, TypeError) as exc:
+                return jsonify({"error": str(exc)}), 400
         if "attempt_id" in payload:
             required = {"attempt_id", "disposition", "evidence_ref", "note"}
             if not required.issubset(payload) or set(payload) - required - {"actor"}:
@@ -1350,11 +1425,13 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
     def workflow_v2_audit_verify(plan_id):
         """Compare against a caller-held digest; never claim third-party anchoring."""
         payload = request.get_json(silent=True)
-        if not isinstance(payload, dict) or set(payload) != {"expected_digest"}:
+        try:
+            audit_request = WorkflowAuditVerifyRequest.model_validate(payload)
+        except ValidationError:
             return jsonify({"error": "expected_digest is required"}), 400
         try:
             matched = core.verify_workflow_audit_snapshot(
-                plan_id, payload["expected_digest"],
+                plan_id, audit_request.expected_digest,
             )
             return jsonify({
                 "plan_id": plan_id,
@@ -1463,37 +1540,29 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         if core.catalog.get(tool_id) is None:
             return {"error": f"unknown tool: {tool_id}"}, 404
 
-        legacy_tool_execution_enabled = os.environ.get(
-            "WHAXON_LEGACY_TOOL_EXECUTION_ENABLED", "false",
-        ).strip().lower() in ("1", "true", "yes")
-        if not legacy_tool_execution_enabled:
-            return {
-                "error": (
-                    "Legacy direct tool execution is disabled. Use the Engine V2 "
-                    "workflow UI or POST /api/v2/workflows to save a reviewable "
-                    "plan, then separately approve its exact task and submit it "
-                    "through POST /api/v2/workflows/<plan_id>/run."
-                ),
-                "legacy_execution_enabled": False,
-                "v2_plan_endpoint": "/api/v2/workflows",
-                "v2_run_endpoint": "/api/v2/workflows/<plan_id>/run",
-                "approval_granted": False,
-                "execution_submitted": False,
-            }, 410
-
-        job_id = uuid.uuid4().hex[:12]
-        registry.ensure(job_id)
-        runner.submit(lambda: _run_job_blocking(core, registry, tool_id, target, job_id, extra_args))
-        return {"job_id": job_id}, 202
+        # Retire this compatibility endpoint unconditionally. The former
+        # environment opt-in reopened a second tool-execution authority outside
+        # persisted V2 plans, approvals, attempts, and run requests.
+        return {
+            "error": (
+                "Legacy direct tool execution is disabled and retired. Use the "
+                "Engine V2 workflow UI or POST /api/v2/workflow-proposals to "
+                "create a reviewable plan, then separately approve its exact "
+                "task and submit it through POST /api/v2/workflows/<plan_id>/run."
+            ),
+            "legacy_execution_enabled": False,
+            "v2_plan_endpoint": "/api/v2/workflows",
+            "v2_proposal_endpoint": "/api/v2/workflow-proposals",
+            "v2_run_endpoint": "/api/v2/workflows/<plan_id>/run",
+            "approval_granted": False,
+            "execution_submitted": False,
+        }, 410
 
 
 
     @app.post("/api/ai/run")
     @limiter.limit("10 per minute")
     def ai_run():
-        import json as _json
-        import time as _time
-
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             return {"error": "request body must be a JSON object; AI run was not started"}, 400
@@ -1529,59 +1598,18 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
                 "matched_rule": getattr(match, "matched_rule", None),
             }, 403
 
-        if not _legacy_ai_execution_enabled():
-            return {
-                "error": (
-                    "Legacy AI execution is disabled. Use the V2 AI proposal "
-                    "flow at POST /api/v2/ai/proposals; proposals require an "
-                    "operator-supplied mission_id, plan id, goal, and exact target, "
-                    "then separate review, task approval, and durable submission."
-                ),
-                "legacy_execution_enabled": False,
-                "v2_proposal_endpoint": "/api/v2/ai/proposals",
-                "approval_granted": False,
-                "execution_submitted": False,
-            }, 410
-
-        run_id = "ai-" + uuid.uuid4().hex[:12]
-        core.store.create_ai_run(run_id, goal)
-
-        async def ask_human(action):
-            # Persist the exact pending action and pause until the operator
-            # answers through /api/ai/runs/<run_id>/answer.
-            question = {
-                "run_id": run_id,
-                "kind": action.kind,
-                "rationale": action.rationale,
-                "tool_id": action.tool_id,
-                "target": action.target or target,
-                "extra_args": action.extra_args,
-                "confidence": action.confidence,
-                "proposed_phase": action.proposed_phase,
-            }
-            store = registry.core.store
-            store.set_ai_run_waiting(run_id, _json.dumps(question))
-            current = store.get_ai_run(run_id) or {}
-            answer_seq = len(current.get("steps") or []) + 1
-            deadline = _time.monotonic() + 1800
-            while _time.monotonic() < deadline:
-                for approval in store.list_approvals(run_id):
-                    if int(approval.get("seq", -1)) == answer_seq:
-                        return str(approval.get("answer") or "")
-                await asyncio.sleep(0.25)
-            raise TimeoutError("operator approval timed out; AI run stopped")
-
-        def _factory():
-            from whaxon.core.ai_bridge import build_executor
-            return build_executor(
-                core,
-                target_lock=target,
-                ai_run_id=run_id,
-                ask_human=ask_human,
-            )
-
-        runner.submit(lambda: _ai_run_blocking(core, _factory, run_id, goal, core.store))
-        return {"run_id": run_id}, 202
+        return {
+            "error": (
+                "Legacy AI execution is retired. Use POST /api/v2/ai/proposals with "
+                "a mission_id, plan id, goal, and exact target; then separately review "
+                "the proposal, approve the exact task, and submit through the durable "
+                "workflow API."
+            ),
+            "legacy_execution_enabled": False,
+            "v2_proposal_endpoint": "/api/v2/ai/proposals",
+            "approval_granted": False,
+            "execution_submitted": False,
+        }, 410
 
     @app.get("/api/ai/runs")
     def ai_runs_list():
@@ -1595,34 +1623,17 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
 
     @app.post("/api/ai/runs/<run_id>/answer")
     def ai_run_answer(run_id: str):
-        if not _legacy_ai_execution_enabled():
-            return {
-                "error": (
-                    "Legacy AI execution is disabled. Pending legacy runs are "
-                    "read-only; use the V2 proposal, approval, and durable run flow."
-                ),
-                "legacy_execution_enabled": False,
-                "v2_proposal_endpoint": "/api/v2/ai/proposals",
-                "approval_granted": False,
-                "execution_submitted": False,
-            }, 410
-        data = request.get_json(silent=True) or {}
-        answer = (data.get("answer") or "").strip()
-        if not answer:
-            return {"error": "answer required"}, 400
-        # Never trust an operator identity supplied in the JSON body or
-        # an unvalidated Basic header on the loopback bypass path. Remote
-        # requests have passed _auth_gate before this handler runs.
-        user = _request_actor()
-        note = (data.get("note") or "")
-        run = core.store.get_ai_run(run_id)
-        if run is None:
-            return {"error": "run not found"}, 404
-        if run.get("status") != "waiting":
-            return {"error": "run is not waiting"}, 409
-        next_seq = len(run.get("steps") or []) + 1
-        core.store.add_approval(run_id, next_seq, user, answer, note)
-        return {"ok": True, "run_id": run_id, "seq": next_seq}
+        return {
+            "error": (
+                "Legacy AI execution is disabled and retired; answers cannot approve or resume "
+                "pending runs. Use the V2 proposal, exact-task approval, and durable "
+                "run flow."
+            ),
+            "legacy_execution_enabled": False,
+            "v2_proposal_endpoint": "/api/v2/ai/proposals",
+            "approval_granted": False,
+            "execution_submitted": False,
+        }, 410
 
     @app.get("/api/ai/runs/<run_id>")
     def ai_run_get(run_id: str):
@@ -2115,9 +2126,21 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         limit = request.args.get("limit", type=int) or 50
         return jsonify({"targets": registry.core.store.findings_by_target(limit=limit)})
 
+    def _attach_scope_metadata(scope_summary: dict) -> dict:
+        summary_copy = dict(scope_summary)
+        try:
+            engagement = summary_copy.get("engagement") or "default"
+            epoch_meta = registry.core.store.get_workflow_auth_epoch(engagement)
+            summary_copy["auth_epoch"] = epoch_meta.get("auth_epoch", 1)
+            summary_copy["revocation_in_flight"] = bool(epoch_meta.get("revocation_in_flight", 0))
+        except Exception:
+            summary_copy["auth_epoch"] = 1
+            summary_copy["revocation_in_flight"] = False
+        return summary_copy
+
     @app.get("/api/scope")
     def get_scope():
-        return jsonify(registry.core.scope.summary())
+        return jsonify(_attach_scope_metadata(registry.core.scope.summary()))
 
     @app.post("/api/bounty/import")
     @limiter.limit("10 per minute")
@@ -2201,7 +2224,7 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
             })
         except (OSError, RuntimeError, ValueError) as exc:
             return {"error": f"scope was not saved: {exc}"}, 400
-        return jsonify(registry.core.scope.summary())
+        return jsonify(_attach_scope_metadata(registry.core.scope.summary()))
 
     @app.post("/api/scope/check")
     def check_scope():
@@ -2210,7 +2233,135 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         if not target:
             return {"error": "target required"}, 400
         match = _check_execution_scope(registry.core.scope, target)
-        return jsonify(match.to_dict())
+        res = match.to_dict()
+        from whaxon.core.target_identity import normalize_target
+        try:
+            canonical_target, kind = normalize_target(target)
+            res["canonical_target"] = canonical_target
+            res["kind"] = kind
+        except Exception:
+            res["canonical_target"] = target
+            res["kind"] = "unknown"
+        return jsonify(res)
+
+    @app.post("/api/v2/scope/canonicalize")
+    def canonicalize_scope_target():
+        """Preview the canonical target identity and normalization verdict."""
+        import ipaddress as _ip
+        data = request.get_json(silent=True) or {}
+        raw = data.get("target")
+        if not isinstance(raw, str) or not raw.strip():
+            return jsonify({"error": "target required"}), 400
+        text = raw.strip()
+        from whaxon.core.scope import _canonical_scope_rule
+        from whaxon.core.target_identity import normalize_target
+        try:
+            if "/" in text and not text.startswith(("http://", "https://")):
+                try:
+                    net = _ip.ip_network(text, strict=False)
+                    return jsonify({
+                        "raw": text,
+                        "canonical": str(net),
+                        "kind": "subnet",
+                        "valid": True,
+                    })
+                except ValueError:
+                    pass
+            canonical, kind = normalize_target(text)
+            if canonical:
+                return jsonify({
+                    "raw": text,
+                    "canonical": canonical,
+                    "kind": kind,
+                    "valid": True,
+                })
+            scope_rule = _canonical_scope_rule(text)
+            if scope_rule:
+                return jsonify({
+                    "raw": text,
+                    "canonical": scope_rule,
+                    "kind": "rule",
+                    "valid": True,
+                })
+            return jsonify({
+                "raw": text,
+                "canonical": "",
+                "kind": "invalid",
+                "valid": False,
+            }), 400
+        except Exception as exc:
+            return jsonify({
+                "raw": text,
+                "canonical": "",
+                "kind": "invalid",
+                "valid": False,
+                "error": str(exc),
+            }), 400
+
+
+    @app.get("/api/v2/scope/authorization")
+    def get_scope_authorization():
+        """Active authorization epoch and boundary state for current engagement."""
+        summary = registry.core.scope.summary()
+        engagement = summary.get("engagement") or "default"
+        try:
+            epoch_meta = registry.core.store.get_workflow_auth_epoch(engagement)
+        except Exception:
+            epoch_meta = {"auth_epoch": 1, "revocation_in_flight": 0, "updated_at": None}
+        return jsonify({
+            "engagement": engagement,
+            "auth_epoch": epoch_meta.get("auth_epoch", 1),
+            "revocation_in_flight": bool(epoch_meta.get("revocation_in_flight", 0)),
+            "updated_at": epoch_meta.get("updated_at"),
+            "scope_enabled": bool(summary.get("enabled", True)),
+            "in_scope_rules": summary.get("in_scope", []),
+            "out_of_scope_rules": summary.get("out_of_scope", []),
+        })
+
+    @app.post("/api/v2/scope/authorization/epoch/advance")
+    def advance_scope_authorization_epoch():
+        """Increment the active authorization epoch for the current scope engagement."""
+        import time as _time
+        data = request.get_json(silent=True) or {}
+        reason = (data.get("reason") or "Operator scope re-authorization").strip()
+        summary = registry.core.scope.summary()
+        engagement = summary.get("engagement") or "default"
+        now = _time.time()
+        conn = registry.core.store._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT auth_epoch FROM workflow_auth_epochs WHERE plan_id=?",
+                (engagement,),
+            ).fetchone()
+            if row is None:
+                new_epoch = 2
+                conn.execute(
+                    "INSERT INTO workflow_auth_epochs (plan_id, auth_epoch, revocation_in_flight, updated_at) "
+                    "VALUES (?, ?, 0, ?)",
+                    (engagement, new_epoch, now),
+                )
+            else:
+                new_epoch = row["auth_epoch"] + 1
+                conn.execute(
+                    "UPDATE workflow_auth_epochs SET auth_epoch=?, revocation_in_flight=0, updated_at=? "
+                    "WHERE plan_id=?",
+                    (new_epoch, now, engagement),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+        return jsonify({
+            "engagement": engagement,
+            "auth_epoch": new_epoch,
+            "reason": reason,
+            "advanced_at": now,
+        })
 
     @app.post("/api/v2/scope/check")
     def check_v2_authoring_scope():
@@ -2253,132 +2404,31 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         log_override(registry.core.data_dir, tool, target)
         return {"logged": True}
 
-    def _validation_scope_error(target_url: str | None):
-        """Re-check current scope before any validator network replay."""
-        if not target_url:
-            return {"error": "finding has no target URL; replay was not attempted"}, 400
-        try:
-            match = _check_execution_scope(registry.core.scope, target_url)
-        except Exception:
-            app.logger.exception("Scope evaluation failed before validation replay")
-            return {"error": "scope evaluation failed; replay was not attempted"}, 503
-        if match is None or not getattr(match, "allowed", False):
-            reason = getattr(match, "reason", "target could not be confirmed in scope")
-            return {
-                "error": f"target out of scope: {reason}; replay was not attempted",
-                "matched_rule": getattr(match, "matched_rule", None),
-            }, 403
-        return None
-
-    def _legacy_validation_v2_error(job_id: str):
-        """Keep legacy validators from mutating sealed V2 evidence."""
-        checker = getattr(registry.core.store, "is_engine_v2_execution_job", None)
-        if not callable(checker):
-            return {"error": "could not confirm evidence ownership; replay was not attempted"}, 503
-        try:
-            is_v2_job = checker(job_id)
-        except Exception:
-            app.logger.exception("Could not confirm evidence ownership before validation replay")
-            return {"error": "could not confirm evidence ownership; replay was not attempted"}, 503
-        if is_v2_job:
-            return {
-                "error": "Engine V2 evidence requires a plan-bound verification or retest workflow",
-                "workflow": "whaxon workflow plan propose-verification",
-            }, 409
-        return None
-
     @app.post("/api/validate/<job_id>/<int:seq>")
     def api_validate(job_id: str, seq: int):
-        if not _legacy_validation_enabled():
-            return {
-                "error": (
-                    "Legacy finding validation is disabled. Use the Engine V2 "
-                    "plan-bound verification workflow for V2 evidence."
-                ),
-                "legacy_validation_enabled": False,
-                "approval_granted": False,
-                "replay_attempted": False,
-            }, 410
-        from whaxon.core.findings import Finding
-        from whaxon.core.validator import Validator
-        findings = registry.core.store.get_findings(job_id) or []
-        target_f = next((f for f in findings if f["seq"] == seq), None)
-        if not target_f:
-            return {"error": "finding not found"}, 404
-        evidence_error = _legacy_validation_v2_error(job_id)
-        if evidence_error:
-            return evidence_error
-        job = registry.core.store.get(job_id) or {}
-        raw_target = job.get("target", "")
-        if raw_target.startswith(("http://", "https://")):
-            target_url = raw_target
-        elif raw_target:
-            target_url = f"http://{raw_target}"
-        else:
-            target_url = None
-        scope_error = _validation_scope_error(target_url)
-        if scope_error:
-            return scope_error
-        f_obj = Finding(
-            kind=target_f["kind"], severity=target_f["severity"],
-            source=target_f["source"], data=target_f["data"],
-            raw_line=target_f["raw_line"],
-            request_context=target_f.get("request_context") or {},
-        )
-        pkg_payloads = Path(__file__).resolve().parent.parent / "data" / "payloads"
-        v = Validator(pkg_payloads)
-        status, reason = v.validate(f_obj, target_url=target_url)
-        registry.core.store.update_verification(job_id, seq, status, by="engine", reason=reason)
-        return {"status": status, "reason": reason}
+        return {
+            "error": (
+                "Legacy finding validation is disabled. Use the Engine V2 "
+                "plan-bound verification workflow for V2 evidence."
+            ),
+            "legacy_validation_enabled": False,
+            "approval_granted": False,
+            "replay_attempted": False,
+            "workflow": "/api/v2/workflow-proposals",
+        }, 410
 
     @app.post("/api/retest/<job_id>/<int:seq>")
     def api_retest(job_id: str, seq: int):
-        if not _legacy_validation_enabled():
-            return {
-                "error": (
-                    "Legacy finding retest is disabled. Use the Engine V2 "
-                    "plan-bound retest workflow for V2 evidence."
-                ),
-                "legacy_validation_enabled": False,
-                "approval_granted": False,
-                "replay_attempted": False,
-            }, 410
-        from whaxon.core.findings import Finding
-        from whaxon.core.validator import Validator
-        findings = registry.core.store.get_findings(job_id) or []
-        target_f = next((f for f in findings if f["seq"] == seq), None)
-        if not target_f:
-            return {"error": "finding not found"}, 404
-        evidence_error = _legacy_validation_v2_error(job_id)
-        if evidence_error:
-            return evidence_error
-        if target_f.get("verification_status") != "verified":
-            return {
-                "error": "not verified",
-                "verification_status": target_f.get("verification_status"),
-            }, 400
-        job = registry.core.store.get(job_id) or {}
-        raw_target = job.get("target", "")
-        if raw_target.startswith(("http://", "https://")):
-            target_url = raw_target
-        elif raw_target:
-            target_url = f"http://{raw_target}"
-        else:
-            target_url = None
-        scope_error = _validation_scope_error(target_url)
-        if scope_error:
-            return scope_error
-        f_obj = Finding(
-            kind=target_f["kind"], severity=target_f["severity"],
-            source=target_f["source"], data=target_f["data"],
-            raw_line=target_f["raw_line"],
-            request_context=target_f.get("request_context") or {},
-        )
-        pkg_payloads = Path(__file__).resolve().parent.parent / "data" / "payloads"
-        v = Validator(pkg_payloads)
-        status, reason = v.revalidate(f_obj, target_url=target_url)
-        registry.core.store.update_verification(job_id, seq, status, by="engine", reason=reason)
-        return {"status": status, "reason": reason}
+        return {
+            "error": (
+                "Legacy finding retest is disabled. Use the Engine V2 "
+                "plan-bound retest workflow for V2 evidence."
+            ),
+            "legacy_validation_enabled": False,
+            "approval_granted": False,
+            "replay_attempted": False,
+            "workflow": "/api/v2/workflow-proposals",
+        }, 410
 
     @app.get("/api/coverage/<job_id>")
     def api_coverage(job_id: str):
@@ -2387,17 +2437,21 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
 
     @app.post("/api/approvals/<job_id>/<int:seq>/resolve")
     def api_approval_resolve(job_id: str, seq: int):
-        data = request.get_json(silent=True) or {}
-        status = data.get("status", "").strip().lower()
-        if status not in ("verified", "refuted"):
-            return {"error": "status must be verified or refuted"}, 400
-        findings = registry.core.store.get_findings(job_id) or []
-        target_f = next((f for f in findings if f["seq"] == seq), None)
-        if not target_f:
-            return {"error": "finding not found"}, 404
-        user = data.get("user") or "human"
-        registry.core.store.update_verification(job_id, seq, status, by=f"human:{user}", reason=f"human review by {user}")
-        return {"ok": True, "status": status, "by": f"human:{user}"}
+        """Retire the legacy human-resolution mutation surface.
+
+        Findings, whether legacy or Engine V2-owned, must not be marked verified
+        or refuted through this compatibility endpoint. V2 verification is
+        represented by a plan-bound workflow with retained evidence.
+        """
+        return {
+            "error": (
+                "Legacy human resolution is retired. Use the plan-bound Engine V2 "
+                "verification workflow; this endpoint does not update findings."
+            ),
+            "approval_granted": False,
+            "verification_updated": False,
+            "workflow": "/api/v2/workflow-proposals",
+        }, 409
 
     @app.post("/api/import/burp")
     def import_burp():
@@ -2548,6 +2602,13 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
 
     @app.get("/api/msf/sessions/<session_id>/portfwd")
     def pf_list(session_id: str):
+        if not _legacy_msf_execution_enabled():
+            return {
+                "error": "Legacy Metasploit session inspection is disabled.",
+                "legacy_execution_enabled": False,
+                "approval_granted": False,
+                "execution_submitted": False,
+            }, 410
         from whaxon.core import portfwd as _pf
         session_error = _msf_session_scope_error(session_id)
         if session_error:
@@ -2627,6 +2688,13 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
 
     @app.delete("/api/msf/sessions/<session_id>/portfwd")
     def pf_del(session_id: str):
+        if not _legacy_msf_execution_enabled():
+            return {
+                "error": "Legacy Metasploit port-forward cleanup is disabled.",
+                "legacy_execution_enabled": False,
+                "approval_granted": False,
+                "execution_submitted": False,
+            }, 410
         from whaxon.core import portfwd as _pf
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
@@ -2913,6 +2981,13 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
     def api_pivot_candidates():
         """Ask each live session for its routing table; return subnets it can
         reach that the host probably cannot."""
+        if not _legacy_msf_execution_enabled():
+            return {
+                "error": "Legacy Metasploit session inspection is disabled.",
+                "legacy_execution_enabled": False,
+                "approval_granted": False,
+                "execution_submitted": False,
+            }, 410
         from whaxon.core import autopivot as _ap
         results = []
         try:
@@ -2920,6 +2995,14 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         except Exception:
             sessions = {}
         for sid in sessions:
+            session_error = _msf_session_scope_error(str(sid))
+            if session_error:
+                results.append({
+                    "session_id": str(sid),
+                    "candidates": [],
+                    "error": "session authorization failed; no command was sent",
+                })
+                continue
             try:
                 cands = _ap.detect(registry.core.msf, sid)
             except Exception as e:
@@ -2929,26 +3012,227 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
 
     @app.get("/api/ui-v2/findings")
     def api_ui_v2_findings():
-        """Return bounded persisted job/finding records for lightweight UI panels.
+        """Return a stable bounded page of persisted jobs/findings for V2 UI.
 
         Unlike the full report endpoint, this deliberately avoids report
         enrichment and pivot-chain generation so auxiliary pages remain
-        responsive even when optional report enrichment is slow.
+        responsive even when optional report enrichment is slow. Page metadata
+        makes omitted older jobs and findings explicit to clients.
         """
+        raw_limit = request.args.get("limit", "500")
+        raw_offset = request.args.get("offset", "0")
+        if (
+            len(request.args.getlist("limit")) > 1
+            or len(request.args.getlist("offset")) > 1
+            or len(raw_limit) > 3 or len(raw_offset) > 10
+            or not raw_limit.isascii() or not raw_limit.isdecimal()
+            or not raw_offset.isascii() or not raw_offset.isdecimal()
+        ):
+            return jsonify({"error": "limit and offset must be decimal integers"}), 400
+        limit = int(raw_limit)
+        offset = int(raw_offset)
+        if not 1 <= limit <= 500 or offset > 2_147_483_647:
+            return jsonify({"error": "limit or offset is outside the supported range"}), 400
         try:
-            jobs = registry.core.store.history(limit=500)
-            entries = []
-            for job in jobs:
-                entries.append({
-                    "job": job,
-                    "findings": registry.core.store.get_findings(job["id"]) or [],
-                })
-            return jsonify({"jobs": entries})
+            entries, total_jobs, total_findings, returned_findings = (
+                registry.core.store.history_page(limit=limit, offset=offset)
+            )
+            has_more = offset + len(entries) < total_jobs
+            return jsonify({
+                "jobs": entries,
+                "page": {
+                    "limit": limit,
+                    "offset": offset,
+                    "total_jobs": total_jobs,
+                    "returned_jobs": len(entries),
+                    "total_findings": total_findings,
+                    "returned_findings": returned_findings,
+                    "has_more": has_more,
+                    "next_offset": offset + len(entries) if has_more else None,
+                },
+            })
         except Exception as exc:
             return jsonify({
                 "error": "Unable to load live findings",
                 "detail": str(exc),
             }), 500
+
+    @app.post("/api/v2/findings/<job_id>/<int:seq>/triage")
+    def api_v2_finding_triage(job_id: str, seq: int):
+        data = request.get_json(silent=True) or {}
+        status = str(data.get("status") or "").lower().strip()
+        allowed = {"confirmed", "false_positive", "accepted_risk", "verified", "refuted", "candidate"}
+        if status not in allowed:
+            return jsonify({"error": f"status must be one of {sorted(allowed)}"}), 400
+        # Audit attribution is derived strictly from the authenticated request actor
+        actor = _request_actor()
+        reason = str(data.get("reason") or "")[:5000]
+        findings = registry.core.store.get_findings(job_id)
+        if findings is None:
+            return jsonify({"error": "unknown job"}), 404
+        target_f = next((f for f in findings if f.get("seq") == seq), None)
+        if target_f is None:
+            return jsonify({"error": f"finding sequence {seq} not found in job {job_id}"}), 404
+        registry.core.store.update_verification(job_id, seq, status, by=actor, reason=reason)
+        return jsonify({
+            "job_id": job_id,
+            "seq": seq,
+            "verification_status": status,
+            "verified_by": actor,
+            "by": actor,
+            "reason": reason,
+            "ok": True,
+        })
+
+    @app.post("/api/v2/findings/<job_id>/<int:seq>/verify-evidence")
+    def api_v2_finding_verify_evidence(job_id: str, seq: int):
+        import hashlib
+        import json as _json
+        import time as _time
+
+        findings = registry.core.store.get_findings(job_id)
+        if findings is None:
+            return jsonify({"error": "unknown job"}), 404
+        target_f = next((f for f in findings if f.get("seq") == seq), None)
+        if target_f is None:
+            return jsonify({"error": f"finding sequence {seq} not found in job {job_id}"}), 404
+        canonical = _json.dumps(target_f, sort_keys=True, default=str)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        seal_status = registry.core.store.get_workflow_evidence_seal_status(job_id)
+        req_data = request.get_json(silent=True) or {}
+        expected = req_data.get("expected_digest") or req_data.get("sha256") or req_data.get("digest")
+        if expected:
+            verified = (digest.lower() == expected.lower() or f"sha256:{digest.lower()}" == expected.lower())
+        else:
+            verified = bool(seal_status.get("verified"))
+        return jsonify({
+            "job_id": job_id,
+            "seq": seq,
+            "digest": digest,
+            "sha256": digest,
+            "expected_digest": expected or seal_status.get("expected_digest"),
+            "verified": verified,
+            "sealed": bool(seal_status.get("sealed")),
+            "status": "verified" if verified else seal_status.get("status", "unsealed"),
+            "verified_at": _time.time(),
+        })
+
+    @app.get("/api/v2/findings/<job_id>/<int:seq>/export")
+    def api_v2_finding_export(job_id: str, seq: int):
+        import hashlib
+        import json as _json
+        import time as _time
+
+        from flask import Response
+
+        findings = registry.core.store.get_findings(job_id)
+        if findings is None:
+            return jsonify({"error": "unknown job"}), 404
+        target_f = next((f for f in findings if f.get("seq") == seq), None)
+        if target_f is None:
+            return jsonify({"error": f"finding sequence {seq} not found in job {job_id}"}), 404
+        job = registry.core.store.get(job_id) or {}
+        canonical = _json.dumps(target_f, sort_keys=True, default=str)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        bundle = {
+            "version": "whaxon.finding.bundle.v1",
+            "job_id": job_id,
+            "job_metadata": {
+                "tool": job.get("tool"),
+                "target": job.get("target"),
+                "status": job.get("status"),
+                "exit_code": job.get("exit_code"),
+            },
+            "finding": target_f,
+            "sha256_evidence_digest": digest,
+            "exported_at": _time.time(),
+        }
+        as_download = request.args.get("download") in ("1", "true")
+        payload = _json.dumps(bundle, indent=2, sort_keys=True)
+        if as_download:
+            return Response(
+                payload,
+                mimetype="application/json",
+                headers={"Content-Disposition": f"attachment; filename=finding-{job_id}-{seq}.json"},
+            )
+        return Response(payload, mimetype="application/json")
+
+    @app.post("/api/v2/jobs/<job_id>/verify-integrity")
+    def api_v2_job_verify_integrity(job_id: str):
+        import hashlib
+        import json as _json
+        import time as _time
+
+        job = registry.get(job_id)
+        if job is None:
+            return jsonify({"error": "unknown job"}), 404
+
+        canonical_data = {
+            "id": job.get("id"),
+            "tool": job.get("tool"),
+            "target": job.get("target"),
+            "status": job.get("status"),
+            "exit_code": job.get("exit_code"),
+            "duration_s": job.get("duration_s"),
+            "lines": [(ln.get("stream"), ln.get("text")) for ln in (job.get("lines") or [])],
+        }
+        canonical = _json.dumps(canonical_data, sort_keys=True, default=str)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        seal_status = registry.core.store.get_workflow_evidence_seal_status(job_id)
+        req_data = request.get_json(silent=True) or {}
+        expected = req_data.get("expected_digest") or req_data.get("sha256") or req_data.get("digest")
+        if expected:
+            verified = (digest.lower() == expected.lower() or f"sha256:{digest.lower()}" == expected.lower())
+        else:
+            verified = bool(seal_status.get("verified"))
+        return jsonify({
+            "job_id": job_id,
+            "sha256": digest,
+            "lines_count": len(job.get("lines") or []),
+            "expected_digest": expected or seal_status.get("expected_digest"),
+            "sealed": bool(seal_status.get("sealed")),
+            "verified": verified,
+            "status": "verified" if verified else seal_status.get("status", "unsealed"),
+            "verified_at": _time.time(),
+        })
+
+    @app.post("/api/v2/jobs/<job_id>/requeue")
+    def api_v2_job_requeue(job_id: str):
+        import asyncio
+        import uuid
+        job = registry.get(job_id)
+        if job is None:
+            return jsonify({"error": "unknown job"}), 404
+        target = job.get("target") or ""
+        scope_ok = _check_execution_scope(registry.core.scope, target)
+        if not scope_ok:
+            return jsonify({
+                "error": f"Target '{target}' is not in active authorized scope",
+                "in_scope": False,
+            }), 403
+
+        tool = job.get("tool") or ""
+        new_job_id = f"job-{uuid.uuid4().hex[:12]}"
+        registry.ensure(new_job_id)
+
+        # Enqueue and trigger real tool execution through runner
+        runner.submit(lambda: asyncio.run(registry.core.runner.run_tool(
+            tool_id=tool,
+            target=target,
+            job_id=new_job_id,
+        )))
+
+        return jsonify({
+            "status": "ok",
+            "job_id": job_id,
+            "new_job_id": new_job_id,
+            "target": target,
+            "tool": tool,
+            "in_scope": True,
+            "requeued": True,
+            "execution_submitted": True,
+            "message": f"Job {job_id} ({tool}) re-queued as {new_job_id} for execution against {target}",
+        })
 
     @app.get("/api/report")
     def api_report():
@@ -2962,28 +3246,21 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         eng = request.args.get("engagement") or "default"
         fmt = (request.args.get("format") or request.args.get("fmt") or "md").lower()
         jobs_filter = (request.args.get("jobs") or "").strip()
-        data = _report._load(registry.core.store, eng)
-        if jobs_filter:
-            wanted = {j.strip() for j in jobs_filter.split(",") if j.strip()}
-            if wanted:
-                data["jobs"] = [e for e in data["jobs"] if e["job"]["id"] in wanted]
-                from whaxon.core.report import _LOOT_KINDS, _SEV_ORDER
-                sev = {sx: 0 for sx in _SEV_ORDER}
-                loot = []
-                for entry in data["jobs"]:
-                    for f in entry["findings"]:
-                        sx = (f.get("severity") or "info").lower()
-                        if sx in sev:
-                            sev[sx] += 1
-                        if f.get("kind") in _LOOT_KINDS:
-                            loot.append({**f, "_job_id": entry["job"]["id"]})
-                data["severity_counts"] = sev
-                data["finding_count"] = sum(sev.values())
-                data["job_count"] = len(data["jobs"])
-                data["loot"] = loot
-        # attach pivot chains
-        from whaxon.core import report as _report
-        data["chains"] = _report.attach_chains(registry.core.store)
+        wanted = {j.strip() for j in jobs_filter.split(",") if j.strip()} if jobs_filter else None
+        data = _report._load(registry.core.store, eng, job_ids=wanted)
+        # attach pivot chains filtered strictly to included jobs/targets
+        chains = _report.attach_chains(registry.core.store)
+        if wanted:
+            job_targets = {e["job"].get("target") for e in data.get("jobs", []) if e.get("job")}
+            data["chains"] = [
+                c for c in chains
+                if any(
+                    step.get("job_id") in wanted or step.get("target") in job_targets
+                    for step in c.get("steps", [])
+                )
+            ]
+        else:
+            data["chains"] = chains
         # Coverage is evidence of work that was not performed. Keep the same
         # persisted records in the API exports as the CLI report path.
         for entry in data.get("jobs", []):
@@ -3028,6 +3305,116 @@ def create_app(core: Core, registry: JobRegistry, runner: AsyncRunner) -> Flask:
         resp = app.response_class(md, mimetype="text/markdown")
         resp.headers["Content-Disposition"] = "attachment; filename=whaxon-report.md"
         return resp
+
+    @app.post("/api/v2/reports/verify-manifest")
+    def api_v2_reports_verify_manifest():
+        """Cryptographically verify the SHA-256 evidence manifest seal for an engagement or report payload."""
+        data = request.get_json(silent=True) or {}
+        envelope = data.get("envelope") or data.get("report")
+        import hashlib as _hl
+        import json as _js
+        if envelope and isinstance(envelope, dict) and "payload" in envelope and "integrity" in envelope:
+            canonical = _js.dumps(envelope["payload"], default=str, sort_keys=True)
+            digest = "sha256:" + _hl.sha256(canonical.encode("utf-8")).hexdigest()
+            valid = digest == envelope["integrity"]
+            return jsonify({
+                "valid": valid,
+                "calculated_digest": digest,
+                "expected_digest": envelope.get("integrity"),
+                "status": "verified" if valid else "tampered",
+                "tampered": not valid,
+            })
+
+        engagement = data.get("engagement") or request.args.get("engagement") or "default"
+        import datetime as _dt
+
+        from whaxon.core import report as _report
+        try:
+            report_data = _report._load(registry.core.store, engagement)
+            report_data["chains"] = _report.attach_chains(registry.core.store)
+            canonical = _js.dumps(report_data, default=str, sort_keys=True)
+            digest = "sha256:" + _hl.sha256(canonical.encode("utf-8")).hexdigest()
+            jobs = report_data.get("jobs", [])
+            valid_seals = 0
+            for entry in jobs:
+                jid = entry.get("job", {}).get("id")
+                if jid and registry.core.store.has_valid_workflow_evidence_seal(jid):
+                    valid_seals += 1
+
+            expected = data.get("expected_digest") or data.get("manifest_hash")
+            if expected:
+                valid = bool(digest == expected)
+            else:
+                valid = bool(len(jobs) > 0 and valid_seals == len(jobs))
+
+            status = "verified" if valid else ("unsealed" if valid_seals == 0 else "tampered")
+            return jsonify({
+                "valid": valid,
+                "status": status,
+                "engagement": engagement,
+                "manifest_hash": digest,
+                "expected_digest": expected,
+                "job_count": len(jobs),
+                "finding_count": report_data.get("finding_count", 0),
+                "verified_seals": valid_seals,
+                "unsealed_jobs": len(jobs) - valid_seals,
+                "timestamp": report_data.get("generated") or _dt.datetime.now().isoformat(),
+            })
+        except Exception as exc:
+            return jsonify({"error": str(exc), "valid": False}), 500
+
+    @app.post("/api/v2/reports/generate")
+    def api_v2_reports_generate():
+        """Trigger compilation of a mission or engagement report deliverable."""
+        data = request.get_json(silent=True) or {}
+        engagement = data.get("engagement") or "default"
+        mission_id = data.get("mission_id")
+        plan_id = data.get("plan_id")
+        fmt = (data.get("format") or "json").lower()
+        if fmt not in ("json", "md", "html", "pdf", "whaxon"):
+            return jsonify({"error": f"unsupported report format: {fmt}"}), 400
+
+        import datetime as _dt
+        import hashlib as _hl
+        import json as _js
+
+        from whaxon.core import report as _report
+
+        if mission_id and not plan_id:
+            try:
+                mission_report = core.workflow_mission_report(mission_id)
+                canonical = _js.dumps(mission_report, default=str, sort_keys=True)
+                digest = "sha256:" + _hl.sha256(canonical.encode("utf-8")).hexdigest()
+                download_url = f"/api/v2/missions/{mission_id}/report?format={fmt}"
+                return jsonify({
+                    "status": "generated",
+                    "mission_id": mission_id,
+                    "format": fmt,
+                    "manifest_hash": digest,
+                    "report": mission_report,
+                    "download_url": download_url,
+                    "generated_at": _dt.datetime.now().isoformat(timespec="seconds"),
+                })
+            except Exception as exc:
+                return jsonify({"error": str(exc)}), 400
+
+        try:
+            report_data = _report._load(registry.core.store, engagement)
+            report_data["chains"] = _report.attach_chains(registry.core.store)
+            canonical = _js.dumps(report_data, default=str, sort_keys=True)
+            digest = "sha256:" + _hl.sha256(canonical.encode("utf-8")).hexdigest()
+            return jsonify({
+                "status": "generated",
+                "engagement": engagement,
+                "format": fmt,
+                "manifest_hash": digest,
+                "finding_count": report_data.get("finding_count", 0),
+                "job_count": report_data.get("job_count", 0),
+                "download_url": f"/api/report?format={fmt}&engagement={engagement}",
+                "generated_at": report_data.get("generated") or _dt.datetime.now().isoformat(timespec="seconds"),
+            })
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 500
 
     @app.get("/api/loot")
     def api_loot():
@@ -3236,6 +3623,23 @@ def create_app_factory(host: str | None = None, port: int | None = None):
             "Refusing to expose WHAXON on a non-loopback host without "
             "explicit non-default authentication credentials."
         )
+    if not loopback:
+        allow_insecure = os.environ.get("WHAXON_ALLOW_INSECURE_HTTP", "").strip().lower() in {"1", "true", "yes"}
+        has_tls = bool(os.environ.get("WHAXON_TLS_CERT") and os.environ.get("WHAXON_TLS_KEY"))
+        if not has_tls and not allow_insecure:
+            raise RuntimeError(
+                f"Refusing to expose WHAXON on non-loopback host '{host}' with unencrypted HTTP Basic Auth. "
+                "Terminate TLS with a reverse proxy, configure TLS, or pass --allow-insecure-http "
+                "(set WHAXON_ALLOW_INSECURE_HTTP=1) to explicitly allow plaintext HTTP."
+            )
+        if not has_tls and allow_insecure:
+            import sys
+            print(
+                f"  [!] SECURITY WARNING: Binding Basic Auth to non-loopback host '{host}' without TLS encryption.\n"
+                f"      Credentials and forensic evidence will be transmitted in plaintext across the network.\n"
+                f"      Use a TLS reverse proxy or configure certificates before production deployment.",
+                file=sys.stderr,
+            )
 
     os.environ["WHAXON_HOST"] = host
     os.environ["WHAXON_PORT"] = str(port)

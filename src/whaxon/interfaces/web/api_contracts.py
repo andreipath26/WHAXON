@@ -7,9 +7,10 @@ models preserve selected existing serialized shapes.
 """
 from __future__ import annotations
 
-from typing import Literal
+import json
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class WorkflowRunRequest(BaseModel):
@@ -49,6 +50,34 @@ class WorkflowFindingProposalRequest(BaseModel):
     save: bool = False
 
 
+class AIWorkflowProposalRequest(BaseModel):
+    """Typed planning input accepted by the existing AI proposal route."""
+
+    model_config = ConfigDict(strict=True, extra="ignore")
+
+    mission_id: str = Field(min_length=1)
+    id: str = Field(min_length=1)
+    goal: str = Field(min_length=1, max_length=10_000)
+    target: str = Field(min_length=1, max_length=2_048)
+    history: list[dict[str, Any]] = Field(default_factory=list, max_length=32)
+    step: int = Field(default=1, ge=1, le=33)
+    save: bool = False
+
+    @field_validator("history")
+    @classmethod
+    def bound_history_item_size(cls, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Reject oversized serialized history items before provider invocation."""
+        for item in history:
+            try:
+                encoded = json.dumps(item, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError):
+                # Preserve Core's existing error handling for non-JSON values.
+                continue
+            if len(encoded) > 4_096:
+                raise ValueError("AI proposal history exceeds allowed limits")
+        return history
+
+
 class ExecutionLimitsRequest(BaseModel):
     """Tightening-only mission or workflow attempt/concurrency limits."""
 
@@ -56,6 +85,14 @@ class ExecutionLimitsRequest(BaseModel):
 
     max_total_attempts: int = Field(ge=1)
     max_concurrency: int = Field(ge=1)
+
+
+class MissionRuntimeLimitRequest(BaseModel):
+    """Finite positive cumulative mission attempt wall-time cap."""
+
+    model_config = ConfigDict(strict=True, extra="ignore")
+
+    max_runtime_s: float = Field(gt=0, allow_inf_nan=False)
 
 
 class RateLimitRequest(BaseModel):
@@ -103,12 +140,56 @@ class WorkflowAttemptReconciliationRequest(BaseModel):
     note: str
 
 
+class WorkflowProviderResultRecoveryRequest(BaseModel):
+    """Opt-in recovery from an exact durable provider job, with no caller result."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    attempt_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    recover_provider_result: Literal[True]
+
+
 class WorkflowPlanReconciliationRequest(BaseModel):
     """Lease timeout used when reconciling stale workflow attempts."""
 
     model_config = ConfigDict(strict=True, extra="ignore")
 
     stale_after_s: float = Field(default=60.0, allow_inf_nan=False)
+
+
+class WorkflowMissionCreateRequest(BaseModel):
+    """Mission identity and objective accepted by the existing V2 route."""
+
+    model_config = ConfigDict(strict=True, extra="ignore")
+
+    id: str
+    objective: str
+
+
+class WorkflowPlanCreateRequest(BaseModel):
+    """Persisted plan request accepted by the existing V2 route."""
+
+    model_config = ConfigDict(strict=True, extra="ignore")
+
+    id: str
+    plan: dict[str, Any]
+
+
+class WorkflowFollowupsRequest(BaseModel):
+    """Bounded evidence-derived follow-up proposal controls."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    max_tasks: int = Field(default=16, ge=1, le=100)
+    save: bool = False
+
+
+class WorkflowAuditVerifyRequest(BaseModel):
+    """Caller-held digest compared with a persisted workflow audit snapshot."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    expected_digest: str
 
 
 class WorkflowRunAccepted(BaseModel):

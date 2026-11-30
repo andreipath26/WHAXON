@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -29,21 +30,31 @@ def log_path(data_dir: str | Path) -> Path:
 
 def log_override(data_dir: str | Path, tool_id: str, target: str,
                  *, program: str | None = None) -> bool:
-    """Append one override line. True on write, False on OSError.
+    """Append one override line. True after flush and fsync, False on failure.
 
     Never raises on a filesystem error; logs a warning so the failed
     audit trail is visible.
     """
+    fields = [tool_id, target] + ([program] if program is not None else [])
+    # Reject record separators before writing: one call must produce one row.
+    if any(not isinstance(value, str) or any(
+        ord(char) < 32 or ord(char) == 127 or char in "\u0085\u2028\u2029"
+        for char in value
+    ) for value in fields):
+        _log.warning("override log rejected malformed audit fields")
+        return False
     p = log_path(data_dir)
     ts = datetime.now(UTC).isoformat()
-    parts = [ts, (tool_id or "").strip(), (target or "").strip()]
+    parts = [ts, tool_id.strip(), target.strip()]
     if program:
-        parts.append(str(program).strip())
+        parts.append(program.strip())
     line = "\t".join(parts) + "\n"
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("a", encoding="utf-8") as f:
             f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
         return True
     except OSError as e:
         _log.warning("override log not written (%s): %s", p, e)

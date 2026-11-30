@@ -69,11 +69,43 @@ def _report_target(value: Any) -> str:
     return normalized or raw
 
 
-def _load(store, engagement: str | None, limit: int = 500) -> dict[str, Any]:
-    """Collect all jobs + findings for an engagement into one dict."""
+def _load(
+    store,
+    engagement: str | None,
+    limit: int | None = None,
+    job_ids: set[str] | list[str] | None = None,
+) -> dict[str, Any]:
+    """Collect all jobs + findings for an engagement into one dict without silent truncation."""
     from .store import _signature_for
-    all_jobs = store.history(limit=limit)
-    jobs = [j for j in all_jobs if not _is_test_job(j)]
+    wanted_ids = set(job_ids) if job_ids is not None else None
+
+    # Paginate through history to retrieve all records without arbitrary 500-job ceiling
+    all_jobs: list[dict] = []
+    offset = 0
+    batch_size = 500
+    while True:
+        try:
+            page_entries, total, _ = store.history_page(
+                limit=batch_size, offset=offset, include_findings=False,
+            )
+            for e in page_entries:
+                all_jobs.append(e["job"])
+            offset += len(page_entries)
+            if limit is not None and len(all_jobs) >= limit:
+                all_jobs = all_jobs[:limit]
+                break
+            if offset >= total or not page_entries:
+                break
+        except Exception:
+            # Fallback to store.history if history_page is unavailable
+            all_jobs = store.history(limit=limit or 5000)
+            break
+
+    if wanted_ids is not None:
+        jobs = [j for j in all_jobs if not _is_test_job(j) and j.get("id") in wanted_ids]
+    else:
+        jobs = [j for j in all_jobs if not _is_test_job(j)]
+
     entries = []
     sev_counts = {s: 0 for s in _SEV_ORDER}
     loot_items = []
@@ -117,6 +149,9 @@ def _load(store, engagement: str | None, limit: int = 500) -> dict[str, Any]:
             if f.get("source") in _SESSION_SOURCES:
                 session_findings.append({**f, "_job_id": j["id"]})
     ai_runs = _load_ai_runs(store)
+    if wanted_ids is not None:
+        job_targets = {j.get("target") for j in jobs if j.get("target")}
+        ai_runs = [r for r in ai_runs if r.get("target") in job_targets]
     return {
         "unique_findings": unique_findings,
         "engagement": engagement or "default",

@@ -10,6 +10,7 @@ import pytest
 from whaxon.core.events import EventBus
 from whaxon.core.routes import Route, resolve, rewrite_target
 from whaxon.core.runner import ToolRunner
+from whaxon.core.scope import ScopeMatch
 
 
 class _FakeCatalog:
@@ -20,6 +21,11 @@ class _FakeCatalog:
         return SimpleNamespace(**t) if t else None
     def list(self):
         return list(self._tools.values())
+
+
+class _AllowV2Scope:
+    def check_for_execution(self, target):
+        return ScopeMatch(True, "test authorization", "test")
 
 
 def _smb_catalog():
@@ -57,21 +63,21 @@ def test_rewrite_target():
 # ---------- SMB transport ----------
 
 def test_smb_requires_smb_prefix():
-    r = ToolRunner(EventBus(), catalog=_smb_catalog())
+    r = ToolRunner(EventBus(), catalog=_smb_catalog(), scope=_AllowV2Scope())
     with pytest.raises(ValueError, match="smb:user@host"):
         asyncio.run(r.run_in_session("smb_shares", "3"))
 
 
 def test_smb_requires_password_env(monkeypatch):
     monkeypatch.delenv("WHAXON_SMB_PASS", raising=False)
-    r = ToolRunner(EventBus(), catalog=_smb_catalog())
+    r = ToolRunner(EventBus(), catalog=_smb_catalog(), scope=_AllowV2Scope())
     out = asyncio.run(r._run_smb_session("smb:user@10.0.0.5", "shares", 5.0))
     assert "WHAXON_SMB_PASS not set" in out
 
 
 def test_smb_happy_path(monkeypatch):
     monkeypatch.setenv("WHAXON_SMB_PASS", "pw")
-    r = ToolRunner(EventBus(), catalog=_smb_catalog())
+    r = ToolRunner(EventBus(), catalog=_smb_catalog(), scope=_AllowV2Scope())
     captured = {}
     async def fake_exec(*args, **kwargs):
         captured["argv"] = args
@@ -100,8 +106,8 @@ def test_smb_happy_path(monkeypatch):
 def test_smb_scope_check(monkeypatch):
     monkeypatch.setenv("WHAXON_SMB_PASS", "pw")
     class _Scope:
-        def check(self, target):
-            return SimpleNamespace(allowed=False, reason="outside", matched_rule="x")
+        def check_for_execution(self, target):
+            return ScopeMatch(False, "outside", "x")
     r = ToolRunner(EventBus(), catalog=_smb_catalog(), scope=_Scope())
     with pytest.raises(Exception, match="outside"):
         asyncio.run(r._run_smb_session("smb:user@10.0.0.5", "shares", 5.0))
@@ -147,7 +153,8 @@ def test_run_tool_rewrites_target_when_route_exists(monkeypatch):
     def _on_out(e):
         captured.append(e.line)
     bus.subscribe(JobOutput, _on_out)
-    r = ToolRunner(bus, catalog=cat, route_resolver=resolver)
+    r = ToolRunner(bus, catalog=cat, scope=_AllowV2Scope(), route_resolver=resolver)
+    r._sandbox_tool_argv = lambda argv, _target: list(argv)
     r.bind_session_lookup(
         lambda sid: {"status": "open", "host": "10.0.0.5"} if sid == "3" else None
     )
@@ -172,7 +179,8 @@ def test_run_tool_no_rewrite_when_not_pivot_capable():
     def _on_out(e):
         captured.append(e.line)
     bus.subscribe(JobOutput, _on_out)
-    r = ToolRunner(bus, catalog=cat, route_resolver=resolver)
+    r = ToolRunner(bus, catalog=cat, scope=_AllowV2Scope(), route_resolver=resolver)
+    r._sandbox_tool_argv = lambda argv, _target: list(argv)
     async def _go():
         return await r.run_tool("nmap", "10.0.0.7", timeout_s=5.0)
     asyncio.run(_go())
@@ -182,7 +190,7 @@ def test_run_tool_no_rewrite_when_not_pivot_capable():
 
 def test_wmi_keeps_password_out_of_process_arguments(monkeypatch):
     monkeypatch.setenv("WHAXON_WMI_PASS", "wmi-secret")
-    r = ToolRunner(EventBus())
+    r = ToolRunner(EventBus(), scope=_AllowV2Scope())
     captured = {}
 
     async def fake_exec(*args, **kwargs):
@@ -215,7 +223,7 @@ def _pivot_runner(route, session_lookup):
         {"id": "nikto", "category": "web", "transport": "cli",
          "binary": "/bin/echo", "args": "{target}", "pivot_capable": True},
     ])
-    runner = ToolRunner(EventBus(), catalog=cat, route_resolver=lambda _host: route)
+    runner = ToolRunner(EventBus(), catalog=cat, scope=_AllowV2Scope(), route_resolver=lambda _host: route)
     runner.bind_session_lookup(session_lookup)
     return runner
 
@@ -251,12 +259,8 @@ def test_run_tool_rejects_pivot_session_outside_scope():
     )
 
     class _Scope:
-        def check(self, target):
-            return SimpleNamespace(
-                allowed=target == "10.0.0.7",
-                reason="pivot session outside scope",
-                matched_rule="10.0.0.0/24",
-            )
+        def check_for_execution(self, target):
+            return ScopeMatch(target == "10.0.0.7", "pivot session outside scope", "10.0.0.0/24")
 
     runner = _pivot_runner(
         route, lambda _sid: {"status": "open", "host": "203.0.113.9"}
@@ -289,19 +293,98 @@ def test_run_tool_rejects_pivot_without_live_session_peer():
         asyncio.run(runner.run_tool("nikto", "10.0.0.7", timeout_s=5.0))
 
 
+def test_run_tool_rechecks_pivot_route_immediately_before_process_creation():
+    initial = Route(
+        target_host="10.0.0.7", target_port=80, local_port=18080,
+        via_session="3", session_host="10.0.0.5",
+    )
+    changed = Route(
+        target_host="10.0.0.7", target_port=80, local_port=18081,
+        via_session="3", session_host="10.0.0.5",
+    )
+    route_reads = []
+    runner = _pivot_runner(
+        initial, lambda _sid: {"status": "open", "host": "10.0.0.5"},
+    )
+    runner._route_resolver = lambda _host: (
+        route_reads.append(True) or (initial if len(route_reads) == 1 else changed)
+    )
+    process_calls = []
+
+    async def fake_run(**kwargs):
+        process_calls.append(kwargs)
+        return "should not start"
+
+    runner.run = fake_run
+    with pytest.raises(ValueError, match="route or session changed"):
+        asyncio.run(runner.run_tool("nikto", "10.0.0.7", timeout_s=5.0))
+    assert len(route_reads) == 2
+    assert process_calls == []
+
+
+def test_run_tool_rechecks_persisted_pivot_session_before_process_creation():
+    route = Route(
+        target_host="10.0.0.7", target_port=80, local_port=18080,
+        via_session="3", session_host="10.0.0.5",
+    )
+    session_reads = []
+
+    def lookup(_session_id):
+        session_reads.append(True)
+        if len(session_reads) == 1:
+            return {"status": "open", "host": "10.0.0.5"}
+        return {"status": "closed", "host": "10.0.0.5"}
+
+    runner = _pivot_runner(route, lookup)
+    process_calls = []
+
+    async def fake_run(**kwargs):
+        process_calls.append(kwargs)
+        return "should not start"
+
+    runner.run = fake_run
+    with pytest.raises(ValueError, match="open persisted session"):
+        asyncio.run(runner.run_tool("nikto", "10.0.0.7", timeout_s=5.0))
+    assert len(session_reads) == 2
+    assert process_calls == []
+
+
+@pytest.mark.parametrize(
+    "target,route_port",
+    [
+        ("http://10.0.0.7:8080/", 80),
+        ("https://10.0.0.7/", 80),
+    ],
+)
+def test_run_tool_rejects_pivot_route_for_different_target_port(target, route_port):
+    route = Route(
+        target_host="10.0.0.7", target_port=route_port, local_port=18080,
+        via_session="3", session_host="10.0.0.5",
+    )
+    runner = _pivot_runner(
+        route, lambda _sid: {"status": "open", "host": "10.0.0.5"},
+    )
+    process_calls = []
+
+    async def fake_run(**kwargs):
+        process_calls.append(kwargs)
+        return "should not start"
+
+    runner.run = fake_run
+    with pytest.raises(ValueError, match="does not match requested target port"):
+        asyncio.run(runner.run_tool("nikto", target, timeout_s=5.0))
+    assert process_calls == []
+
+
 def test_run_tool_rechecks_scope_after_route_resolution():
     """A scope tightened during route lookup blocks before process creation."""
     class _ChangingScope:
         def __init__(self):
             self.calls = 0
 
-        def check(self, _target):
+        def check_for_execution(self, _target):
             self.calls += 1
-            return SimpleNamespace(
-                allowed=self.calls == 1,
-                reason="scope tightened during dispatch",
-                matched_rule="new-policy",
-            )
+            return ScopeMatch(self.calls == 1, "scope tightened during dispatch", "new-policy")
 
     cat = _FakeCatalog([
         {"id": "nikto", "category": "web", "transport": "cli",
@@ -322,8 +405,8 @@ def test_msf_session_dispatch_rejects_live_identity_drift(monkeypatch):
     calls = []
 
     class _AllowScope:
-        def check(self, _host):
-            return SimpleNamespace(allowed=True, reason="in scope", matched_rule="10.0.0.0/8")
+        def check_for_execution(self, _host):
+            return ScopeMatch(True, "in scope", "10.0.0.0/8")
 
     class _FakeMSF:
         def is_up(self):
@@ -356,8 +439,8 @@ def test_msf_session_dispatch_accepts_matching_live_identity(monkeypatch):
     calls = []
 
     class _AllowScope:
-        def check(self, _host):
-            return SimpleNamespace(allowed=True, reason="in scope", matched_rule="10.0.0.0/8")
+        def check_for_execution(self, _host):
+            return ScopeMatch(True, "in scope", "10.0.0.0/8")
 
     class _FakeMSF:
         def is_up(self):

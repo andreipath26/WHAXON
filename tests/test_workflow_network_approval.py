@@ -148,7 +148,7 @@ def test_approval_queue_includes_low_impact_network_candidates_only(tmp_path):
 @pytest.mark.parametrize(
     ("scope_mode", "expected_method"),
     [
-        ("network", "check_for_execution"),
+        ("network", "check_for_unpinned_execution"),
         ("dns_query", "check_for_dns_query"),
         ("pinned_network", "check_for_pinned_execution"),
         ("unknown", None),
@@ -166,8 +166,8 @@ def test_core_scope_preflight_uses_manifest_scope_mode(
         def load(self):
             return None
 
-        def check_for_execution(self, target):
-            calls.append(("check_for_execution", target))
+        def check_for_unpinned_execution(self, target):
+            calls.append(("check_for_unpinned_execution", target))
             return SimpleNamespace(allowed=True)
 
         def check_for_dns_query(self, target):
@@ -496,3 +496,134 @@ def test_approval_queue_stops_at_total_scan_budget(tmp_path, monkeypatch):
     ]
     assert candidates == []
     assert len(task_page_queries) == 2
+
+
+def test_approval_revocation_serializes_before_dispatch_commit(
+    tmp_path, monkeypatch,
+):
+    """Revocation between policy recheck and commit still blocks the effect."""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    from whaxon.core.scheduler import WorkflowScheduler
+    from whaxon.core.store import JobStore
+    from whaxon.core.workflow import WorkflowPlan, WorkflowTask
+
+    store = JobStore(tmp_path / "approval-dispatch-race.db")
+    store.create_mission("mission", "Approval revocation at dispatch fence")
+    task = WorkflowTask(
+        "task", "fixture.network", "192.0.2.10",
+        permissions=("network.scan",), impact="low",
+    )
+    store.save_workflow_plan("plan", WorkflowPlan("mission", (task,)))
+    assert store.grant_workflow_approval(
+        "plan", task.id, "consent-1", "operator", expires_at=time.time() + 3600,
+    )
+
+    def authorize(current_task):
+        object.__setattr__(current_task, "_workflow_approval_required", True)
+        return store.has_valid_workflow_approval("plan", current_task.id) is True
+
+    original_commit = store.mark_workflow_dispatch_started
+
+    def revoke_at_commit(plan_id, attempt_id, **kwargs):
+        # Simulate a competing revocation after the second policy evaluation
+        # but before the atomic dispatch intent is committed.
+        assert store.revoke_workflow_approval(
+            "plan", "consent-1", actor="operator",
+        )
+        return original_commit(plan_id, attempt_id, **kwargs)
+
+    monkeypatch.setattr(store, "mark_workflow_dispatch_started", revoke_at_commit)
+    dispatched = []
+
+    async def dispatch(current_task):
+        dispatched.append(current_task.id)
+        return {"unexpected": "dispatch after revoked approval"}
+
+    def run_scheduler():
+        return asyncio.run(WorkflowScheduler(
+            store, authorize=authorize, dispatch=dispatch,
+        ).run("plan", max_tasks=1))
+
+    # Keep event-loop ownership on a clean worker thread. The full test suite
+    # can have a loop active in its pytest worker under asyncio auto mode.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(run_scheduler).result(timeout=10)
+
+    assert dispatched == []
+    assert result["outcomes"][0]["status"] == "blocked"
+    assert store.list_workflow_approvals("plan")[0]["revoked_at"] is not None
+    assert not [
+        event for event in store.list_workflow_events("plan")
+        if event["event_type"] == "dispatch_started"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("field", "malformed"),
+    [
+        ("expires_at", "not-a-time"),
+        ("expires_at", True),
+        ("expires_at", 10**4000),
+        ("permissions", {"network.scan": True}),
+        ("impact", []),
+        ("plan_digest", []),
+    ],
+)
+def test_corrupt_persisted_approval_fails_closed(
+    tmp_path, monkeypatch, field, malformed,
+):
+    import json
+
+    core, task = _authorize_test_plan(
+        tmp_path, monkeypatch, impact="low",
+        permissions=("network.scan",), side_effects=(),
+    )
+    assert core.grant_workflow_approval(
+        "approval-plan", task.id, "approval-corrupt", "operator",
+        expires_at=time.time() + 3600,
+    ) is True
+    conn = core.store._conn()
+    try:
+        row = conn.execute(
+            "SELECT binding_json FROM workflow_approvals WHERE approval_id=?",
+            ("approval-corrupt",),
+        ).fetchone()
+        binding = json.loads(row["binding_json"])
+        binding[field] = malformed
+        conn.execute(
+            "UPDATE workflow_approvals SET binding_json=? WHERE approval_id=?",
+            (json.dumps(binding), "approval-corrupt"),
+        )
+    finally:
+        conn.close()
+
+    # Corrupt stored consent is a denial, not an exception or implicit grant.
+    assert core.store.has_valid_workflow_approval("approval-plan", task.id) is False
+    assert core.authorize_workflow_task_for_plan("approval-plan", task) is False
+
+
+@pytest.mark.parametrize("payload", ["{", "[]", "null"])
+def test_unparseable_or_non_object_approval_is_not_authorization(
+    tmp_path, monkeypatch, payload,
+):
+    core, task = _authorize_test_plan(
+        tmp_path, monkeypatch, impact="low",
+        permissions=("network.scan",), side_effects=(),
+    )
+    assert core.grant_workflow_approval(
+        "approval-plan", task.id, "approval-corrupt-json", "operator",
+        expires_at=time.time() + 3600,
+    ) is True
+    conn = core.store._conn()
+    try:
+        conn.execute(
+            "UPDATE workflow_approvals SET binding_json=? WHERE approval_id=?",
+            (payload, "approval-corrupt-json"),
+        )
+    finally:
+        conn.close()
+
+    assert core.store.has_valid_workflow_approval("approval-plan", task.id) is False
+    assert core.authorize_workflow_task_for_plan("approval-plan", task) is False

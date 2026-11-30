@@ -15,6 +15,7 @@ services:
       context: .
       dockerfile: Dockerfile.g01-lab-runner
     hostname: g01-runner
+    cap_add: [NET_ADMIN, SYS_ADMIN]
     environment:
       WHAXON_MSF_HOST: 127.0.0.1
       WHAXON_MSF_PORT: "55553"
@@ -24,6 +25,7 @@ services:
       WHAXON_MSF_SSL: "0"
       WHAXON_DATA: /var/lib/whaxon
       WHAXON_ENABLE_V2_LAB_INITIAL_ACCESS: "1"
+      WHAXON_ISOLATED_CONTAINER_LAB: "1"
     volumes:
       - ./artifacts/g01:/artifacts
     networks:

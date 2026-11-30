@@ -2,8 +2,12 @@
 # separate, intentionally unchanged Metasploitable laboratory definition.
 # Requires explicit credentials via environment or a protected .env file.
 # Deploy only after reviewing network, scope, secrets and host permissions.
+# CPU, memory, and process limits are finite by default; tune via environment for the host.
 services:
   web:
+    cpus: ${WHAXON_WEB_CPUS:-2.0}
+    mem_limit: ${WHAXON_WEB_MEMORY_LIMIT:-2g}
+    pids_limit: ${WHAXON_WEB_PIDS_LIMIT:-256}
     build: .
     image: whaxon:e5-local
     init: true
@@ -19,14 +23,27 @@ services:
       WHAXON_DATA: /data
       HOME: /tmp
       WHAXON_V2_EXTERNAL_WORKER: "1"
+      WHAXON_ALLOW_INSECURE_HTTP: "1"
       WHAXON_AUTH_USER: ${WHAXON_AUTH_USER:?Set a non-default WHAXON_AUTH_USER}
       WHAXON_AUTH_PASS: ${WHAXON_AUTH_PASS:?Set a strong unique WHAXON_AUTH_PASS}
+    command:
+      - gunicorn
+      - --bind
+      - 0.0.0.0:5001
+      - --workers
+      - "2"
+      - --access-logfile
+      - "-"
+      - "whaxon.interfaces.web.server:create_app_factory(host='0.0.0.0')"
     volumes:
       - e5-state:/data
     ports:
       - "127.0.0.1:5001:5001"
 
   workflow-worker:
+    cpus: ${WHAXON_WORKER_CPUS:-2.0}
+    mem_limit: ${WHAXON_WORKER_MEMORY_LIMIT:-2g}
+    pids_limit: ${WHAXON_WORKER_PIDS_LIMIT:-128}
     image: whaxon:e5-local
     build: .
     init: true
@@ -46,6 +63,8 @@ services:
     command:
       - whaxon
       - workflow
+      - --data-dir
+      - /data
       - plan
       - serve-requests
       - --poll-interval

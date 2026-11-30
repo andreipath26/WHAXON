@@ -18,6 +18,7 @@ data/scope_overrides.log
 data/*.db
 data/*.db-shm
 data/*.db-wal
+data/tools.json
 
 # OS / editor
 .DS_Store

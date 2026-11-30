@@ -1,15 +1,15 @@
 [Unit]
 Description=WHAXON web interface
 After=network.target
+RequiresMountsFor=/var/lib/whaxon/data
 
 [Service]
 Type=simple
 User=whaxon
-Group=whaxon
+Group=whaxon-egress
 WorkingDirectory=/opt/whaxon
-StateDirectory=whaxon
+StateDirectory=whaxon/data
 StateDirectoryMode=0700
-RequiresMountsFor=/var/lib/whaxon
 EnvironmentFile=-/etc/whaxon.env
 Environment=WHAXON_DATA=/var/lib/whaxon/data WHAXON_V2_EXTERNAL_WORKER=1
 ExecStart=/opt/whaxon/.venv/bin/gunicorn \
@@ -25,7 +25,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/whaxon
+ReadWritePaths=/var/lib/whaxon/data
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
@@ -33,6 +33,9 @@ RestrictNamespaces=true
 LockPersonality=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
+# Deny provider and child-process egress until an admin installs exact IPs.
+IPAddressDeny=any
+IPAddressAllow=localhost
 
 [Install]
 WantedBy=multi-user.target

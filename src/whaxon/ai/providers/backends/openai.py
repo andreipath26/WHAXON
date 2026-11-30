@@ -6,7 +6,7 @@ import os
 import urllib.error
 import urllib.request
 
-from .base import BackendError, LLMBackend
+from .base import BackendError, LLMBackend, provider_urlopen, validate_provider_endpoint
 
 DEFAULT_HOST = "https://api.openai.com"
 
@@ -16,7 +16,7 @@ class OpenAIBackend(LLMBackend):
 
     def __init__(self, model: str, host: str | None = None, api_key: str | None = None, **options) -> None:
         super().__init__(model, **options)
-        self.host = (host or os.environ.get("WHAXON_OPENAI_HOST") or DEFAULT_HOST).rstrip("/")
+        self.host = validate_provider_endpoint(host or os.environ.get("WHAXON_OPENAI_HOST") or DEFAULT_HOST)
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY") or ""
 
     def available(self):
@@ -24,7 +24,7 @@ class OpenAIBackend(LLMBackend):
             return False, "OPENAI_API_KEY not set"
         return True, ""
 
-    def chat(self, messages, timeout=60.0):
+    def chat(self, messages, timeout=60.0, authorization_context=None):
         if not self.api_key:
             raise BackendError("OPENAI_API_KEY not set")
         payload = {
@@ -49,7 +49,7 @@ class OpenAIBackend(LLMBackend):
         body = None
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with provider_urlopen(req, timeout=timeout, authorization_context=authorization_context) as resp:
                     body = resp.read().decode("utf-8")
                 last_exc = None
                 break

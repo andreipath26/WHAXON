@@ -79,6 +79,11 @@ def _parser() -> argparse.ArgumentParser:
     mission_limits.add_argument("--id", required=True)
     mission_limits.add_argument("--max-total-attempts", type=int, required=True)
     mission_limits.add_argument("--max-concurrency", type=int, required=True)
+    mission_runtime = mission_commands.add_parser(
+        "runtime-limit", help="set a cumulative mission attempt wall-time cap in seconds",
+    )
+    mission_runtime.add_argument("--id", required=True)
+    mission_runtime.add_argument("--max-runtime-s", type=float, required=True)
     mission_status = mission_commands.add_parser(
         "budget", help="show mission-wide usage and configured limits",
     )
@@ -127,6 +132,10 @@ def _parser() -> argparse.ArgumentParser:
     approval_revoke.add_argument("--id", required=True)
     approval_revoke.add_argument("--approval-id", required=True)
     approval_revoke.add_argument("--actor", required=True)
+    approval_queue = approval_commands.add_parser("queue", help="list pending tasks requiring operator approval")
+    approval_queue.add_argument("--limit", type=int, default=100)
+    approval_history = approval_commands.add_parser("history", help="list attributable historical approvals")
+    approval_history.add_argument("--limit", type=int, default=100)
     save = plan_commands.add_parser("save", help="validate and persist a JSON workflow plan")
     save.add_argument("--id", required=True, help="immutable persisted plan identifier")
     save.add_argument("--file", required=True, type=Path, help="JSON file containing a WorkflowPlan")
@@ -432,6 +441,12 @@ def main(args: list[str] | None = None) -> int:
         if options.command == "mission" and options.mission_command == "budget":
             print(json.dumps(core.mission_execution_limits(options.id), sort_keys=True))
             return 0
+        if options.command == "mission" and options.mission_command == "runtime-limit":
+            core.configure_mission_runtime_limit(
+                options.id, max_runtime_s=options.max_runtime_s,
+            )
+            print(json.dumps(core.mission_runtime_limit(options.id), sort_keys=True))
+            return 0
         if options.command == "mission" and options.mission_command == "list":
             print(json.dumps(core.missions(
                 limit=options.limit, after_created=options.after_created,
@@ -470,6 +485,16 @@ def main(args: list[str] | None = None) -> int:
                     options.id, options.approval_id, actor=options.actor,
                 )
                 print(json.dumps({"approval_id": options.approval_id, "revoked": revoked}))
+                return 0
+            if options.approval_command == "queue":
+                print(json.dumps(
+                    core.workflow_approval_queue(limit=options.limit), indent=2, sort_keys=True,
+                ))
+                return 0
+            if options.approval_command == "history":
+                print(json.dumps(
+                    core.workflow_approval_history(limit=options.limit), indent=2, sort_keys=True,
+                ))
                 return 0
         if options.command == "plan" and options.plan_command == "followups":
             proposal = core.propose_workflow_followups(
@@ -844,12 +869,50 @@ def main(args: list[str] | None = None) -> int:
         if options.command == "plan" and options.plan_command == "serve-requests":
             import signal
 
+            from whaxon.core.provider_authorization_ipc import (
+                BROKER_UID_FILE,
+                CoreAuthorizationIPCServer,
+                _read_uid,
+            )
+
             stop = threading.Event()
             previous = {}
+            ipc_server = None
+            ipc_thread = None
+
             def _stop(_signum, _frame):
                 stop.set()
 
             try:
+                try:
+                    broker_uid = _read_uid(BROKER_UID_FILE)
+                    ipc_server = CoreAuthorizationIPCServer(
+                        core, allowed_client_uids={broker_uid},
+                    )
+                    ipc_thread = threading.Thread(
+                        target=ipc_server.serve_forever, daemon=True,
+                    )
+                    ipc_thread.start()
+                    for _ in range(100):
+                        if Path(ipc_server.socket_path).exists():
+                            break
+                        if not ipc_thread.is_alive():
+                            raise RuntimeError("Core authorization IPC server failed to start")
+                        threading.Event().wait(0.01)
+                    if not Path(ipc_server.socket_path).exists():
+                        raise RuntimeError("Core authorization IPC socket did not appear")
+                except (OSError, RuntimeError, ValueError):
+                    # Worker remains available for non-provider work. A missing
+                    # trusted broker identity or IPC socket denies provider egress.
+                    if ipc_server is not None:
+                        try:
+                            ipc_server.shutdown()
+                        except Exception:
+                            pass
+                    if ipc_thread is not None:
+                        ipc_thread.join(timeout=2)
+                    ipc_server = None
+                    ipc_thread = None
                 for sig in (signal.SIGINT, signal.SIGTERM):
                     previous[sig] = signal.getsignal(sig)
                     signal.signal(sig, _stop)
@@ -862,6 +925,10 @@ def main(args: list[str] | None = None) -> int:
                                  sort_keys=True))
                 return 0
             finally:
+                if ipc_server is not None:
+                    ipc_server.shutdown()
+                if ipc_thread is not None:
+                    ipc_thread.join(timeout=2)
                 for sig, old in previous.items():
                     signal.signal(sig, old)
         if options.command == "plan" and options.plan_command == "drain-requests":

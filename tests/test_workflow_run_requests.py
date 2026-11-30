@@ -82,8 +82,12 @@ def test_stale_run_is_uncertain_not_automatically_replayed(tmp_path):
         )
 
 
-def test_drain_queued_work_after_restart_without_unsafe_reexecution(tmp_path):
+def test_v2_drain_runs_with_legacy_opt_in_without_draining_legacy_jobs(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("WHAXON_LEGACY_QUEUE_DRAIN_ENABLED", "true")
     first = _core(tmp_path)
+    first.store.create_pending("legacy-job", "nmap", "192.0.2.99")
     request = first.enqueue_workflow_run("p")
     second = Core(tmp_path)
     # The fixture capability cannot execute: policy must block it, rather
@@ -95,6 +99,9 @@ def test_drain_queued_work_after_restart_without_unsafe_reexecution(tmp_path):
     row = first.workflow_run_request(request["id"])
     assert row["status"] == "completed"
     assert first.workflow_progress("p")["counts"]["blocked"] == 1
+    assert first.store.list_pending() == [
+        {"id": "legacy-job", "tool": "nmap", "target": "192.0.2.99"}
+    ]
     with ThreadPoolExecutor(max_workers=1) as executor:
         assert executor.submit(
             lambda: asyncio.run(second.drain_workflow_run_requests()),
@@ -223,6 +230,32 @@ def test_cancel_closes_queued_run_request_without_executing(tmp_path):
     assert core.workflow_requests.claim("worker") is None
     assert core.workflow_progress("p")["cancellation_requested"] is True
 
+
+
+def test_terminal_run_request_cannot_cancel_later_active_request_for_same_plan(tmp_path):
+    core = _core(tmp_path)
+
+    request_a = core.enqueue_workflow_run("p")
+    claim_a = core.workflow_requests.claim("worker-a")
+    assert claim_a["id"] == request_a["id"]
+    assert core.workflow_requests.finish(
+        request_a["id"], claim_a["lease_token"], status="incomplete",
+    )
+
+    request_b = core.enqueue_workflow_run("p")
+    claim_b = core.workflow_requests.claim("worker-b")
+    assert claim_b["id"] == request_b["id"]
+
+    stale_cancel = core.cancel_workflow_run_request(request_a["id"])
+
+    assert stale_cancel["cancellation_requested"] is False
+    assert stale_cancel["tasks_cancelled"] == 0
+    assert stale_cancel["request"]["status"] == "incomplete"
+    assert core.workflow_run_request(request_b["id"])["status"] == "running"
+    assert core.workflow_requests.finish(
+        request_b["id"], claim_b["lease_token"], status="completed",
+    )
+    assert core.workflow_run_request(request_b["id"])["status"] == "completed"
 
 
 def test_e4_blocked_execution_never_enters_followup_planner(tmp_path, monkeypatch):
@@ -517,6 +550,32 @@ def test_e5_run_snapshot_reconnect_and_lease_secrecy(tmp_path, monkeypatch):
     assert running["request"]["status"] == "running"
     assert "lease_token" not in running["request"]
     assert claimed["lease_token"] not in str(running)
+
+
+def test_e5_run_snapshot_pins_request_and_progress_to_one_db_snapshot(
+    tmp_path, monkeypatch,
+):
+    core = _core(tmp_path)
+    request = core.enqueue_workflow_run("p")
+    original_progress = core.store._get_workflow_progress_tx
+    cancellation_committed = False
+
+    def cancel_between_snapshot_reads(conn, plan_id):
+        nonlocal cancellation_committed
+        core.workflow_requests.cancel_active(request["id"])
+        cancellation_committed = True
+        return original_progress(conn, plan_id)
+
+    monkeypatch.setattr(
+        core.store, "_get_workflow_progress_tx", cancel_between_snapshot_reads,
+    )
+    snapshot = core.workflow_run_snapshot(request["id"])
+
+    assert cancellation_committed is True
+    assert snapshot["request"]["status"] == "queued"
+    assert snapshot["progress"]["cancellation_requested"] is False
+    assert core.workflow_run_request(request["id"])["status"] == "cancelled"
+    assert core.workflow_progress("p")["cancellation_requested"] is True
 
 
 def test_e5_submission_advertises_reconnect_snapshot_without_execution_claim(

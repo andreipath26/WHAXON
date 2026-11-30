@@ -662,7 +662,7 @@
     const card=document.createElement("section");
     card.id="whaxon-live-report";
     card.className="mx-gutter-lg my-space-lg rounded-xl bg-surface-container-low p-margin shadow-md";
-    card.innerHTML='<div class="flex flex-wrap items-start justify-between gap-space-md"><div><span class="font-label-sm text-label-sm uppercase text-primary">LIVE WHAXON DATA</span><h2 class="font-headline-lg text-headline-lg text-on-surface mt-1">Assessment report</h2><p id="live-report-summary" class="font-body-sm text-body-sm text-on-surface-variant mt-1">Loading report data…</p></div><div class="flex flex-wrap gap-space-sm"><button id="live-report-preview" class="px-space-md py-1.5 bg-surface-container-highest text-on-surface rounded font-code-sm">Preview Markdown</button><button id="live-report-json" disabled aria-disabled="true" title="Live report data has not loaded." class="px-space-md py-1.5 bg-surface-container-highest text-on-surface rounded font-code-sm">Export JSON</button><button id="live-report-md" disabled aria-disabled="true" title="Live report data has not loaded." class="px-space-md py-1.5 bg-primary text-on-primary rounded font-code-sm font-semibold">Download Markdown</button></div></div><div class="grid grid-cols-2 md:grid-cols-4 gap-space-md mt-space-lg"><div class="rounded-lg bg-surface-container p-space-md"><span class="font-label-sm text-label-sm text-outline uppercase">Jobs</span><div id="live-report-jobs" class="font-headline-lg text-headline-lg mt-1">—</div></div><div class="rounded-lg bg-surface-container p-space-md"><span class="font-label-sm text-label-sm text-outline uppercase">Findings</span><div id="live-report-findings" class="font-headline-lg text-headline-lg mt-1">—</div></div><div class="rounded-lg bg-surface-container p-space-md"><span class="font-label-sm text-label-sm text-outline uppercase">Verified</span><div id="live-report-verified" class="font-headline-lg text-headline-lg mt-1">—</div></div><div class="rounded-lg bg-surface-container p-space-md"><span class="font-label-sm text-label-sm text-outline uppercase">Critical / High</span><div id="live-report-severe" class="font-headline-lg text-headline-lg mt-1">—</div></div></div><pre id="live-report-error" class="hidden mt-space-md p-space-md rounded bg-error-container/20 text-error font-code-sm"></pre>';
+    card.innerHTML='<div class="flex flex-wrap items-start justify-between gap-space-md"><div><span class="font-label-sm text-label-sm uppercase text-primary">LIVE WHAXON DATA</span><h2 class="font-headline-lg text-headline-lg text-on-surface mt-1">Assessment report</h2><p id="live-report-summary" class="font-body-sm text-body-sm text-on-surface-variant mt-1">Loading report data…</p></div><div class="flex flex-wrap gap-space-sm"><button id="live-report-preview" class="px-space-md py-1.5 bg-surface-container-highest text-on-surface rounded font-code-sm hover:bg-surface-variant transition-colors">Preview Markdown</button><button id="live-report-json" disabled aria-disabled="true" title="Live report data has not loaded." class="px-space-md py-1.5 bg-surface-container-highest text-on-surface rounded font-code-sm hover:bg-surface-variant transition-colors">Export JSON</button><button id="live-report-md" disabled aria-disabled="true" title="Live report data has not loaded." class="px-space-md py-1.5 bg-primary text-on-primary rounded font-code-sm font-semibold hover:bg-primary/90 transition-colors">Download Markdown</button><button id="live-report-html" disabled aria-disabled="true" title="Live report data has not loaded." class="px-space-md py-1.5 bg-surface-container-highest text-on-surface rounded font-code-sm hover:bg-surface-variant transition-colors">Export HTML</button><button id="live-report-whaxon" disabled aria-disabled="true" title="Live report data has not loaded." class="px-space-md py-1.5 bg-surface-container-highest text-secondary rounded font-code-sm hover:bg-surface-variant transition-colors">Evidence Bundle (.whaxon)</button><button id="live-report-verify" disabled aria-disabled="true" title="Live report data has not loaded." class="px-space-md py-1.5 bg-surface-container-highest text-tertiary rounded font-code-sm hover:bg-surface-variant transition-colors">Verify Manifest</button></div></div><div class="grid grid-cols-2 md:grid-cols-4 gap-space-md mt-space-lg"><div class="rounded-lg bg-surface-container p-space-md"><span class="font-label-sm text-label-sm text-outline uppercase">Jobs</span><div id="live-report-jobs" class="font-headline-lg text-headline-lg mt-1">—</div></div><div class="rounded-lg bg-surface-container p-space-md"><span class="font-label-sm text-label-sm text-outline uppercase">Findings</span><div id="live-report-findings" class="font-headline-lg text-headline-lg mt-1">—</div></div><div class="rounded-lg bg-surface-container p-space-md"><span class="font-label-sm text-label-sm text-outline uppercase">Verified</span><div id="live-report-verified" class="font-headline-lg text-headline-lg mt-1">—</div></div><div class="rounded-lg bg-surface-container p-space-md"><span class="font-label-sm text-label-sm text-outline uppercase">Critical / High</span><div id="live-report-severe" class="font-headline-lg text-headline-lg mt-1">—</div></div></div><div id="live-manifest-seal" class="mt-space-md p-space-sm rounded bg-surface-container font-code-sm text-on-surface-variant flex flex-wrap items-center justify-between gap-space-sm"><span class="flex items-center gap-1 text-primary"><span class="material-symbols-outlined text-sm">lock</span> Evidence Seal: <span id="manifest-digest-label" class="font-mono text-on-surface">sha256:ready-to-verify</span></span><span id="manifest-seal-status" class="px-space-xs py-0.5 rounded bg-surface-container-high text-on-surface-variant font-label-sm font-semibold">NOT VERIFIED</span></div><pre id="live-report-error" class="hidden mt-space-md p-space-md rounded bg-error-container/20 text-error font-code-sm"></pre>';
     main.prepend(card);
   };
   addLiveCard();
@@ -717,16 +717,72 @@
       document.getElementById("live-report-severe").textContent=String(severe);
       summary.textContent="Generated from the current WHAXON report API. Counts reflect recorded data; absent phase coverage and evidence-file metadata are not inferred.";
       const liveJson=document.getElementById("live-report-json"),liveMarkdownButton=document.getElementById("live-report-md");
-      for(const button of [liveJson,liveMarkdownButton])if(button){button.disabled=false;button.removeAttribute("aria-disabled");button.removeAttribute("title");}
+      const liveHtml=document.getElementById("live-report-html"),liveWhaxon=document.getElementById("live-report-whaxon"),liveVerify=document.getElementById("live-report-verify");
+      for(const button of [liveJson,liveMarkdownButton,liveHtml,liveWhaxon,liveVerify])if(button){button.disabled=false;button.removeAttribute("aria-disabled");button.removeAttribute("title");}
       document.getElementById("live-report-json")?.addEventListener("click",()=>download("whaxon-report.json",JSON.stringify(data,null,2),"application/json"));
       document.getElementById("live-report-md")?.addEventListener("click",()=>download("whaxon-report.md",markdown,"text/markdown;charset=utf-8"));
+      document.getElementById("live-report-html")?.addEventListener("click",async ()=>{
+        try {
+          const hr = await fetch("/api/report?format=html");
+          if(hr.ok){ const ht = await hr.text(); download("whaxon-report.html",ht,"text/html;charset=utf-8"); }
+        } catch(e) {}
+      });
+      document.getElementById("live-report-whaxon")?.addEventListener("click",async ()=>{
+        try {
+          const wr = await fetch("/api/report?format=whaxon");
+          if(wr.ok){ const wt = await wr.text(); download("whaxon-report.whaxon",wt,"application/json"); }
+        } catch(e) {}
+      });
+      document.getElementById("live-report-verify")?.addEventListener("click",async ()=>{
+        const verifyBtn=document.getElementById("live-report-verify");
+        const digestLabel=document.getElementById("manifest-digest-label");
+        const statusBadge=document.getElementById("manifest-seal-status");
+        if(verifyBtn)verifyBtn.disabled=true;
+        try {
+          const res=await fetch("/api/v2/reports/verify-manifest",{
+            method:"POST",
+            headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({engagement:"default"}),
+          });
+          const resData=await res.json();
+          if(resData.valid){
+            if(digestLabel)digestLabel.textContent=resData.manifest_hash;
+            if(statusBadge){
+              statusBadge.textContent="VERIFIED ("+(resData.verified_seals||0)+" SQLite seals)";
+              statusBadge.className="px-space-xs py-0.5 rounded bg-primary/20 text-primary font-label-sm font-semibold";
+            }
+          } else {
+            if(digestLabel)digestLabel.textContent=resData.manifest_hash||"Manifest unverified";
+            if(statusBadge){
+              if(resData.status==="unsealed"){
+                statusBadge.textContent="UNSEALED ("+(resData.unsealed_jobs||0)+" unsealed jobs)";
+                statusBadge.className="px-space-xs py-0.5 rounded bg-secondary/20 text-secondary font-label-sm font-semibold";
+              }else{
+                statusBadge.textContent="TAMPER DETECTED / FAILED";
+                statusBadge.className="px-space-xs py-0.5 rounded bg-error/20 text-error font-label-sm font-semibold";
+              }
+            }
+          }
+        } catch(e){
+          if(digestLabel)digestLabel.textContent="Error: "+e.message;
+        } finally {
+          if(verifyBtn)verifyBtn.disabled=false;
+        }
+      });
       if(preview)preview.textContent=markdown;
       if(previewBtn)previewBtn.addEventListener("click",()=>{if(modal){modal.classList.remove("hidden");modal.classList.add("flex");}if(preview)preview.textContent=markdown;});
       const downloadButtons=[...document.querySelectorAll("button")].filter(b=>(b.textContent||"").includes("Download Full Report (.pdf)"));
       downloadButtons.forEach(b=>{b.querySelector("span:last-child").textContent="Download Report (.md)";b.disabled=false;b.removeAttribute("aria-disabled");b.removeAttribute("title");b.addEventListener("click",()=>download("whaxon-report.md",markdown,"text/markdown;charset=utf-8"));});
       const jsonButtons=[...document.querySelectorAll("button")].filter(b=>(b.textContent||"").includes("Export Findings (.json)"));
       jsonButtons.forEach(b=>{b.disabled=false;b.removeAttribute("aria-disabled");b.removeAttribute("title");b.addEventListener("click",()=>download("whaxon-report.json",JSON.stringify(data,null,2),"application/json"));});
-    }catch(error){summary.textContent="Live report data could not be loaded.";const err=document.getElementById("live-report-error");if(err){err.textContent=error.message;err.classList.remove("hidden");}}
+    }catch(error){
+      summary.textContent="Live report data could not be loaded.";
+      for(const bId of ["live-report-json","live-report-md","live-report-html","live-report-whaxon","live-report-verify"]){
+        const b=document.getElementById(bId);
+        if(b){b.disabled=true;b.setAttribute("aria-disabled","true");}
+      }
+      const err=document.getElementById("live-report-error");if(err){err.textContent=error.message;err.classList.remove("hidden");}
+    }
   }
   loadReport();
 })();

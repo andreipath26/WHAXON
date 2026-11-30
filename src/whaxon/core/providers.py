@@ -5,9 +5,11 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import multiprocessing
+import os
 import re
 import shutil
-import uuid
+import threading
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol
@@ -20,7 +22,65 @@ from .capabilities import (
     CapabilityResolution,
     CapabilityUnavailable,
 )
+from .json_schema import SchemaContractError, validate_instance
+from .provider_execution import (
+    SEMANTIC_OPERATION_TO_TOOL,
+)
+from .provider_execution import provider_execution_job_id as _provider_execution_job_id
 from .workflow import WorkflowTask
+
+
+def _finding_verification_process(connection, payload_dir, finding_data, target_url, revalidate):
+    """Run urllib validation in a killable child process.
+
+    Request authorization stays in the parent over the pipe. Killing this worker
+    closes a blocked socket and prevents it from outliving the scheduler fence.
+    """
+    try:
+        from .findings import Finding
+        from .validator import Validator
+
+        finding = Finding(
+            kind=finding_data["kind"], severity=finding_data["severity"],
+            source=finding_data["source"], data=finding_data["data"],
+            raw_line=finding_data["raw_line"],
+            remediation=finding_data.get("remediation", ""),
+            impact=finding_data.get("impact", ""), cvss=finding_data.get("cvss"),
+            cwe=finding_data.get("cwe", ""),
+            references=tuple(finding_data.get("references") or ()),
+            lookup_hint=finding_data.get("lookup_hint", ""),
+            request_context=finding_data.get("request_context", {}),
+        )
+
+        def authorize(url):
+            connection.send(("authorize", url))
+            return connection.recv() == ("authorized", True)
+
+        validator = Validator(Path(payload_dir), authorize_request=authorize)
+        if revalidate:
+            status, reason = validator.revalidate(finding, target_url=target_url)
+        else:
+            status, reason = validator.validate(finding, target_url=target_url)
+        connection.send(("result", status, str(reason)[:2000]))
+    except BaseException as exc:
+        try:
+            connection.send(("error", type(exc).__name__, str(exc)[:1000]))
+        except (BrokenPipeError, EOFError, OSError):
+            pass
+    finally:
+        connection.close()
+
+
+async def _stop_validation_process(process):
+    """Terminate, then force-kill, a verifier process that did not exit promptly."""
+    if process.is_alive():
+        process.terminate()
+        await asyncio.shield(asyncio.to_thread(process.join, 0.5))
+    if process.is_alive():
+        process.kill()
+        await asyncio.shield(asyncio.to_thread(process.join, 1.0))
+    else:
+        await asyncio.shield(asyncio.to_thread(process.join, 0.5))
 
 # Conservative target formats supported by the actual packaged argv templates.
 # These are declarations, not authorization or proof of verified execution.
@@ -38,27 +98,52 @@ _CATALOG_TARGETS = {
     "dnsrecon": ("hostname",),
     "arjun": ("url",),
 }
+# These catalog tools connect to the assessed target directly. Their
+# supervised runner path pins DNS results and applies scoped egress.
+_PINNED_TARGET_SCANNERS = frozenset({
+    "nmap", "nikto", "gobuster", "ffuf", "nuclei", "wpscan", "sqlmap", "arjun",
+})
 # Stable operation identities (not scanner or executable names). These are
 # conservative aliases for the currently admitted, fixed-argv local adapters.
 # An alias has no permission/validation authority of its own.
 SEMANTIC_OPERATION_IDS = {
-    "nmap": "network.services.discover",
-    "nikto": "web.server.audit",
-    "gobuster": "web.directories.enumerate",
-    "ffuf": "web.paths.fuzz",
-    "nuclei": "web.templates.assess",
-    "wpscan": "web.wordpress.audit",
-    "sqlmap": "web.sql_injection.assess",
-    "whois": "domain.registration.lookup",
-    "dig": "dns.records.query",
-    "theharvester": "osint.domain.contacts.search",
-    "dnsrecon": "dns.records.enumerate",
-    "arjun": "web.parameters.discover",
+    tool_id: capability_id
+    for capability_id, tool_id in SEMANTIC_OPERATION_TO_TOOL.items()
 }
 if set(SEMANTIC_OPERATION_IDS) != set(_CATALOG_TARGETS):
     raise RuntimeError("semantic operation map and admitted adapter list differ")
 
 _ADAPTER_SERIES = "catalog-v2"
+# Child scanners receive only the small set of process settings needed to
+# locate binaries and preserve readable output. Credentials, proxy routes,
+# Python import hooks, and user-specific configuration paths must never be
+# inherited from the WHAXON server process.
+_PROVIDER_ENVIRONMENT_KEYS = frozenset({
+    "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM", "NO_COLOR",
+    "SYSTEMROOT", "WINDIR", "PATHEXT",
+})
+
+
+def _provider_process_environment(*, isolated_home: str | None = None) -> dict[str, str]:
+    """Build a minimal environment for a catalog scanner subprocess.
+
+    This prevents ambient proxy routing and secret/configuration leakage. A
+    caller may provide a fresh private HOME for tools that require one; the
+    caller owns its creation and cleanup. This does not sandbox network
+    syscalls: deployment still needs an OS/container egress policy.
+    """
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() in _PROVIDER_ENVIRONMENT_KEYS
+    }
+    if isolated_home is not None:
+        if not isinstance(isolated_home, str) or not isolated_home:
+            raise ValueError("isolated provider home must be a non-empty path")
+        environment["HOME"] = isolated_home
+    return environment
+
+
 _HOST_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
@@ -108,11 +193,13 @@ def _target_type(target: str) -> str:
 
 def _catalog_version(tool) -> str:
     """Version the tool identity and argv contract, not its availability."""
+    scope_mode = "pinned_network" if getattr(tool, "id", "") in _PINNED_TARGET_SCANNERS else "network"
     fields = {
         key: getattr(tool, key, "") for key in (
             "id", "binary", "args", "transport", "outfile_flag", "command",
         )
     }
+    fields["scope_mode"] = scope_mode
     digest = hashlib.sha256(
         json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:16]
@@ -165,6 +252,10 @@ class CatalogAdapterProvider:
                 permissions=("network.scan",),
                 side_effects=("network_traffic", "target_service_logs"),
                 impact="moderate",
+                scope_mode=(
+                    "pinned_network"
+                    if tool.id in _PINNED_TARGET_SCANNERS else "network"
+                ),
                 readiness="registered",
                 timeout_s=300.0,
                 input_schema={"type": "object", "properties": {}, "additionalProperties": False},
@@ -225,6 +316,8 @@ class CatalogAdapterProvider:
                 "smoke_tested": False,
                 "lab_validated": False,
                 "end_to_end_verified": False,
+                "qualification_status": "not_qualified",
+                "readiness_basis": "not_bound_or_not_admitted",
             })
         return rows
 
@@ -309,6 +402,8 @@ class CatalogAdapterProvider:
                 "smoke_tested": False,
                 "lab_validated": False,
                 "end_to_end_verified": False,
+                "qualification_status": "not_qualified",
+                "readiness_basis": "catalog_adapter_binding_audit_only",
             })
         summary = {state: sum(row["state"] == state for row in rows) for state in (
             "bound", "stale_binding", "catalog_only", "adapter_only",
@@ -353,7 +448,7 @@ class CatalogAdapterProvider:
                 "executable": bound and installed,
                 "readiness": "installed" if bound and installed else "registered" if bound else "blocked",
                 "reason": (
-                    "ready_for_local_execution" if bound and installed
+                    "installed_unverified" if bound and installed
                     else "manifest_binding_mismatch" if not bound
                     else "catalog_changed_requires_reload" if not current_catalog
                     else "binary_not_installed"
@@ -362,6 +457,8 @@ class CatalogAdapterProvider:
                 "smoke_tested": False,
                 "lab_validated": False,
                 "end_to_end_verified": False,
+                "qualification_status": "not_qualified",
+                "readiness_basis": "catalog_contract_and_binary_presence_only",
             })
         return inventory
 
@@ -412,26 +509,39 @@ class CatalogAdapterProvider:
             raise RuntimeError(f"required tool is not installed: {tool.id}")
         return resolution
 
-    async def dispatch(self, task: WorkflowTask) -> dict:
+    async def dispatch(self, task: WorkflowTask, *, binding_manifest=None) -> dict:
         resolution = self.resolve_task(task, require_installed=True)
         expected = resolution.manifest
         if set(task.permissions) != set(expected.permissions) or task.impact != expected.impact:
             raise CapabilityUnavailable(task.capability_id, (
                 "task permission/impact differs from the bound provider contract",))
         tool_id = self._tool_by_provider[expected.provider_id]
-        job_id = uuid.uuid4().hex[:12]
+        # V2 attempts use a stable persisted job identity so a worker restart
+        # can correlate a possibly-started external effect without replaying it.
+        # Legacy/direct provider invocations retain their random job IDs.
+        job_id = _provider_execution_job_id(task)
         # Fail closed if the old Automator cannot be fenced. The fence must
         # happen before ToolRunner may publish any findings.
         if self._suppress_legacy_followup is not None:
             self._suppress_legacy_followup(job_id)
-        timeout_s = min(float(task.timeout_s), expected.timeout_s)
-        returned_id = await self.runner.run_tool(
-            tool_id=tool_id,
-            target=task.target,
-            job_id=job_id,
-            timeout_s=timeout_s,
-            phase="workflow",
+        self.store.mark_engine_v2_execution_job(
+            job_id, binding_manifest or expected,
         )
+        timeout_s = min(float(task.timeout_s), expected.timeout_s)
+        # Give tools a private empty HOME instead of inheriting user config or
+        # credentials from the server account. Keep it alive through process
+        # exit and output collection.
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="whaxon-provider-home-") as isolated_home:
+            returned_id = await self.runner.run_tool(
+                tool_id=tool_id,
+                target=task.target,
+                job_id=job_id,
+                timeout_s=timeout_s,
+                env=_provider_process_environment(isolated_home=isolated_home),
+                phase="workflow",
+            )
         if returned_id != job_id:
             raise RuntimeError("provider runner returned a mismatched execution identity")
         # EventBus persistence is scheduled onto the bound Core event loop.
@@ -454,6 +564,8 @@ class CatalogAdapterProvider:
         findings = self.store.get_findings(job_id)
         if not isinstance(findings, list):
             raise RuntimeError("provider findings could not be verified in durable store")
+        if not self.store.seal_engine_v2_provider_result(job_id):
+            raise RuntimeError("could not seal complete provider output")
         return {
             "job_id": job_id,
             "tool_id": tool_id,
@@ -535,7 +647,12 @@ class SemanticOperationProvider:
     async def dispatch(self, task: WorkflowTask) -> dict:
         resolved = self.resolve_task(task, require_installed=True)
         original, expected = self._legacy_task(task)
-        result = await self.bridge.dispatch(original)
+        # dataclasses.replace() does not copy scheduler-only execution context;
+        # retain the attempt fence before the catalog bridge derives a job ID.
+        for attribute in ("_attempt_id", "_provider_execution_id", "_plan_id"):
+            if hasattr(task, attribute):
+                object.__setattr__(original, attribute, getattr(task, attribute))
+        result = await self.bridge.dispatch(original, binding_manifest=expected)
         legacy = self._operations[task.capability_id][1]
         if (
             result.get("provider_id") != legacy.provider_id
@@ -570,7 +687,7 @@ class SemanticOperationProvider:
 
 
 class FindingVerificationProvider:
-    """Run bounded SQLi/XSS verification as scheduler-owned V2 tasks.
+    """Run bounded vulnerability/observation checks as scheduler-owned V2 tasks.
 
     Only a stored V2 finding of the exact supported kind can enter its matching
     verifier. Probes reuse the existing bounded validators; each outbound
@@ -582,19 +699,28 @@ class FindingVerificationProvider:
     RETEST = "tool.retest_sqli"
     VERIFY_XSS = "tool.verify_xss"
     RETEST_XSS = "tool.retest_xss"
+    VERIFY_HTTP_OBSERVATION = "tool.verify_http_observation"
+    RETEST_HTTP_OBSERVATION = "tool.retest_http_observation"
     PROVIDER_ID = "whaxon.verifier.http"
-    PROVIDER_VERSION = "v2-sqli-xss-verifier.1"
+    PROVIDER_VERSION = "v2-http-verifier.4"
     _KINDS = {
         VERIFY: frozenset({"sqli", "sql_injection"}),
         RETEST: frozenset({"sqli", "sql_injection"}),
         VERIFY_XSS: frozenset({"xss"}),
         RETEST_XSS: frozenset({"xss"}),
+        VERIFY_HTTP_OBSERVATION: frozenset({"http_header_missing", "cookie_insecure"}),
+        RETEST_HTTP_OBSERVATION: frozenset({"http_header_missing", "cookie_insecure"}),
     }
+    _VERIFY_ONLY = frozenset({VERIFY, VERIFY_XSS, VERIFY_HTTP_OBSERVATION})
 
-    def __init__(self, *, store, registry, scope):
+    def __init__(self, *, store, registry, scope, authorize_task):
         self.store = store
         self.registry = registry
         self.scope = scope
+        if not callable(authorize_task):
+            raise TypeError("authorize_task must be callable")
+        self.authorize_task = authorize_task
+        self._validation_processes: dict[str, Any] = {}
         self._manifests = {}
         schema = {
             "type": "object",
@@ -610,12 +736,14 @@ class FindingVerificationProvider:
             (self.RETEST, "conservative SQL injection remediation retest"),
             (self.VERIFY_XSS, "independent reflected XSS verification"),
             (self.RETEST_XSS, "conservative reflected XSS remediation retest"),
+            (self.VERIFY_HTTP_OBSERVATION, "HTTP header and cookie observation verification"),
+            (self.RETEST_HTTP_OBSERVATION, "conservative HTTP header and cookie remediation retest"),
         ):
             manifest = CapabilityManifest(
                 capability_id=capability_id,
                 provider_id=self.PROVIDER_ID,
                 provider_version=self.PROVIDER_VERSION,
-                transports=("in_process_http",),
+                transports=("local_process",),
                 target_types=("url",),
                 permissions=("network.verify",),
                 side_effects=("bounded_http_probe", "target_service_logs"),
@@ -629,7 +757,7 @@ class FindingVerificationProvider:
                 },
                 limitations=(
                     f"Supports {operation} for sealed stored findings of its exact vulnerability kind only.",
-                    "Uses bounded non-destructive probes with three baseline and three injected samples.",
+                    "Uses bounded non-destructive probes; injection verification uses three baseline and three injected samples.",
                     "Accepts IP-literal targets only; hostname targets require a future pinned-address transport.",
                     "No payload supplied by the caller; redirects are blocked.",
                     "Retest may return still_vulnerable or inconclusive; it never infers fixed from missing proof.",
@@ -685,7 +813,7 @@ class FindingVerificationProvider:
         return self.registry.resolve(
             task.capability_id,
             CapabilityRequirements(
-                transport="in_process_http",
+                transport="local_process",
                 target_type="url",
                 required_permissions=tuple(task.permissions),
                 maximum_impact=task.impact,
@@ -715,6 +843,7 @@ class FindingVerificationProvider:
         verify_capability = {
             self.RETEST: self.VERIFY,
             self.RETEST_XSS: self.VERIFY_XSS,
+            self.RETEST_HTTP_OBSERVATION: self.VERIFY_HTTP_OBSERVATION,
         }.get(task.capability_id)
         if verify_capability and (
             source_job.get("tool") != verify_capability.removeprefix("tool.")
@@ -735,6 +864,9 @@ class FindingVerificationProvider:
         source_job_id = task.inputs["source_job_id"]
         source_seq = task.inputs["finding_seq"]
         _, selected = self._source_finding(task)
+        plan_id = getattr(task, "_plan_id", None)
+        if not isinstance(plan_id, str) or not plan_id:
+            raise ValueError("verification task is not bound to a persisted workflow plan")
 
         target_parts = urlsplit(task.target)
         target_host = target_parts.hostname
@@ -742,7 +874,11 @@ class FindingVerificationProvider:
             raise ValueError("verification requires an absolute HTTP(S) target")
         origin = (target_parts.scheme.lower(), target_host.lower(), target_parts.port, target_parts.path)
 
+        validation_cancelled = threading.Event()
+
         def authorize_probe(url: str) -> bool:
+            if validation_cancelled.is_set():
+                return False
             try:
                 parsed = urlsplit(url)
                 request_host = parsed.hostname
@@ -754,13 +890,24 @@ class FindingVerificationProvider:
                     or parsed.password is not None or parsed.fragment
                 ):
                     return False
+                if (
+                    selected.get("kind") in {"http_header_missing", "cookie_insecure"}
+                    and parsed.query
+                ):
+                    return False
+                if self.authorize_task(plan_id, task) is not True:
+                    return False
+                if validation_cancelled.is_set():
+                    return False
                 self.scope.load()
-                return self.scope.check_for_execution(url).allowed is True
+                if validation_cancelled.is_set():
+                    return False
+                scope_allowed = self.scope.check_for_execution(url).allowed is True
+                return not validation_cancelled.is_set() and scope_allowed
             except (AttributeError, TypeError, ValueError, RuntimeError):
                 return False
 
         from .findings import Finding
-        from .validator import Validator
 
         finding = Finding(
             kind=selected["kind"], severity=selected["severity"],
@@ -769,19 +916,9 @@ class FindingVerificationProvider:
             impact=selected.get("impact", ""), cvss=selected.get("cvss"),
             cwe=selected.get("cwe", ""), references=tuple(selected.get("references") or ()),
             lookup_hint=selected.get("lookup_hint", ""),
-            request_context=selected.get("request_context") or {},
+            request_context=selected.get("request_context", {}),
         )
-        validator = Validator(
-            Path(__file__).resolve().parents[1] / "data" / "payloads",
-            authorize_request=authorize_probe,
-        )
-        started = time.monotonic()
-        if task.capability_id in {self.VERIFY, self.VERIFY_XSS}:
-            status, reason = validator.validate(finding, target_url=task.target)
-        else:
-            status, reason = validator.revalidate(finding, target_url=task.target)
-        reason = str(reason)[:2000]
-        evidence_job_id = uuid.uuid4().hex[:12]
+        evidence_job_id = _provider_execution_job_id(task)
         if self.store.get(evidence_job_id) is not None:
             raise RuntimeError("verification evidence id collision")
         self.store.create(evidence_job_id)
@@ -789,29 +926,136 @@ class FindingVerificationProvider:
             evidence_job_id, task.capability_id.removeprefix("tool."), task.target,
         ):
             raise RuntimeError("could not start verification evidence job")
-        self.store.mark_engine_v2_execution_job(evidence_job_id)
-        evidence = Finding(
-            kind=finding.kind,
-            severity=finding.severity,
-            source="engine-v2-verifier",
-            data={
-                "source_job_id": source_job_id,
-                "source_finding_seq": source_seq,
-                "operation": task.capability_id,
-                "status": status,
-                "reason": reason,
-            },
-            raw_line=f"{task.capability_id}: {status}: {reason}",
-            request_context={"method": "GET", "url": task.target,
-                             "parameter": finding.data.get("parameter", "")},
+        self.store.mark_engine_v2_execution_job(evidence_job_id, expected)
+        started = time.monotonic()
+
+        context = multiprocessing.get_context("spawn")
+        parent_connection, child_connection = context.Pipe(duplex=True)
+        validation_process = context.Process(
+            target=_finding_verification_process,
+            args=(
+                child_connection,
+                str(Path(__file__).resolve().parents[1] / "data" / "payloads"),
+                {
+                    "kind": finding.kind, "severity": finding.severity,
+                    "source": finding.source, "data": finding.data,
+                    "raw_line": finding.raw_line,
+                    "remediation": finding.remediation, "impact": finding.impact,
+                    "cvss": finding.cvss, "cwe": finding.cwe,
+                    "references": tuple(finding.references),
+                    "lookup_hint": finding.lookup_hint,
+                    "request_context": finding.request_context,
+                },
+                task.target,
+                task.capability_id not in self._VERIFY_ONLY,
+            ),
+            daemon=True,
+            name=f"whaxon-verifier-{evidence_job_id}",
         )
-        self.store.append_line(evidence_job_id, "stdout", evidence.raw_line)
-        self.store.append_finding(evidence_job_id, evidence, 0)
-        self.store.update_verification(
-            evidence_job_id, 0, status, by="engine-v2", reason=reason,
-        )
-        if not self.store.set_finished(evidence_job_id, 0, time.monotonic() - started):
-            raise RuntimeError("could not finish verification evidence job")
+        try:
+            validation_process.start()
+        except Exception:
+            parent_connection.close()
+            raise
+        finally:
+            child_connection.close()
+        self._validation_processes[evidence_job_id] = validation_process
+        try:
+            # The validator blocks in urllib inside its own process. All
+            # authorization decisions still run here, where live scope and
+            # approval state are available to the scheduler.
+            while True:
+                if parent_connection.poll():
+                    message = parent_connection.recv()
+                    if message[0] == "authorize":
+                        try:
+                            allowed = authorize_probe(message[1]) is True
+                        except Exception:
+                            allowed = False
+                        parent_connection.send(("authorized", allowed))
+                    elif message[0] == "result":
+                        status, reason = message[1], message[2]
+                        break
+                    elif message[0] == "error":
+                        raise RuntimeError(
+                            f"verification worker failed: {message[1]}: {message[2]}"
+                        )
+                    else:
+                        raise RuntimeError("verification worker returned an invalid message")
+                elif not validation_process.is_alive():
+                    if parent_connection.poll():
+                        continue
+                    raise RuntimeError("verification worker exited without a result")
+                await asyncio.sleep(0.01)
+            reason = str(reason)[:2000]
+            finding_data = finding.data if isinstance(finding.data, dict) else {}
+            observation_details = (
+                {"header": finding_data.get("header")}
+                if finding.kind == "http_header_missing"
+                else {
+                    "cookie": finding_data.get("cookie"),
+                    "missing": finding_data.get("missing"),
+                }
+                if finding.kind == "cookie_insecure"
+                else {}
+            )
+            evidence = Finding(
+                kind=finding.kind,
+                severity=finding.severity,
+                source="engine-v2-verifier",
+                data={
+                    **observation_details,
+                    "source_job_id": source_job_id,
+                    "source_finding_seq": source_seq,
+                    "operation": task.capability_id,
+                    "status": status,
+                    "reason": reason,
+                },
+                raw_line=f"{task.capability_id}: {status}: {reason}",
+                request_context={"method": "GET", "url": task.target,
+                                 "parameter": finding_data.get("parameter", "") if isinstance(
+                                     finding_data.get("parameter"), str,
+                                 ) else ""},
+            )
+            self.store.append_line(evidence_job_id, "stdout", evidence.raw_line)
+            self.store.append_finding(evidence_job_id, evidence, 0)
+            self.store.update_verification(
+                evidence_job_id, 0, status, by="engine-v2", reason=reason,
+            )
+            if not self.store.set_finished(
+                evidence_job_id, 0, time.monotonic() - started,
+            ):
+                raise RuntimeError("could not finish verification evidence job")
+            if not self.store.seal_engine_v2_provider_result(evidence_job_id):
+                raise RuntimeError("could not seal complete verification output")
+        except asyncio.CancelledError:
+            # A blocked urllib request cannot be interrupted by cancelling a
+            # thread. The isolated verifier process is terminated immediately;
+            # the process group/socket boundary prevents later probes.
+            validation_cancelled.set()
+            await _stop_validation_process(validation_process)
+            try:
+                self.store.set_failed(
+                    evidence_job_id,
+                    "verification provider cancelled before sealing evidence",
+                )
+            except Exception:
+                # Preserve scheduler cancellation if persistence is unavailable.
+                pass
+            raise
+        except Exception as exc:
+            await _stop_validation_process(validation_process)
+            self.store.set_failed(
+                evidence_job_id,
+                f"verification provider stopped before sealing evidence: {type(exc).__name__}",
+            )
+            raise
+        finally:
+            parent_connection.close()
+            await asyncio.to_thread(validation_process.join, 0.5)
+            if validation_process.is_alive():
+                await _stop_validation_process(validation_process)
+            self._validation_processes.pop(evidence_job_id, None)
         return {
             "job_id": evidence_job_id,
             "tool_id": task.capability_id.removeprefix("tool."),
@@ -823,7 +1067,7 @@ class FindingVerificationProvider:
             "provider_version": expected.provider_version,
             "manifest_fingerprint": expected.fingerprint,
             "registry_digest": resolution.registry_digest,
-            "transport": "in_process_http",
+            "transport": "local_process",
         }
 
     def inventory(self) -> list[dict]:
@@ -987,6 +1231,7 @@ class BoundProviderRouter:
             return False
         return (
             expected.get("provider_id") == manifest.provider_id
+            and expected.get("provider_version") == manifest.provider_version
             and expected.get("manifest_fingerprint") == manifest.fingerprint
         )
 
@@ -994,6 +1239,13 @@ class BoundProviderRouter:
         if not isinstance(task, WorkflowTask):
             raise TypeError("provider task must be a WorkflowTask")
         manifest = self.manifest_for(task.capability_id)
+        try:
+            validate_instance(manifest.input_schema, task.inputs, path="task.inputs")
+        except SchemaContractError as exc:
+            raise CapabilityUnavailable(
+                task.capability_id,
+                (f"task inputs violate the selected provider contract: {exc}",),
+            ) from exc
         provider = self._routes[task.capability_id]
         resolution = provider.resolve_task(task, require_installed=require_installed)
         if resolution.manifest.fingerprint != manifest.fingerprint:
@@ -1012,6 +1264,37 @@ class BoundProviderRouter:
             or result.get("manifest_fingerprint") != resolution.manifest.fingerprint
         ):
             raise RuntimeError("provider result identity does not match resolved manifest")
+        # Evidence stores add observation sequence, enrichment and
+        # verification fields after the provider has produced each finding.
+        # Those WHAXON-owned fields are not provider output, so validate a
+        # detached provider-contract view while preserving the persisted
+        # result unchanged for reports and callers.
+        evidence_metadata = {
+            "seq", "enrichment", "verification_status", "verified_by",
+            "verification_reason", "proof",
+        }
+        contract_result = dict(result)
+        findings = contract_result.get("findings")
+        if isinstance(findings, list):
+            contract_result["findings"] = [
+                {
+                    key: value for key, value in finding.items()
+                    if key not in evidence_metadata
+                }
+                if isinstance(finding, dict) else finding
+                for finding in findings
+            ]
+        try:
+            validate_instance(
+                resolution.manifest.output_schema, contract_result,
+                path="provider.result",
+            )
+        except SchemaContractError as exc:
+            # Dispatch has crossed the effect boundary. The scheduler records
+            # this provider failure as uncertain and requires reconciliation.
+            raise RuntimeError(
+                f"provider result violates its declared output contract: {exc}",
+            ) from exc
         return result
 
     def operation_reconciliation(self) -> list[dict]:
@@ -1083,17 +1366,68 @@ class BoundProviderRouter:
             optional_audit = getattr(provider, "portfolio_audit", None)
             if callable(optional_audit):
                 audits.append(optional_audit())
+        capability_providers = self._capability_provider_report()
         if len(audits) == 1:
             return {
                 **audits[0],
                 "operation_bindings": self.operation_reconciliation(),
+                "capability_providers": capability_providers,
+                "execution_enabled_by_audit": False,
             }
         return {
             "schema_version": "whaxon.portfolio-audit.v1",
             "provider_audits": audits,
             **({"operation_bindings": self.operation_reconciliation()} if audits else {}),
+            "capability_providers": capability_providers,
             "execution_enabled_by_audit": False,
         }
+
+    def _capability_provider_report(self) -> list[dict]:
+        """Join immutable provider contracts to current readiness, read-only."""
+        rows: list[dict] = []
+        for provider in self._providers:
+            live_rows = provider.inventory()
+            live_by_identity = {
+                (
+                    item.get("capability_id"), item.get("provider_id"),
+                    item.get("provider_version"),
+                ): item
+                for item in live_rows
+                if isinstance(item, dict)
+            }
+            for manifest in provider.bindings():
+                live = live_by_identity.get((
+                    manifest.capability_id, manifest.provider_id,
+                    manifest.provider_version,
+                ), {})
+                if live.get("executable") is True:
+                    state = "executable"
+                elif live.get("registered") is False:
+                    state = "binding_mismatch"
+                elif live.get("installed") is False:
+                    state = "registered_not_installed"
+                else:
+                    state = "registered"
+                rows.append({
+                    "capability_id": manifest.capability_id,
+                    "provider_id": manifest.provider_id,
+                    "provider_version": manifest.provider_version,
+                    "manifest_fingerprint": manifest.fingerprint,
+                    "manifest": manifest.to_dict(),
+                    "declared_readiness": manifest.readiness,
+                    "live_readiness": live.get("readiness", "unknown"),
+                    "state": state,
+                    "reason": live.get("reason", "live_readiness_unreported"),
+                    "installed": live.get("installed") is True,
+                    "executable": live.get("executable") is True,
+                    "authorization_required": True,
+                    "execution_enabled_by_audit": False,
+                })
+        return sorted(
+            rows, key=lambda row: (
+                row["capability_id"], row["provider_id"], row["provider_version"],
+            ),
+        )
 
     def inventory(self) -> list[dict]:
         """Report deployable routing, not just independently installed providers.

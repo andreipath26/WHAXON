@@ -42,10 +42,10 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/andreipath26/WHAXON-AI-Forensics"
-Repository = "https://github.com/andreipath26/WHAXON-AI-Forensics"
-Issues = "https://github.com/andreipath26/WHAXON-AI-Forensics/issues"
-Changelog = "https://github.com/andreipath26/WHAXON-AI-Forensics/blob/main/docs/CHANGELOG.md"
+Homepage = "https://github.com/andreipath26/WHAXON"
+Repository = "https://github.com/andreipath26/WHAXON"
+Issues = "https://github.com/andreipath26/WHAXON/issues"
+Changelog = "https://github.com/andreipath26/WHAXON/blob/main/docs/CHANGELOG.md"
 
 [project.optional-dependencies]
 tui = ["textual>=0.80", "rich>=13", "textual-image>=0.8"]
@@ -60,9 +60,9 @@ dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5", "mypy>=1.10", "build>=1
 # The loader in whaxon.adapters.registry discovers them at import time.
 
 [project.scripts]
-whaxon = "whaxon.cli:main"
-whaxon-tui = "whaxon.interfaces.tui.app:main"
-whaxon-gui = "whaxon.interfaces.gui.app:main"
+whaxon = "whaxon.security_launcher:cli_main"
+whaxon-tui = "whaxon.security_launcher:tui_main"
+whaxon-gui = "whaxon.security_launcher:gui_main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/whaxon"]
@@ -73,6 +73,8 @@ exclude = ["src/whaxon/data/**"]
 "src/whaxon/data" = "whaxon/data"
 "whaxon.service" = "whaxon/data/systemd/whaxon.service"
 "whaxon-workflow-worker.service" = "whaxon/data/systemd/whaxon-workflow-worker.service"
+"whaxon-provider-egress.service" = "whaxon/data/systemd/whaxon-provider-egress.service"
+"whaxon-provider-egress.conf" = "whaxon/data/sysusers.d/whaxon-provider-egress.conf"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -134,6 +136,8 @@ include = [
     "docs/CHANGELOG.md",
     "whaxon.service",
     "whaxon-workflow-worker.service",
+    "whaxon-provider-egress.service",
+    "whaxon-provider-egress.conf",
 ]
 exclude = [
     "archive",

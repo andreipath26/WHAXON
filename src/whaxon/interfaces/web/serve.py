@@ -89,6 +89,9 @@ def main(args=None):
         elif a == "--pidfile" and i + 1 < len(args):
             pid_path = Path(args[i + 1])
             i += 2
+        elif a == "--allow-insecure-http":
+            os.environ["WHAXON_ALLOW_INSECURE_HTTP"] = "1"
+            i += 1
         else:
             print(f"Unknown arg: {a}")
             sys.exit(2)

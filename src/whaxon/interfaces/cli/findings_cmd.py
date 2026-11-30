@@ -37,6 +37,7 @@ def _usage() -> None:
     print()
     print("Subcommands:")
     print("  resolve [--target T]  re-resolve stored finding severity from the vulndb")
+    print("  triage --job-id J --seq S --status ST [--reason R] [--actor A]  update finding triage status")
     print("  --data DIR        data directory (default ./data)")
 
 
@@ -143,6 +144,60 @@ def _resolve(args: list[str]) -> None:
     print(f"from adapter:  {summary['severity_from_adapter']}")
 
 
+def _triage(args: list[str]) -> None:
+    """whaxon findings triage --job-id J --seq S --status ST [--reason R] [--actor A] [--data DIR]"""
+    job_id = None
+    seq = None
+    status = None
+    reason = ""
+    actor = "operator"
+    data_dir = Path("data")
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--job-id" and i + 1 < len(args):
+            job_id = args[i + 1]; i += 2
+        elif a == "--seq" and i + 1 < len(args):
+            try:
+                seq = int(args[i + 1])
+            except ValueError:
+                print("error: --seq expects an integer", file=sys.stderr)
+                sys.exit(64)
+            i += 2
+        elif a == "--status" and i + 1 < len(args):
+            status = args[i + 1].lower(); i += 2
+        elif a == "--reason" and i + 1 < len(args):
+            reason = args[i + 1]; i += 2
+        elif a == "--actor" and i + 1 < len(args):
+            actor = args[i + 1]; i += 2
+        elif a == "--data" and i + 1 < len(args):
+            data_dir = Path(args[i + 1]); i += 2
+        else:
+            print(f"Unknown arg: {a}", file=sys.stderr)
+            sys.exit(64)
+
+    if not job_id or seq is None or not status:
+        print("error: --job-id, --seq, and --status are required", file=sys.stderr)
+        sys.exit(64)
+
+    core = Core(data_dir=data_dir)
+    findings = core.store.get_findings(job_id)
+    if findings is None:
+        print(f"error: unknown job {job_id}", file=sys.stderr)
+        sys.exit(1)
+    target_f = next((f for f in findings if f.get("seq") == seq), None)
+    if target_f is None:
+        print(f"error: finding sequence {seq} not found in job {job_id}", file=sys.stderr)
+        sys.exit(1)
+
+    core.store.update_verification(job_id, seq, status, by=actor, reason=reason)
+    print(json.dumps({
+        "job_id": job_id, "seq": seq, "verification_status": status,
+        "verified_by": actor, "reason": reason, "updated": True
+    }, indent=2))
+
+
 def main(args: list[str] | None = None) -> None:
     args = list(args or [])
     if args and args[0] in ("-h", "--help"):
@@ -150,6 +205,9 @@ def main(args: list[str] | None = None) -> None:
         return
     if args and args[0] == "resolve":
         _resolve(args[1:])
+        return
+    if args and args[0] == "triage":
+        _triage(args[1:])
         return
 
     target = None

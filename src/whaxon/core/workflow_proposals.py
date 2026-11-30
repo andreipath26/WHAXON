@@ -6,6 +6,11 @@ import uuid
 from .providers import SEMANTIC_OPERATION_IDS
 from .workflow import WorkflowPlan, WorkflowTask
 
+PASSIVE_RECON_CHECKS = (
+    "dns", "dns_full", "ssl", "https", "headers", "redirects", "robots",
+    "security_txt", "tech", "cookies", "waf",
+)
+
 
 def propose_passive_dns_plan(
     core,
@@ -92,6 +97,7 @@ def propose_passive_dns_plan(
         mission_id=mission_id,
         metadata={"provider_bindings": {task_id: {
             "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
             "manifest_fingerprint": manifest.fingerprint,
         }}},
         tasks=(task,),
@@ -100,6 +106,7 @@ def propose_passive_dns_plan(
         "status": "proposed", "plan_id": plan_id, "plan": plan.to_dict(),
         "digest": plan.digest, "capability_id": CAPABILITY_ID,
         "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
         "manifest_fingerprint": manifest.fingerprint,
         "execution_submitted": False, "approval_granted": False,
     }
@@ -182,6 +189,7 @@ def propose_tls_certificate_plan(
         mission_id=mission_id,
         metadata={"provider_bindings": {task_id: {
             "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
             "manifest_fingerprint": manifest.fingerprint,
         }}},
         tasks=(task,),
@@ -190,6 +198,7 @@ def propose_tls_certificate_plan(
         "status": "proposed", "plan_id": plan_id, "plan": plan.to_dict(),
         "digest": plan.digest, "capability_id": CAPABILITY_ID,
         "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
         "manifest_fingerprint": manifest.fingerprint,
         "execution_submitted": False, "approval_granted": False,
     }
@@ -282,6 +291,7 @@ def propose_passive_https_recon_plan(
         mission_id=mission_id,
         metadata={"provider_bindings": {task_id: {
             "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
             "manifest_fingerprint": manifest.fingerprint,
         }}},
         tasks=(task,),
@@ -290,6 +300,7 @@ def propose_passive_https_recon_plan(
         "status": "proposed", "plan_id": plan_id, "plan": plan.to_dict(),
         "digest": plan.digest, "capability_id": CAPABILITY_ID,
         "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
         "manifest_fingerprint": manifest.fingerprint,
         "execution_submitted": False, "approval_granted": False,
     }
@@ -407,6 +418,7 @@ def propose_dns_full_posture_plan(
         mission_id=mission_id,
         metadata={"provider_bindings": {task_id: {
             "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
             "manifest_fingerprint": manifest.fingerprint,
         }}},
         tasks=(task,),
@@ -415,6 +427,7 @@ def propose_dns_full_posture_plan(
         "status": "proposed", "plan_id": plan_id, "plan": plan.to_dict(),
         "digest": plan.digest, "capability_id": CAPABILITY_ID,
         "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
         "manifest_fingerprint": manifest.fingerprint,
         "execution_submitted": False, "approval_granted": False,
     }
@@ -521,6 +534,7 @@ def propose_tool_workflow_plan(
         mission_id=mission_id,
         metadata={"provider_bindings": {task_id: {
             "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
             "manifest_fingerprint": manifest.fingerprint,
         }}},
         tasks=(task,),
@@ -532,6 +546,7 @@ def propose_tool_workflow_plan(
         "digest": plan.digest,
         "capability_id": capability_id,
         "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
         "manifest_fingerprint": manifest.fingerprint,
         "execution_submitted": False,
         "approval_granted": False,
@@ -547,7 +562,7 @@ def propose_finding_verification_plan(
     finding_seq: int,
     mode: str,
 ) -> dict:
-    """Prepare a plan for the bounded V2 SQLi/XSS verifier or retester.
+    """Prepare a plan for the bounded V2 verifier or vulnerability retester.
 
     The source job and finding must already be persisted. Provider resolution
     verifies the V2 evidence seal and exact finding-kind contract; this helper
@@ -578,9 +593,13 @@ def propose_finding_verification_plan(
         ("verify", "sqli"): "tool.verify_sqli",
         ("verify", "sql_injection"): "tool.verify_sqli",
         ("verify", "xss"): "tool.verify_xss",
+        ("verify", "http_header_missing"): "tool.verify_http_observation",
+        ("verify", "cookie_insecure"): "tool.verify_http_observation",
         ("retest", "sqli"): "tool.retest_sqli",
         ("retest", "sql_injection"): "tool.retest_sqli",
         ("retest", "xss"): "tool.retest_xss",
+        ("retest", "http_header_missing"): "tool.retest_http_observation",
+        ("retest", "cookie_insecure"): "tool.retest_http_observation",
     }
     capability_id = capability_by_kind.get((mode, kind))
     if capability_id is None:
@@ -628,6 +647,7 @@ def propose_finding_verification_plan(
         mission_id=mission_id,
         metadata={"provider_bindings": {task_id: {
             "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
             "manifest_fingerprint": manifest.fingerprint,
         }}},
         tasks=(task,),
@@ -639,6 +659,7 @@ def propose_finding_verification_plan(
         "digest": plan.digest,
         "capability_id": capability_id,
         "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
         "manifest_fingerprint": manifest.fingerprint,
         "execution_submitted": False,
         "approval_granted": False,
@@ -728,6 +749,7 @@ def propose_passive_robots_recon_plan(
         mission_id=mission_id,
         metadata={"provider_bindings": {task_id: {
             "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
             "manifest_fingerprint": manifest.fingerprint,
         }}},
         tasks=(task,),
@@ -739,6 +761,7 @@ def propose_passive_robots_recon_plan(
         "digest": plan.digest,
         "capability_id": CAPABILITY_ID,
         "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
         "manifest_fingerprint": manifest.fingerprint,
         "execution_submitted": False,
         "approval_granted": False,
@@ -828,6 +851,7 @@ def propose_passive_redirect_observation_plan(
         mission_id=mission_id,
         metadata={"provider_bindings": {task_id: {
             "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
             "manifest_fingerprint": manifest.fingerprint,
         }}},
         tasks=(task,),
@@ -839,6 +863,7 @@ def propose_passive_redirect_observation_plan(
         "digest": plan.digest,
         "capability_id": CAPABILITY_ID,
         "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
         "manifest_fingerprint": manifest.fingerprint,
         "execution_submitted": False,
         "approval_granted": False,
@@ -900,11 +925,14 @@ def propose_passive_security_txt_recon_plan(
     except (LookupError, ValueError, TypeError, RuntimeError):
         return {"status": "blocked", "reason": "V2 security.txt provider or target compatibility check failed"}
     plan = WorkflowPlan(mission_id=mission_id, metadata={"provider_bindings": {task_id: {
-        "provider_id": manifest.provider_id, "manifest_fingerprint": manifest.fingerprint,
+        "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version,
+            "manifest_fingerprint": manifest.fingerprint,
     }}}, tasks=(task,))
     return {"status": "proposed", "plan_id": plan_id, "plan": plan.to_dict(),
         "digest": plan.digest, "capability_id": CAPABILITY_ID,
-        "provider_id": manifest.provider_id, "manifest_fingerprint": manifest.fingerprint,
+        "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version, "manifest_fingerprint": manifest.fingerprint,
         "execution_submitted": False, "approval_granted": False}
 
 
@@ -963,11 +991,13 @@ def propose_passive_headers_recon_plan(
     except (LookupError, ValueError, TypeError, RuntimeError):
         return {"status": "blocked", "reason": "V2 headers provider or target compatibility check failed"}
     plan = WorkflowPlan(mission_id=mission_id, metadata={"provider_bindings": {task_id: {
-        "provider_id": manifest.provider_id, "manifest_fingerprint": manifest.fingerprint,
+        "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version, "manifest_fingerprint": manifest.fingerprint,
     }}}, tasks=(task,))
     return {"status": "proposed", "plan_id": plan_id, "plan": plan.to_dict(),
         "digest": plan.digest, "capability_id": CAPABILITY_ID,
-        "provider_id": manifest.provider_id, "manifest_fingerprint": manifest.fingerprint,
+        "provider_id": manifest.provider_id,
+            "provider_version": manifest.provider_version, "manifest_fingerprint": manifest.fingerprint,
         "execution_submitted": False, "approval_granted": False}
 
 
@@ -992,12 +1022,17 @@ def propose_passive_recon_plan(
         "dns_full": propose_dns_full_posture_plan,
         "ssl": propose_tls_certificate_plan,
         "https": propose_passive_https_recon_plan,
-        "headers": propose_passive_headers_recon_plan,
         "redirects": propose_passive_redirect_observation_plan,
         "robots": propose_passive_robots_recon_plan,
         "security_txt": propose_passive_security_txt_recon_plan,
     }
-    legacy_only = ("tech", "cookies", "waf")
+    # The fixed HTTPS profile performs one GET and emits header, technology,
+    # cookie, and WAF observations together. These aliases select that one
+    # admitted task; they must not be reported as unsupported or dispatched as
+    # duplicate requests when more than one bundled check is requested.
+    bundled_checks = {
+        "headers": "https", "tech": "https", "cookies": "https", "waf": "https",
+    }
     for name, value in (("mission_id", mission_id), ("plan_id", plan_id), ("target", target)):
         if not isinstance(value, str) or not value.strip() or value != value.strip():
             return {"status": "blocked", "reason": f"{name} must be normalized non-empty text"}
@@ -1006,12 +1041,12 @@ def propose_passive_recon_plan(
         or any(not isinstance(name, str) or not name or name != name.strip() for name in checks)
     ):
         return {"status": "blocked", "reason": "recon checks must be normalized strings"}
-    requested = tuple(checks) if checks is not None else tuple(builders) + legacy_only
+    requested = tuple(checks) if checks is not None else PASSIVE_RECON_CHECKS
     explicit = checks is not None
     if not requested or len(set(requested)) != len(requested):
         return {"status": "blocked", "reason": "recon checks must be a non-empty unique list"}
-    unsupported = [name for name in requested if name not in builders]
-    if any(name not in legacy_only for name in unsupported) or (explicit and unsupported):
+    unsupported = [name for name in requested if name not in builders and name not in bundled_checks]
+    if unsupported:
         return {
             "status": "blocked",
             "reason": f"no V2 recon provider is admitted for checks: {', '.join(unsupported)}",
@@ -1024,17 +1059,32 @@ def propose_passive_recon_plan(
     tasks: list[WorkflowTask] = []
     provider_bindings: dict[str, dict[str, str]] = {}
     included: list[str] = []
-    omitted: list[dict[str, str]] = [
-        {"check": name, "reason": "legacy-only; no admitted V2 provider"}
-        for name in unsupported
-    ]
+    omitted: list[dict[str, str]] = []
+    processed: dict[str, tuple[bool, str | None]] = {}
+    provider_outputs_by_check = {
+        "https": [
+            "http_header_missing", "tech_detected", "open_port",
+            "cookie_insecure", "waf_detected",
+        ],
+    }
+    provider_outputs: dict[str, list[str]] = {}
     for check in requested:
-        builder = builders.get(check)
-        if builder is None:
+        provider_check = bundled_checks.get(check, check)
+        if provider_check in processed:
+            ready, reason = processed[provider_check]
+            if ready:
+                included.append(check)
+            elif not explicit:
+                omitted.append({
+                    "check": check,
+                    "reason": str(reason or "provider proposal unavailable")[:512],
+                    "disposition": "provider_unavailable",
+                })
             continue
+        builder = builders[provider_check]
         proposal = builder(
             core, mission_id=mission_id,
-            plan_id=f"{plan_id}-{check}", target=target,
+            plan_id=f"{plan_id}-{provider_check}", target=target,
         )
         if not isinstance(proposal, dict) or proposal.get("status") != "proposed":
             reason = (
@@ -1048,7 +1098,12 @@ def propose_passive_recon_plan(
                     "execution_submitted": False,
                     "approval_granted": False,
                 }
-            omitted.append({"check": check, "reason": str(reason)[:512]})
+            processed[provider_check] = (False, str(reason))
+            omitted.append({
+                "check": check,
+                "reason": str(reason)[:512],
+                "disposition": "provider_unavailable",
+            })
             continue
         child_plan = proposal.get("plan")
         child_tasks = child_plan.get("tasks") if isinstance(child_plan, dict) else None
@@ -1067,6 +1122,8 @@ def propose_passive_recon_plan(
         if (
             not isinstance(binding, dict)
             or not isinstance(binding.get("provider_id"), str)
+            or not isinstance(binding.get("provider_version"), str)
+            or not binding.get("provider_version")
             or not isinstance(binding.get("manifest_fingerprint"), str)
         ):
             return {
@@ -1075,7 +1132,7 @@ def propose_passive_recon_plan(
                 "execution_submitted": False,
                 "approval_granted": False,
             }
-        task_id = f"task-{check}"
+        task_id = f"task-{provider_check}"
         try:
             task = WorkflowTask.from_dict({**source_task, "id": task_id})
         except (TypeError, ValueError, KeyError) as exc:
@@ -1088,9 +1145,17 @@ def propose_passive_recon_plan(
         tasks.append(task)
         provider_bindings[task_id] = {
             "provider_id": binding["provider_id"],
+            "provider_version": binding["provider_version"],
             "manifest_fingerprint": binding["manifest_fingerprint"],
         }
+        provider_outputs[task_id] = provider_outputs_by_check.get(provider_check, [])
+        processed[provider_check] = (True, None)
         included.append(check)
+
+    included = [
+        check for check in requested
+        if processed.get(bundled_checks.get(check, check), (False, None))[0]
+    ]
 
     if not tasks:
         return {
@@ -1101,15 +1166,30 @@ def propose_passive_recon_plan(
             "execution_submitted": False,
             "approval_granted": False,
         }
+    coverage_contract = {
+        "schema_version": 1,
+        "checklist": list(PASSIVE_RECON_CHECKS),
+        "requested": list(requested),
+        "included": list(included),
+        "dispositions": [
+            {"check_id": item["check"], "disposition": item["disposition"]}
+            for item in omitted
+            if item.get("disposition") in {
+                "unsupported", "provider_unavailable", "inaccessible",
+            }
+        ],
+    }
     plan = WorkflowPlan(
         mission_id=mission_id,
         tasks=tuple(tasks),
         metadata={
             "proposal_type": "passive_recon",
+            "coverage_contract": coverage_contract,
             "provider_bindings": provider_bindings,
             "requested_checks": list(requested),
             "included_checks": included,
             "omitted_checks": omitted,
+            "provider_outputs": provider_outputs,
         },
     )
     return {
@@ -1122,3 +1202,4 @@ def propose_passive_recon_plan(
         "execution_submitted": False,
         "approval_granted": False,
     }
+

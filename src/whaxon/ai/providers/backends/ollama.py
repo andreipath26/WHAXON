@@ -6,19 +6,20 @@ import os
 import urllib.error
 import urllib.request
 
-from .base import BackendError, LLMBackend
+from .base import BackendError, LLMBackend, provider_urlopen, validate_provider_endpoint
 
 DEFAULT_HOST = "http://127.0.0.1:11434"
 
 
 class OllamaBackend(LLMBackend):
     name = "ollama"
+    requires_broker_authorization = True
 
     def __init__(self, model: str, host: str | None = None, **options) -> None:
         super().__init__(model, **options)
-        self.host = (host or os.environ.get("WHAXON_OLLAMA_HOST") or DEFAULT_HOST).rstrip("/")
+        self.host = validate_provider_endpoint((host or os.environ.get("WHAXON_OLLAMA_HOST") or DEFAULT_HOST), allow_loopback_http=True)
 
-    def chat(self, messages, timeout=180.0):
+    def chat(self, messages, timeout=180.0, authorization_context=None):
         payload = {
             "model": self.model,
             "messages": messages,
@@ -33,8 +34,10 @@ class OllamaBackend(LLMBackend):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                body = resp.read().decode("utf-8")
+            with provider_urlopen(req, timeout=timeout, allow_loopback_http=True, authorization_context=authorization_context) as resp:
+                body = resp.read(1_048_577).decode("utf-8")
+            if len(body) > 1_048_576:
+                raise BackendError("ollama response exceeds size limit")
         except urllib.error.HTTPError as e:
             raise BackendError("ollama HTTP %s: %s" % (e.code, e.reason)) from e
         except urllib.error.URLError as e:
@@ -52,15 +55,5 @@ class OllamaBackend(LLMBackend):
         return content
 
     def available(self):
-        try:
-            req = urllib.request.Request(self.host + "/api/tags", method="GET")
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                body = resp.read().decode("utf-8")
-            obj = json.loads(body)
-            names = [m.get("name", "") for m in obj.get("models", [])]
-            if self.model not in names:
-                return False, "model %s not found at %s (have: %s)" % (
-                    self.model, self.host, ", ".join(names[:5]) or "none")
-            return True, ""
-        except Exception as e:
-            return False, "ollama not reachable: %r" % (e,)
+        """Do not probe local services outside a persisted broker authorization."""
+        return False, "Ollama health probe requires an approved broker context"
