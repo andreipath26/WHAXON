@@ -50,6 +50,9 @@ def _runner(tools=None, scope=None):
     runner = ToolRunner(
         bus, catalog=cat, scope=scope if scope is not None else _AllowScope(),
     )
+    # These tests exercise subprocess/event behavior, not systemd egress
+    # isolation. Dedicated scanner-sandbox tests cover that boundary.
+    runner._sandbox_tool_argv = lambda argv, _target: list(argv)
     return runner, bus, cat
 
 
