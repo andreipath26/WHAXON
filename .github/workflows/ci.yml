@@ -462,9 +462,9 @@ jobs:
           WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set +e
-          python -m pytest tests/test_engine_v2_g02_*.py tests/test_engine_v2_provider_proxy_isolation.py -n 2 --max-worker-restart=0 -q -ra -o faulthandler_timeout=120 -o faulthandler_exit_on_timeout=true --junitxml=g02-focused-junit.xml
+          python -m pytest tests/test_engine_v2_g02_*.py tests/test_engine_v2_provider_proxy_isolation.py -n 2 --max-worker-restart=0 -vv -ra --durations=0 -o faulthandler_timeout=120 -o faulthandler_exit_on_timeout=true --junitxml=g02-focused-junit.xml
           focused_status=$?
-          timeout --signal=TERM --kill-after=15 900 python -m pytest tests/ -n 2 --max-worker-restart=0 -q -ra -o faulthandler_timeout=120 -o faulthandler_exit_on_timeout=true --junitxml=g02-full-junit.xml --cov=whaxon.core --cov-report=term-missing --cov-report=json:g02-coverage.json
+          timeout --signal=TERM --kill-after=15 900 python -m pytest tests/ -n 2 --max-worker-restart=0 -vv -ra --durations=0 -o faulthandler_timeout=120 -o faulthandler_exit_on_timeout=true --junitxml=g02-full-junit.xml --cov=whaxon.core --cov-report=term-missing --cov-report=json:g02-coverage.json
           full_status=$?
           echo "focused_exit=$focused_status" >> "$GITHUB_OUTPUT"
           echo "full_exit=$full_status" >> "$GITHUB_OUTPUT"
@@ -474,7 +474,7 @@ jobs:
 
       - name: Pytest (Python 3.12 and 3.13 lanes)
         if: matrix.python-version != '3.11'
-        run: timeout --signal=TERM --kill-after=15 900 python -m pytest tests/ -n 2 --max-worker-restart=0 -q -ra -o faulthandler_timeout=120 -o faulthandler_exit_on_timeout=true
+        run: timeout --signal=TERM --kill-after=15 900 python -m pytest tests/ -n 2 --max-worker-restart=0 -vv -ra --durations=0 -o faulthandler_timeout=120 -o faulthandler_exit_on_timeout=true
 
       - name: Write machine-readable G02 verification summary
         if: always() && matrix.python-version == '3.11'
@@ -1431,7 +1431,7 @@ jobs:
       - name: Run all real SearchSploit integration tests
         run: |
           set -euo pipefail
-          python -m pytest -q -ra --junitxml=searchsploit-results.xml tests/test_lookup_cmd.py
+          python -m pytest -vv -ra --durations=0 --junitxml=searchsploit-results.xml tests/test_lookup_cmd.py
       - name: Reject unexecuted or skipped tests
         if: always()
         run: |
