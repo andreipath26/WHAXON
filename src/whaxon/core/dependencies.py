@@ -221,7 +221,7 @@ def _environment() -> dict[str, Any]:
     return {
         "os": platform.system(),
         "os_release": platform.release(),
-        "platform": platform.platform(),
+        "platform": sys.platform,
         "architecture": _architecture(),
         "python": platform.python_version(),
         "python_implementation": platform.python_implementation(),
